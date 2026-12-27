@@ -1,0 +1,36 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime logs & diagnostic dumps (keep .logs/README.md)
+.logs/*.log
+.logs/*.log.*
+.logs/*.txt
+.logs/*.dmp
+
+# Local user config & temporary files
+*.tmp
+*.bak
+config.local.json
+
+# IDE & Editor artifacts
+.idea/
+.vscode/
+.vs/
+*.suo
+*.user
+*.sln.docstates
+
+# Signing certificates & secrets (NEVER commit)
+*.pfx
+*.p12
+*.cer
+*.key
+*.snk
+signing.properties
+
+# Windows OS metadata
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/

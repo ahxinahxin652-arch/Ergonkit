@@ -1,0 +1,9 @@
+# Ergonkit Cargo 构建配置
+# @description 强制 x86_64-pc-windows-msvc 静态链接 CRT，实现零外部运行库单文件绿色交付
+# @author Ahxin
+# @date 2026-12-27
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+]
