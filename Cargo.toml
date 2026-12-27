@@ -1,0 +1,42 @@
+# Ergonkit Cargo Workspace 根配置
+# @description 统一管理 5-Crate 分层架构、全局版本号真源（SemVer + version_code）、安全 lint 与零依赖 Release 优化策略
+# @author Ahxin
+# @date 2026-12-27
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/ergonkit-core",
+    "crates/ergonkit-platform",
+    "crates/ergonkit-ui",
+    "crates/ergonkit-features",
+    "crates/ergonkit-app",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+authors = ["Ahxin"]
+license = "MIT"
+publish = false
+
+[workspace.metadata.ergonkit]
+# 每次迭代严格递增 +1（对标 Nuntia versionCode，同步写入 PE FileVersion 第 4 位）
+version_code = 1
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# 保留 unwind 以便 Panic Hook 优先执行 UnhookWindowsHookEx 解锁鼠标并写崩溃日志
+panic = "unwind"
+strip = "symbols"
