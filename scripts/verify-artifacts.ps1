@@ -43,16 +43,21 @@ $ExpectedFullVersion = "$ExpectedVersion.$ExpectedCode"
 Write-Host "=== Ergonkit 产物校验门禁 ===" -ForegroundColor Cyan
 Write-Host "预期版本号: v$ExpectedVersion (version_code=$ExpectedCode, PE=$ExpectedFullVersion)"
 
-# 查找 MSVC dumpbin.exe（用于精确检查 PE 导入表）
+# 查找 MSVC dumpbin.exe（优先从 PATH 获取，其次通过 vswhere.exe 定位）
 $DumpbinPath = $null
-$VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-if (Test-Path -LiteralPath $VsWhere) {
-    $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
-    if ($VsPath) {
-        $Candidate = Get-ChildItem -Path (Join-Path $VsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "Hostx64\\x64" } |
-            Select-Object -First 1
-        if ($Candidate) { $DumpbinPath = $Candidate.FullName }
+$PathDumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+if ($PathDumpbin) {
+    $DumpbinPath = $PathDumpbin.Source
+} else {
+    $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $VsWhere) {
+        $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($VsPath) {
+            $Candidate = Get-ChildItem -Path (Join-Path $VsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "Hostx64\\x64" } |
+                Select-Object -First 1
+            if ($Candidate) { $DumpbinPath = $Candidate.FullName }
+        }
     }
 }
 

@@ -4,6 +4,28 @@
 
 ---
 
+## v0.1.0（2026-12-28）· 中迭代（架构底座）
+### 新增（Added）
+- **PE 资源与 `PerMonitorV2` 清单自动嵌入（`crates/ergonkit-app/build.rs`）**：
+  - 零外部构建依赖读取根目录 `Cargo.toml` 的 `version` 与 `version_code`，自动同步写入 `PerMonitorV2` 清单、PE `VS_VERSION_INFO` 与多尺寸（16×16 / 32×32）Fluent 应用图标并调用 `rc.exe` 链接进 `Ergonkit.exe`。
+- **纯领域逻辑底座与单元测试（`crates/ergonkit-core`）**：
+  - 落地强类型虚拟桌面坐标与混合 DPI 换算（`PhysicalPoint` / `PhysicalRect` / `DipRect` / `MonitorInfo`，完整支持副屏负坐标）、可注入确定性时钟 `Clock` / `FakeClock`、结构化错误 `ErgonError`、配置模型与无损迁移器 `AppConfig` / `ConfigMigrator`、栈上定长零堆分配日志模型 `LogRecord`、无锁对数分桶直方图 `LatencyHistogram`、连续 3 次单调净增句柄泄露判定器 `HandleLeakDetector` 及全局动效常量 `MotionConfig`，全量 14 项纯逻辑单测通过。
+- **Windows 系统、图形与三维度观测平台底座（`crates/ergonkit-platform`）**：
+  - 实现全 RAII 托管句柄守卫（`OwnedHandle` / `OwnedIcon` / `OwnedMenu` / `OwnedHook` / `ComGuard`）、`SingleInstanceGuard` 单实例互斥与重复启动唤醒、`AppPaths` 开发/便携/标准目录解析与 `MoveFileExW` 原子落盘（损坏配置自动备份自愈）、`HotkeyManager` 全局热键差量重绑与冲突检测、`TrayHost` 系统托盘（含顶层一键「全局暂停」菜单与 `TaskbarCreated` 自动重建）；
+  - 落地 `AsyncLogger` 无锁有界通道独立低优先级刷盘线程（`.logs/ergonkit_YYYYMMDD.log`，5 MB × 5 轮转，日志级别原子热切换，Panic 先 `emergency_unhook_all()` 解钩再写崩溃报告）、`sample_resource_health()` 内存/句柄采样与 `export_diagnostics_snapshot()` 一键诊断快照导出；
+  - 落地 `D2dWindowSurface`（D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 透明合成管线，支持 Win11 Mica 与 Win10 纯色降级，关窗 `Drop` 即触发 `IDXGIDevice3::Trim()` 归还显存）。
+- **纯原生 Fluent 微控件与按需设置窗（`crates/ergonkit-ui` / `crates/ergonkit-features` / `crates/ergonkit-app`）**：
+  - 在 `ergonkit-ui`、`ergonkit-features` 与 `ergonkit-app` 全部启用 `#![forbid(unsafe_code)]`，将全仓库 `unsafe` 严格收敛于 `ergonkit-platform`；
+  - 实现自动跟随系统深浅色与 Win11 Mica 的按需原生设置窗口 `SettingsWindow`（5 栏导航：常规 / 截图与贴图 / 鼠标手势 / 鼠标连点 / 诊断与日志），提供 5 项实时健康卡片、日志级别热切换、一键导出诊断快照与关窗资源回收泄露核验。
+
+### 优化（Changed）
+- **产物门禁脚本兼容自定义 MSVC 路径（`scripts/verify-artifacts.ps1`）**：
+  - 优先从 `PATH` 通过 `Get-Command dumpbin.exe` 定位 `dumpbin.exe`，缺失时再回退 `vswhere.exe`，确保 PE 导入表零外部 DLL 校验在便携/自定义工具链下切实执行。
+- **同步锁定已确认产品决策（`.docs/PRD_v1.0.md` / `.docs/project/*.md` / `AGENTS.md`）**：
+  - 明确托盘顶层全局暂停开关、截图完成固定复制剪贴板并退出、鼠标手势右键滚轮快捷扩展（切标签/调音量）、连点器迷你条仅运行期浮现及诊断页 5 项健康卡片方案，并修正文档中旧产物路径。
+
+---
+
 ## v0.0.1（2026-12-27）· 小迭代（架构初始化）
 ### 新增（Added）
 - **确定纯原生 Rust 架构选型与单进程零依赖交付路线（`Cargo.toml` / `.cargo/config.toml`）**：

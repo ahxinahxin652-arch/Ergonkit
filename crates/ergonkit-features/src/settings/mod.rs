@@ -1,5 +1,9 @@
-//! 按需创建/销毁的原生设置窗口与诊断面板编排子域
+//! 按需原生设置窗口与诊断面板业务域导出
 //!
-//! @description 负责承载五大设置页、实时健康指标展示、日志热切换与关窗显存回收
+//! @description 暴露共享应用运行时状态与按需设置窗打开入口
 //! @author Ahxin
-//! @date 2026-12-27
+//! @date 2026-12-28
+
+pub mod window;
+
+pub use window::{build_shared_state, open_or_activate_settings_window, AppSharedState, SettingsTab};

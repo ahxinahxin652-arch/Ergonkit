@@ -2,7 +2,7 @@
 
 ## 业务职责与边界
 
-- **负责**：单实例进程互斥、系统托盘图标与暗色适配菜单、全局热键注册与冲突检测、开机自启（含标准注册表与任务计划免 UAC 提权模式）、高优先级 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子线程托管、无锁事件分发、前景进程异步追踪（`SetWinEventHook`）、`SendInput` 统一注入签名、多屏与 `PerMonitorV2` 虚拟桌面拓扑监听、系统休眠/锁屏/崩溃自愈与安全解钩。
+- **负责**：单实例进程互斥、系统托盘图标与暗色适配菜单（顶层内置一键「全局暂停」开关，同时挂起鼠标手势与连点器）、全局热键注册与冲突检测、开机自启（含标准注册表与任务计划免 UAC 提权模式）、高优先级 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子线程托管、无锁事件分发、前景进程异步追踪（`SetWinEventHook`）、`SendInput` 统一注入签名、多屏与 `PerMonitorV2` 虚拟桌面拓扑监听、系统休眠/锁屏/崩溃自愈与安全解钩。
 - **不负责**：手势轨迹识别算法与规则匹配（`ergonkit-core::gesture`）、截图渲染与标注（`screenshot-pin`）、连点器节拍调度（`auto-clicker`）及设置界面绘制（`ergonkit-ui`）。
 
 ## 关键入口与核心数据模型
@@ -12,7 +12,7 @@
   - `clock.rs`：`Clock` trait（支持单测注入 `FakeClock`，核心逻辑禁止直接调系统时钟）
 - **平台适配层（`crates/ergonkit-platform/src/win32/` & `hooks/`）**：
   - `single_instance.rs`：`SingleInstanceGuard`（基于 `CreateMutexW("Local\\Ergonkit.SingleInstance")`）
-  - `tray.rs`：`TrayHost`（`Shell_NotifyIconW` 托盘驻留、任务栏重启 `TaskbarCreated` 自动重建图标）
+  - `tray.rs`：`TrayHost`（`Shell_NotifyIconW` 托盘驻留、顶层一键「全局暂停」开关联动原子暂停标志、任务栏重启 `TaskbarCreated` 自动重建图标）
   - `hotkey.rs`：`HotkeyManager`（`RegisterHotKey` 差量重绑与冲突错误回报）
   - `foreground.rs`：`ForegroundTracker`（主线程挂载 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 异步解析进程名与完整性级别 `IntegrityLevel`，写入原子快照供 Hook 线程零耗时读取）
   - `input_synth.rs`：`InputSynthesizer`（封装 `SendInput`，统一写入 `ERGONKIT_INJECTED_TAG = 0x4552_474B_5441_4701`）
@@ -39,7 +39,7 @@
 - **UAC / UIPI 合规边界**：标准权限（Medium IL）下聚焦高权限窗口（High IL，如任务管理器）时，`ForegroundTracker` 将快照标记为 `is_elevated = true`；手势/连点自动记录 `UIPI_ELEVATED_TARGET` 而不做无效重试或报错弹窗。
 - **负坐标与混合 DPI**：所有窗口位置、选区与显示器矩形均以虚拟桌面有符号物理像素（`i32`）为单一基准，仅在 Direct2D 文本/控件绘制阶段按目标显示器当前 DPI 换算 `Dip`。
 
-## 待人工确认
+## 已确认产品决策
 
-1. 开机自启默认采用“标准用户权限（免 UAC，兼容日常应用）”，仅当用户主动需要控制管理员权限窗口时再在设置页手动开启“任务计划免弹窗提权自启”，当前策略是否符合预期？
-2. 是否需要在托盘右键菜单顶层提供一键「全局暂停（同时挂起手势与连点器）」开关，方便玩游戏或演示屏幕时单次快速屏蔽？
+1. **开机自启与提权策略**：默认采用标准用户权限（免 UAC 弹窗，兼容日常应用）；仅当用户需要控制管理员权限窗口时，在设置页手动开启“任务计划免弹窗提权自启”。
+2. **托盘顶层一键「全局暂停」**：在托盘右键菜单顶层提供一键「全局暂停」开关，开启后同时挂起鼠标手势与鼠标连点器（同步更新托盘状态提示），便于游戏或演示屏幕时快速屏蔽。

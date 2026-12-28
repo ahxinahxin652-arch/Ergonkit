@@ -1,5 +1,13 @@
-//! 无锁异步日志刷盘、性能直方图与内存句柄安全诊断子域
+//! 异步日志管线、资源健康采样与诊断快照导出子域
 //!
-//! @description 负责向 .logs/ 写入滚动日志、采样工作集与 GDI/USER 句柄并导出诊断快照
+//! @description 汇总三维度观测底座，确保性能热点、业务逻辑与内存句柄泄露可第一时间定位
 //! @author Ahxin
-//! @date 2026-12-27
+//! @date 2026-12-28
+
+pub mod async_logger;
+pub mod mem_guard;
+pub mod snapshot_exporter;
+
+pub use async_logger::{AsyncLogger, LoggerGuard};
+pub use mem_guard::{sample_resource_health, trim_process_working_set};
+pub use snapshot_exporter::{export_diagnostics_snapshot, DiagnosticsExportContext};

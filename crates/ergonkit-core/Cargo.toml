@@ -11,3 +11,5 @@ workspace = true
 
 [dependencies]
 # 严禁在本 Crate 引入 windows crate 或任何 OS 平台绑定库，确保 100% 纯逻辑可测
+serde.workspace = true
+serde_json.workspace = true

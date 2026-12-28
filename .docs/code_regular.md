@@ -71,8 +71,8 @@
    - 若后续引入 Authenticode 代码签名证书，严禁将 `*.pfx`、`*.p12`、`*.cer`、`*.key`、`signing.properties` 提交至 Git 仓库（已在 `.gitignore` 屏蔽）。
 5. **最终交付回复必附可点击产物路径链接**：
    - 每次完成可编译版本迭代打包并校验通过后，最终回复中**必须**直接给出本次产出的 Debug 与 Release 可执行文件可点击 `file:///` Markdown 跳转链接：
-     - `[Ergonkit.exe (Debug)](file:///d:/Code/Project/MyTools/Ergonkit/target/debug/Ergonkit.exe)`
-     - `[Ergonkit.exe (Release)](file:///d:/Code/Project/MyTools/Ergonkit/target/release/Ergonkit.exe)`
+     - `[Ergonkit.exe (Debug)](file:///d:/Code/projects/rust/Ergonkit/target/debug/Ergonkit.exe)`
+     - `[Ergonkit.exe (Release)](file:///d:/Code/projects/rust/Ergonkit/target/release/Ergonkit.exe)`
 
 ---
 

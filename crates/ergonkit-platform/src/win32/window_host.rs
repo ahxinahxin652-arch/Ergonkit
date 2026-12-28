@@ -1,0 +1,736 @@
+//! 原生 Win32 消息宿主窗口与按需 Fluent 设置窗口框架
+//!
+//! @description 封装隐藏后台托盘/热键消息泵（零轮询 0% CPU）与支持 Win11 Mica / 圆角 / PerMonitorV2 DPI 的按需渲染窗口
+//! @author Ahxin
+//! @date 2026-12-28
+
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use ergonkit_core::common::{
+    dip_to_physical, DipPoint, ErgonError, ErgonResult, PhysicalSize, STANDARD_DPI,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWCP_ROUND,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, IsIconic, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, HICON, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+
+use super::hotkey::{HotkeyAction, HotkeyManager};
+use super::raii::{as_pcwstr, to_wide_null};
+use super::single_instance::activate_window_message_id;
+use super::system_events::{enumerate_monitors, is_system_dark_mode};
+use super::tray::{load_embedded_app_icon, TrayHost, TrayMenuCommand, WM_TRAY_CALLBACK};
+use super::uipi::query_windows_version;
+use crate::graphics::{Canvas2D, D2dWindowSurface};
+
+/// 后台宿主事件（由 Win32 消息泵转换为纯 Safe 领域事件）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEvent {
+    /// 点击托盘菜单项
+    TrayCommand(TrayMenuCommand),
+    /// 双击托盘图标（打开或激活设置窗）
+    TrayDoubleClick,
+    /// 触发全局热键
+    HotkeyTriggered(HotkeyAction),
+    /// 检测到第二个 Ergonkit 实例尝试启动，请求激活当前实例
+    ActivateExistingInstance,
+    /// 系统显示拓扑变化（接入/拔出屏幕或分辨率变化）
+    DisplayTopologyChanged,
+    /// 系统休眠唤醒事件
+    PowerResumed,
+    /// 系统浅/深色主题变化
+    SystemThemeChanged { is_dark: bool },
+}
+
+/// 后台托盘与热键消息宿主回调接口
+pub trait HostEventHandler {
+    fn on_event(&mut self, ctx: &mut HostRuntimeContext, event: HostEvent);
+}
+
+/// 暴露给上层业务的安全宿主控制句柄
+pub struct HostRuntimeContext {
+    hwnd: HWND,
+    tray: TrayHost,
+    hotkeys: HotkeyManager,
+    should_quit: bool,
+}
+
+impl HostRuntimeContext {
+    /// 更新托盘「全局暂停」视觉状态
+    pub fn set_tray_paused(&mut self, paused: bool) {
+        self.tray.set_paused(paused);
+    }
+
+    /// 绑定或更新全局热键
+    pub fn bind_hotkey(
+        &mut self,
+        action: HotkeyAction,
+        spec: ergonkit_core::common::HotkeySpec,
+    ) -> ErgonResult<()> {
+        self.hotkeys.bind(action, spec)
+    }
+
+    /// 解除指定全局热键
+    pub fn unbind_hotkey(&mut self, action: HotkeyAction) {
+        self.hotkeys.unbind(action);
+    }
+
+    /// 请求退出主消息循环
+    pub fn request_quit(&mut self) {
+        self.should_quit = true;
+        // SAFETY: 向当前线程消息循环投递退出消息
+        unsafe {
+            PostQuitMessage(0);
+        }
+    }
+
+    /// 获取当前宿主句柄的原始整型值（仅用于内部关联父窗）
+    pub fn raw_hwnd(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+}
+
+struct HostWindowState<'a> {
+    ctx: HostRuntimeContext,
+    taskbar_created_msg: u32,
+    activate_msg: u32,
+    handler: &'a mut dyn HostEventHandler,
+}
+
+/// 启动后台隐藏消息窗口、托盘与纯事件驱动 Win32 消息循环（空载 0% CPU）
+pub fn run_tray_host_loop(
+    initial_paused: bool,
+    on_ready: impl FnOnce(&mut HostRuntimeContext),
+    handler: &mut dyn HostEventHandler,
+) -> ErgonResult<()> {
+    let class_name = to_wide_null("Ergonkit.HiddenHostWindow");
+    // SAFETY: 获取当前 EXE 模块句柄并注册隐藏消息宿主窗口类
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| ErgonError::platform("GetModuleHandleW", Some(e.code().0 as u32), e.message()))?;
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(host_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: as_pcwstr(&class_name),
+        ..Default::default()
+    };
+    // SAFETY: 注册隐藏宿主窗口类（忽略重复注册）
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    let title = to_wide_null("ErgonkitHost");
+    // SAFETY: 创建不可见顶层消息宿主窗口（非 HWND_MESSAGE，以便接收 TaskbarCreated 与 WM_SETTINGCHANGE 广播）
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            as_pcwstr(&class_name),
+            as_pcwstr(&title),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .map_err(|e| ErgonError::platform("CreateWindowExW(Host)", Some(e.code().0 as u32), e.message()))?;
+
+    let tray = TrayHost::create(hwnd, initial_paused)?;
+    let hotkeys = HotkeyManager::new(hwnd);
+
+    let taskbar_msg_name = to_wide_null("TaskbarCreated");
+    // SAFETY: 注册 Explorer 重启广播消息
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(as_pcwstr(&taskbar_msg_name)) };
+    let activate_msg = activate_window_message_id();
+
+    let mut state = HostWindowState {
+        ctx: HostRuntimeContext {
+            hwnd,
+            tray,
+            hotkeys,
+            should_quit: false,
+        },
+        taskbar_created_msg,
+        activate_msg,
+        handler,
+    };
+
+    on_ready(&mut state.ctx);
+
+    let state_ptr = (&mut state as *mut HostWindowState<'_>) as isize;
+    // SAFETY: 将宿主状态指针绑定至 GWLP_USERDATA，在消息循环结束后、state 销毁前清零
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
+    }
+
+    // 纯阻塞事件驱动消息循环（无消息时挂起，空载 CPU 严格 0%）
+    let mut msg = MSG::default();
+    // SAFETY: 标准 Win32 GetMessageW 事件泵
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+    }
+
+    Ok(())
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: 读取由 run_tray_host_loop 绑定的宿主状态指针
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if ptr == 0 {
+        // SAFETY: 尚未绑定状态时走默认窗口过程
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: ptr 在 run_tray_host_loop 栈帧生命周期内保持有效，且仅在主 UI 线程访问
+    let state = unsafe { &mut *(ptr as *mut HostWindowState<'_>) };
+
+    if msg == state.taskbar_created_msg && msg != 0 {
+        let _ = state.ctx.tray.add_to_tray();
+        return LRESULT(0);
+    }
+    if msg == state.activate_msg && msg != 0 {
+        state
+            .handler
+            .on_event(&mut state.ctx, HostEvent::ActivateExistingInstance);
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_TRAY_CALLBACK => {
+            let mouse_event = lparam.0 as u32;
+            match mouse_event {
+                WM_RBUTTONUP => {
+                    let _ = state.ctx.tray.show_context_menu();
+                }
+                WM_LBUTTONDBLCLK => {
+                    state
+                        .handler
+                        .on_event(&mut state.ctx, HostEvent::TrayDoubleClick);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd_id = wparam.0 & 0xFFFF;
+            if let Some(cmd) = TrayMenuCommand::from_raw(cmd_id) {
+                state
+                    .handler
+                    .on_event(&mut state.ctx, HostEvent::TrayCommand(cmd));
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if let Some(action) = HotkeyAction::from_id(wparam.0 as i32) {
+                state
+                    .handler
+                    .on_event(&mut state.ctx, HostEvent::HotkeyTriggered(action));
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            state
+                .handler
+                .on_event(&mut state.ctx, HostEvent::DisplayTopologyChanged);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            // PBT_APMRESUMEAUTOMATIC (0x12) / PBT_APMRESUMESUSPEND (0x07)
+            if wparam.0 == 0x12 || wparam.0 == 0x07 {
+                state
+                    .handler
+                    .on_event(&mut state.ctx, HostEvent::PowerResumed);
+            }
+            LRESULT(1)
+        }
+        WM_SETTINGCHANGE => {
+            let is_dark = is_system_dark_mode();
+            state
+                .handler
+                .on_event(&mut state.ctx, HostEvent::SystemThemeChanged { is_dark });
+            LRESULT(0)
+        }
+        _ => {
+            // SAFETY: 未拦截消息交还系统默认处理
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+/// 纯原生按需 Fluent 窗口渲染与交互回调（供设置窗等使用，完全 Safe）
+///
+/// @description 窗口存在期间驱动渲染、鼠标交互、定时刷新与 DPI/主题变更；关闭窗口时立刻释放一切 GPU 与 HWND 资源
+/// @author Ahxin
+/// @date 2026-12-28
+pub trait FluentWindowDelegate {
+    fn on_paint(&mut self, canvas: &mut dyn Canvas2D, width_dip: f32, height_dip: f32, is_dark: bool, mica_active: bool);
+    fn on_mouse_move(&mut self, pt: DipPoint) -> bool;
+    fn on_mouse_down(&mut self, pt: DipPoint) -> bool;
+    fn on_mouse_up(&mut self, pt: DipPoint) -> bool;
+    fn on_mouse_wheel(&mut self, delta: i16) -> bool;
+    fn on_timer(&mut self) -> bool;
+    fn on_theme_changed(&mut self, is_dark: bool);
+    fn on_closed(&mut self);
+}
+
+const FLUENT_TIMER_ID: usize = 9001;
+const WM_FLUENT_INVALIDATE: u32 = WM_APP + 42;
+
+/// 按需创建的原生 Win32 + Mica + Direct2D 窗口句柄包装
+pub struct FluentWindowHandle {
+    hwnd: HWND,
+}
+
+impl FluentWindowHandle {
+    /// 激活并还原已打开的窗口
+    pub fn activate(&self) {
+        // SAFETY: self.hwnd 为有效存活窗口句柄
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    /// 请求窗口重绘
+    pub fn request_repaint(&self) {
+        // SAFETY: 标记窗口客户区失效触发 WM_PAINT
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// 主动关闭窗口（触发 WM_CLOSE → WM_DESTROY → 彻底释放 Direct2D 与显存）
+    pub fn close(&self) {
+        // SAFETY: 向窗口投递关闭消息走完整清理链路
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+struct FluentWindowInner {
+    surface: Option<D2dWindowSurface>,
+    delegate: Box<dyn FluentWindowDelegate>,
+    dpi: u32,
+    is_dark: bool,
+    mica_active: bool,
+    supports_mica: bool,
+    supports_rounded: bool,
+    timer_ms: Option<u32>,
+}
+
+/// 创建按需原生 Fluent 窗口（支持 Win11 Mica、系统深浅色与 PerMonitorV2 DPI）
+pub fn create_fluent_window(
+    title: &str,
+    width_dip: f32,
+    height_dip: f32,
+    timer_ms: Option<u32>,
+    delegate: Box<dyn FluentWindowDelegate>,
+) -> ErgonResult<FluentWindowHandle> {
+    let class_name = to_wide_null("Ergonkit.FluentWindow");
+    // SAFETY: 获取当前进程模块句柄
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| ErgonError::platform("GetModuleHandleW", Some(e.code().0 as u32), e.message()))?;
+
+    let icon = load_embedded_app_icon();
+    // SAFETY: 加载标准箭头光标
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(fluent_wnd_proc),
+        hInstance: hinstance.into(),
+        hIcon: HICON(icon.0),
+        hIconSm: HICON(icon.0),
+        hCursor: cursor,
+        lpszClassName: as_pcwstr(&class_name),
+        ..Default::default()
+    };
+    // SAFETY: 注册 Fluent 窗口类（已注册时静默忽略）
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    // 居中定位到主屏工作区（兼容多屏与非 100% DPI）
+    let monitors = enumerate_monitors();
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first());
+    let init_dpi = primary.map_or(STANDARD_DPI, |m| m.dpi);
+    let phys_w = dip_to_physical(width_dip, init_dpi).max(640) as u32;
+    let phys_h = dip_to_physical(height_dip, init_dpi).max(460) as u32;
+    let (x, y) = if let Some(m) = primary {
+        let centered = m.work_area.center_rect(PhysicalSize::new(phys_w, phys_h));
+        (centered.left, centered.top)
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    };
+
+    let os_info = query_windows_version();
+    let is_dark = is_system_dark_mode();
+    let inner = Box::new(FluentWindowInner {
+        surface: None,
+        delegate,
+        dpi: init_dpi,
+        is_dark,
+        mica_active: false,
+        supports_mica: os_info.supports_mica(),
+        supports_rounded: os_info.supports_rounded_corners(),
+        timer_ms,
+    });
+    let inner_ptr = Box::into_raw(inner);
+
+    let wtitle = to_wide_null(title);
+    // SAFETY: 将 Box::into_raw 传入 CreateWindowExW，在 WM_NCCREATE 绑定并在 WM_DESTROY 精确回收
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            as_pcwstr(&class_name),
+            as_pcwstr(&wtitle),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            x,
+            y,
+            phys_w as i32,
+            phys_h as i32,
+            None,
+            None,
+            Some(hinstance.into()),
+            Some(inner_ptr.cast::<c_void>()),
+        )
+    };
+
+    let hwnd = match created {
+        Ok(h) => h,
+        Err(e) => {
+            // SAFETY: 创建失败时 WM_DESTROY 不会执行，此处立刻回收 inner_ptr 防内存泄露
+            unsafe {
+                let _ = Box::from_raw(inner_ptr);
+            }
+            return Err(ErgonError::platform(
+                "CreateWindowExW(FluentWindow)",
+                Some(e.code().0 as u32),
+                e.message(),
+            ));
+        }
+    };
+
+    // 应用 Win11 Mica、暗色标题栏与系统圆角，并创建按需 Direct2D/DComp 渲染表面
+    // SAFETY: hwnd 创建成功后 inner_ptr 已存入 GWLP_USERDATA 且处于当前主 UI 线程
+    unsafe {
+        let state = &mut *inner_ptr;
+        let actual_dpi = GetDpiForWindow(hwnd);
+        if actual_dpi > 0 {
+            state.dpi = actual_dpi;
+        }
+        state.mica_active = apply_dwm_appearance(
+            hwnd,
+            state.is_dark,
+            state.supports_mica,
+            state.supports_rounded,
+        );
+
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(1) as u32;
+        let ch = (rc.bottom - rc.top).max(1) as u32;
+        if let Ok(surface) = D2dWindowSurface::create(hwnd, cw, ch, state.dpi) {
+            state.surface = Some(surface);
+        }
+
+        if let Some(interval) = state.timer_ms {
+            let _ = SetTimer(Some(hwnd), FLUENT_TIMER_ID, interval.max(200), None);
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+
+    Ok(FluentWindowHandle { hwnd })
+}
+
+fn apply_dwm_appearance(
+    hwnd: HWND,
+    is_dark: bool,
+    supports_mica: bool,
+    supports_rounded: bool,
+) -> bool {
+    let dark_val: i32 = if is_dark { 1 } else { 0 };
+    // SAFETY: 设置沉浸暗色标题栏属性（Win10 20H1+ / Win11）
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+    }
+
+    if supports_rounded {
+        let corner = DWMWCP_ROUND.0;
+        // SAFETY: 启用 Windows 11 原生圆角边框
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    if supports_mica {
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let backdrop = DWMSBT_MAINWINDOW.0;
+        // SAFETY: 将 DWM Mica 材质延展至整个客户区并启用主窗体 Mica 材质
+        unsafe {
+            let ext_ok = DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok();
+            let mica_ok = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&backdrop as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            )
+            .is_ok();
+            return ext_ok && mica_ok;
+        }
+    }
+    false
+}
+
+unsafe extern "system" fn fluent_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        // SAFETY: WM_NCCREATE 时 lparam 指向 CREATESTRUCTW，取出 lpCreateParams 并写入 GWLP_USERDATA
+        let cs = unsafe { &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return LRESULT(1);
+    }
+
+    // SAFETY: 读取窗口关联状态指针
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut FluentWindowInner;
+    if ptr.is_null() {
+        // SAFETY: 无状态指针时交由系统默认处理
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    if msg == WM_DESTROY {
+        // SAFETY: 先清零 GWLP_USERDATA，停止定时器，调用 on_closed，释放 Direct2D/DComp（触发 IDXGIDevice3::Trim）并回收 Box
+        unsafe {
+            let _ = KillTimer(Some(hwnd), FLUENT_TIMER_ID);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let mut boxed = Box::from_raw(ptr);
+            // 先丢弃 GPU 表面确保 IDXGIDevice3::Trim 完成，随后修剪冷工作集页再回调 on_closed 采样
+            boxed.surface = None;
+            crate::diagnostics::trim_process_working_set();
+            boxed.delegate.on_closed();
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: ptr 非空且尚未执行 WM_DESTROY，仅在主 UI 线程访问
+    let state = unsafe { &mut *ptr };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if w > 0 && h > 0 {
+                if let Some(surface) = state.surface.as_mut() {
+                    let _ = surface.resize(w, h, state.dpi);
+                }
+                // SAFETY: 尺寸变化后请求重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if new_dpi > 0 {
+                state.dpi = new_dpi;
+            }
+            if lparam.0 != 0 {
+                // SAFETY: WM_DPICHANGED 的 lparam 为系统建议的新物理窗口矩形
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let new_dark = is_system_dark_mode();
+            if new_dark != state.is_dark {
+                state.is_dark = new_dark;
+                state.mica_active = apply_dwm_appearance(
+                    hwnd,
+                    state.is_dark,
+                    state.supports_mica,
+                    state.supports_rounded,
+                );
+                state.delegate.on_theme_changed(state.is_dark);
+                // SAFETY: 主题切换后立即重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == FLUENT_TIMER_ID => {
+            if state.delegate.on_timer() {
+                // SAFETY: 定时数据刷新后请求重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let pt = lparam_to_dip_point(lparam, state.dpi);
+            if state.delegate.on_mouse_move(pt) {
+                // SAFETY: 悬停态变化触发局部重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let pt = lparam_to_dip_point(lparam, state.dpi);
+            if state.delegate.on_mouse_down(pt) {
+                // SAFETY: 按压态变化触发重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let pt = lparam_to_dip_point(lparam, state.dpi);
+            if state.delegate.on_mouse_up(pt) {
+                // SAFETY: 点击触发状态变更后重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            if state.delegate.on_mouse_wheel(delta) {
+                // SAFETY: 滚动偏移变更后重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_FLUENT_INVALIDATE => {
+            // SAFETY: 响应异步重绘通知
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: BeginPaint / EndPaint 严格配对清除脏区
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let scale = ergonkit_core::common::dpi_scale(state.dpi);
+                let w_dip = (rc.right - rc.left).max(1) as f32 / scale;
+                let h_dip = (rc.bottom - rc.top).max(1) as f32 / scale;
+
+                let is_dark = state.is_dark;
+                let mica_active = state.mica_active;
+                if let Some(surface) = state.surface.as_mut() {
+                    let _ = surface.render_frame(|canvas| {
+                        state
+                            .delegate
+                            .on_paint(canvas, w_dip, h_dip, is_dark, mica_active);
+                    });
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // SAFETY: 立即销毁窗口以彻底释放 HWND 与渲染资源
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        _ => {
+            // SAFETY: 默认消息转发
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn lparam_to_dip_point(lparam: LPARAM, dpi: u32) -> DipPoint {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let scale = ergonkit_core::common::dpi_scale(dpi);
+    DipPoint::new(x / scale, y / scale)
+}

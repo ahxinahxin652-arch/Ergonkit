@@ -12,7 +12,7 @@
   - `scheduler.rs`：`IntervalScheduler`（定频周期计算 + 可注入确定性 PRNG 的均匀/截断正态随机抖动计算，确保单元测试 100% 可复现；强制安全下限防止间隔为 `0 ms` 锁死系统）
 - **业务编排层（`crates/ergonkit-features/src/clicker/`）**：
   - `engine.rs`：`ClickerEngine`（管理按需唤醒的连点工作线程、基于 `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + `QueryPerformanceCounter` 漂移补偿、原子急停标志 `AtomicBool`、防卡键收尾保证）
-  - `mini_bar.rs`：`ClickerMiniBar`（基于 `ergonkit-ui` Direct2D 绘制的极简置顶小胶囊，仅在连点激活或用户开启时展示实时点击计数、当前频率与一键急停按钮，关闭即销毁）
+  - `mini_bar.rs`：`ClickerMiniBar`（基于 `ergonkit-ui` Direct2D 绘制的极简置顶小胶囊，仅在连点器运行期间自动浮现展示实时点击计数、当前频率与一键急停按钮，停止后自动隐藏并销毁）
 
 ## 核心状态流转与跨组件链路
 
@@ -36,7 +36,7 @@
   - 若用户触发截图热键，连点器自动立即安全暂停，防止在截图遮罩上疯狂误点。
 - **锁定坐标与多屏 DPI**：锁定绝对坐标采用 `PhysicalPoint` 并按虚拟桌面全范围精确换算 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`（`0..=65535`），确保副屏负坐标也能精准点击不偏移。
 
-## 待人工确认
+## 已确认产品决策
 
-1. 连点器默认启停热键设为 `F8`（急停键强制支持 `ESC` + `F8` 双重生效），且默认开启 10ms（100 CPS）安全下限保护，是否符合你的使用习惯？
-2. 迷你悬浮控制条默认仅在“连点器运行期间自动浮现，停止后自动隐藏”（保持桌面极致清爽），还是希望允许手动固定在屏幕角落？
+1. **热键与安全下限**：连点器默认启停热键设为 `F8`（`ESC` + `F8` 双重急停生效），并默认开启 `10 ms`（100 CPS）安全间隔下限保护。
+2. **迷你悬浮控制条策略**：固定为**仅在连点器运行期间自动浮现，停止后自动隐藏并销毁**，不提供常驻固定模式，保持桌面极致清爽。

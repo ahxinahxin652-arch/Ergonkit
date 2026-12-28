@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 ergonkit-core = { path = "../ergonkit-core" }
-# v0.1.0 迭代开始接入微软官方 windows crate（Win32 / DXGI / Direct2D / DirectWrite / Hooks）
+serde_json.workspace = true
+windows.workspace = true

@@ -1,11 +1,255 @@
 //! Ergonkit 主程序入口
 //!
-//! @description 负责 Panic 紧急解钩注册、单实例互斥、模块装配、托盘常驻消息循环与安全优雅退出
+//! @description 负责 Panic 紧急解钩与崩溃落盘注册、单实例互斥、配置加载迁移、异步日志初始化、
+//!              系统托盘与全局热键宿主装配、按需设置窗调度及纯事件驱动优雅退出（零 unsafe）
 //! @author Ahxin
-//! @date 2026-12-27
+//! @date 2026-12-28
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cell::RefCell;
+use std::panic;
+use std::rc::Rc;
+use std::thread;
+
+use ergonkit_core::common::{ErgonError, LogDomain, LogLevel};
+use ergonkit_features::settings::{
+    build_shared_state, open_or_activate_settings_window, AppSharedState,
+};
+use ergonkit_platform::diagnostics::{
+    sample_resource_health, trim_process_working_set, AsyncLogger,
+};
+use ergonkit_platform::hooks::emergency_unhook_all;
+use ergonkit_platform::win32::{
+    enumerate_monitors, load_or_init_config, open_in_explorer, run_tray_host_loop, AppPaths,
+    ComGuard, HostEvent, HostEventHandler, HostRuntimeContext, HotkeyAction, SingleInstanceGuard,
+    SystemClock, TrayMenuCommand,
+};
+
+const APP_VERSION: &str = env!("ERGONKIT_VERSION");
+const APP_VERSION_CODE_STR: &str = env!("ERGONKIT_VERSION_CODE");
+
 fn main() {
-    // 架构骨架占位入口，将于 v0.1.0 迭代实现完整常驻托盘、热键、异步日志与原生设置宿主
+    let version_code = APP_VERSION_CODE_STR.parse::<u32>().unwrap_or(1);
+
+    // 1. 优先安装基础 Panic 安全钩子：第一时间卸载全局低级钩子，彻底防止鼠标假死
+    install_panic_hook(None);
+
+    // 2. 初始化单线程 COM 单元（供 Shell / Direct2D / UIA 使用）
+    let _com_guard = ComGuard::init_sta().ok();
+
+    // 3. 单实例互斥校验（重复启动时自动唤醒已有实例并直接退出）
+    let _single_instance = match SingleInstanceGuard::acquire_or_notify_existing() {
+        Ok(guard) => guard,
+        Err(ErgonError::AlreadyRunning) => return,
+        Err(_) => return,
+    };
+
+    // 4. 解析数据与日志目录（开发期自动落在仓库 .logs/，便携版同目录，标准版 %LOCALAPPDATA%\Ergonkit）
+    let paths = match AppPaths::resolve_and_prepare() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+
+    // 5. 启动无锁有界异步日志线程（先以默认 INFO 启动，读取配置后立即热同步）
+    let logger_guard = AsyncLogger::start(paths.logs_dir.clone(), LogLevel::Info, 5, 5);
+    let logger = logger_guard.logger();
+    install_panic_hook(Some(logger.clone()));
+
+    let clock = SystemClock::new();
+    let config = load_or_init_config(&paths, &clock, &logger);
+    logger.set_level(config.logging.level);
+
+    let monitors = enumerate_monitors();
+    let boot_health = sample_resource_health();
+    logger.log(
+        LogLevel::Info,
+        LogDomain::App,
+        &format!(
+            "started version=v{APP_VERSION} code={version_code} portable={} monitors={} working_set_kb={} gdi={} user={}",
+            paths.is_portable,
+            monitors.len(),
+            boot_health.working_set_kb,
+            boot_health.gdi_objects,
+            boot_health.user_objects
+        ),
+    );
+
+    let initial_paused = config.general.global_paused;
+    let shared = build_shared_state(APP_VERSION, version_code, config, paths, logger.clone());
+    let mut app_handler = ErgonkitHostHandler {
+        shared: Rc::clone(&shared),
+    };
+
+    // 6. 进入纯事件驱动 Win32 托盘消息泵（空载 0% CPU）
+    let shared_for_ready = Rc::clone(&shared);
+    if let Err(e) = run_tray_host_loop(
+        initial_paused,
+        move |ctx| {
+            bind_configured_hotkeys(ctx, &shared_for_ready);
+            // 启动与托盘/热键注册完毕后修剪初始化冷页，确保静默托盘态 Working Set 远低于 10 MB
+            trim_process_working_set();
+        },
+        &mut app_handler,
+    ) {
+        logger.log(
+            LogLevel::Error,
+            LogDomain::App,
+            &format!("host_loop_failed err={e}"),
+        );
+    }
+
+    // 7. 优雅退出收尾：记录最终资源指标，LoggerGuard Drop 自动冲刷并结束写盘线程
+    let exit_health = sample_resource_health();
+    logger.log(
+        LogLevel::Info,
+        LogDomain::App,
+        &format!(
+            "exiting working_set_kb={} gdi={} user={} handles={} dropped_logs={}",
+            exit_health.working_set_kb,
+            exit_health.gdi_objects,
+            exit_health.user_objects,
+            exit_health.handle_count,
+            logger.dropped_count()
+        ),
+    );
+    drop(logger_guard);
+}
+
+struct ErgonkitHostHandler {
+    shared: Rc<RefCell<AppSharedState>>,
+}
+
+impl HostEventHandler for ErgonkitHostHandler {
+    fn on_event(&mut self, ctx: &mut HostRuntimeContext, event: HostEvent) {
+        match event {
+            HostEvent::TrayDoubleClick | HostEvent::ActivateExistingInstance => {
+                open_or_activate_settings_window(&self.shared);
+            }
+            HostEvent::TrayCommand(cmd) => match cmd {
+                TrayMenuCommand::ToggleGlobalPause => {
+                    let next = !self.shared.borrow().config.general.global_paused;
+                    self.shared.borrow_mut().set_global_paused(next);
+                    ctx.set_tray_paused(next);
+                }
+                TrayMenuCommand::OpenSettings => {
+                    open_or_activate_settings_window(&self.shared);
+                }
+                TrayMenuCommand::ExportDiagnostics => {
+                    let _ = self.shared.borrow().export_diagnostics();
+                }
+                TrayMenuCommand::OpenLogsFolder => {
+                    let logs_dir = self.shared.borrow().paths.logs_dir.clone();
+                    let _ = open_in_explorer(&logs_dir);
+                }
+                TrayMenuCommand::ExitApp => {
+                    if let Some(win) = self.shared.borrow().open_window.as_ref() {
+                        win.close();
+                    }
+                    ctx.request_quit();
+                }
+            },
+            HostEvent::HotkeyTriggered(action) => {
+                let st = self.shared.borrow();
+                let paused = st.config.general.global_paused;
+                st.logger.log(
+                    LogLevel::Info,
+                    LogDomain::App,
+                    &format!("hotkey_triggered action={} global_paused={paused}", action.log_key()),
+                );
+            }
+            HostEvent::DisplayTopologyChanged => {
+                let monitors = enumerate_monitors();
+                self.shared.borrow().logger.log(
+                    LogLevel::Info,
+                    LogDomain::App,
+                    &format!("display_topology_changed monitors={}", monitors.len()),
+                );
+            }
+            HostEvent::PowerResumed => {
+                self.shared
+                    .borrow()
+                    .logger
+                    .log(LogLevel::Info, LogDomain::App, "system_power_resumed");
+            }
+            HostEvent::SystemThemeChanged { is_dark } => {
+                self.shared.borrow().logger.log(
+                    LogLevel::Debug,
+                    LogDomain::Ui,
+                    &format!("system_theme_changed is_dark={is_dark}"),
+                );
+            }
+        }
+
+        // 同步设置窗中触发的全局暂停变更回托盘图标提示
+        let current_paused = self.shared.borrow().config.general.global_paused;
+        ctx.set_tray_paused(current_paused);
+    }
+}
+
+fn bind_configured_hotkeys(ctx: &mut HostRuntimeContext, shared: &Rc<RefCell<AppSharedState>>) {
+    let (cap_enabled, cap_hk, pin_hk, clk_enabled, clk_hk, logger) = {
+        let st = shared.borrow();
+        (
+            st.config.screenshot.enabled,
+            st.config.screenshot.capture_hotkey,
+            st.config.screenshot.pin_hotkey,
+            st.config.clicker.enabled,
+            st.config.clicker.toggle_hotkey,
+            st.logger.clone(),
+        )
+    };
+
+    if cap_enabled {
+        bind_and_log(ctx, HotkeyAction::ScreenshotCapture, cap_hk, &logger);
+        bind_and_log(ctx, HotkeyAction::ScreenshotPin, pin_hk, &logger);
+    }
+    if clk_enabled {
+        bind_and_log(ctx, HotkeyAction::ClickerToggle, clk_hk, &logger);
+    }
+}
+
+fn bind_and_log(
+    ctx: &mut HostRuntimeContext,
+    action: HotkeyAction,
+    spec: ergonkit_core::common::HotkeySpec,
+    logger: &AsyncLogger,
+) {
+    match ctx.bind_hotkey(action, spec) {
+        Ok(()) => logger.log(
+            LogLevel::Info,
+            LogDomain::App,
+            &format!("hotkey_bound action={} key={}", action.log_key(), spec.display_label()),
+        ),
+        Err(e) => logger.log(
+            LogLevel::Warn,
+            LogDomain::App,
+            &format!("hotkey_bind_failed action={} err={e}", action.log_key()),
+        ),
+    }
+}
+
+fn install_panic_hook(logger: Option<AsyncLogger>) {
+    panic::set_hook(Box::new(move |info| {
+        // 铁律：第一行必须先卸载全局低级钩子解锁鼠标，随后再落盘崩溃报告
+        emergency_unhook_all();
+
+        if let Some(ref log) = logger {
+            let current = thread::current();
+            let thread_name = current.name().unwrap_or("unnamed");
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| String::from("unknown"));
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::from("non-string panic payload")
+            };
+            let _ = log.write_crash_report(thread_name, &location, &payload);
+        }
+    }));
 }
