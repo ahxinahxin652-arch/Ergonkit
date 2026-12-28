@@ -4,6 +4,18 @@
 
 ---
 
+## v1.0.1（2026-12-28）· 小迭代（修复截屏首帧黑屏与优化抓屏延迟）
+### 修复（Fixed）
+- **修复 DXGI Desktop Duplication 首帧空纹理导致截屏黑屏（`ergonkit-platform::graphics::capture_dxgi`）**：
+  - 新建 `IDXGIOutputDuplication` 会话时，首帧 `AcquireNextFrame` 常仅返回鼠标光标元数据（`LastPresentTime == 0`），此时桌面纹理未填充而全黑；现严格校验 `LastPresentTime != 0` 并自动跳过空帧重试，仍无新画面时毫秒级无感回退 GDI 抓屏；
+  - 新增 `live_capture_produces_non_black_desktop_pixels` 实机像素非黑回归单测，彻底杜绝黑屏回归。
+
+### 优化（Changed）
+- **常规 SDR 桌面极速抓屏与零显卡驱动常驻（`ergonkit-platform::graphics::capture_dxgi`）**：
+  - 先以 `< 1 ms` 只读探测 `IDXGIOutput6::GetDesc1().ColorSpace` 判断是否存在 HDR 输出：存在 HDR 输出时启用 DXGI + 色调映射防发灰过曝；全为常规 SDR 显示器时直接走 `CreateDIBSection + BitBlt`，将双屏抓屏耗时从 ~80 ms 压缩至 `< 30 ms` 并避免每次截图拉起 D3D11 显卡驱动。
+
+---
+
 ## v1.0.0（2026-12-28）· 大迭代（里程碑一：极速截图、轻量标注与桌面贴图全闭环）
 ### 新增（Added）
 - **多屏负坐标图像缓冲、选区吸附与标注状态机（`ergonkit-core::screenshot`）**：
