@@ -1,9 +1,22 @@
-//! Direct2D / DirectWrite / DXGI 图形子域导出
+//! Direct2D / DXGI / GDI / WIC / 剪贴板 / UIA 图形子域导出
 //!
-//! @description 对上层暴露纯 Safe 的 2D 矢量与文字画布抽象，屏蔽全部 COM / Direct3D11 / DirectComposition 细节
+//! @description 对上层暴露极速抓屏、窗口与异步 UIA 探测、剪贴板双格式读写、标注离屏合成及纯 Safe 的 2D 矢量画布接口
 //! @author Ahxin
 //! @date 2026-12-28
 
+pub mod capture_dxgi;
+pub mod capture_gdi;
+pub mod clipboard_io;
+pub mod composer;
 pub mod d2d;
+pub mod window_probe;
 
+pub use capture_dxgi::{capture_virtual_desktop, CaptureOutcome};
+pub use capture_gdi::capture_virtual_desktop_gdi;
+pub use clipboard_io::{
+    encode_png_bytes, prompt_and_save_png, read_image_from_clipboard, write_image_to_clipboard,
+    write_text_to_clipboard,
+};
+pub use composer::{compose_selection_image, draw_annotation_item_on_rt};
 pub use d2d::{Canvas2D, ColorRgba, D2dWindowSurface, FontWeight, TextAlign, TextStyle};
+pub use window_probe::{snapshot_visible_window_bounds, AsyncUiaProber};

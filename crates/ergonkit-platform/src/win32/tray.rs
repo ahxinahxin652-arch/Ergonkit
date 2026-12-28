@@ -43,6 +43,14 @@ pub enum TrayMenuCommand {
     OpenLogsFolder = 2004,
     /// 安全退出 Ergonkit
     ExitApp = 2005,
+    /// 立即发起极速截图
+    StartScreenshot = 2010,
+    /// 从系统剪贴板直接生成桌面贴图
+    PinFromClipboard = 2011,
+    /// 一键解除全部贴图的鼠标穿透（防贴图点不到无法关闭）
+    DisableAllPinClickThrough = 2012,
+    /// 一键关闭全部桌面贴图
+    CloseAllPins = 2013,
 }
 
 impl TrayMenuCommand {
@@ -53,6 +61,10 @@ impl TrayMenuCommand {
             2003 => Some(Self::ExportDiagnostics),
             2004 => Some(Self::OpenLogsFolder),
             2005 => Some(Self::ExitApp),
+            2010 => Some(Self::StartScreenshot),
+            2011 => Some(Self::PinFromClipboard),
+            2012 => Some(Self::DisableAllPinClickThrough),
+            2013 => Some(Self::CloseAllPins),
             _ => None,
         }
     }
@@ -68,6 +80,8 @@ pub struct TrayHost {
     icon: HICON,
     added: bool,
     paused: bool,
+    active_pins: usize,
+    click_through_pins: usize,
 }
 
 impl TrayHost {
@@ -79,9 +93,17 @@ impl TrayHost {
             icon,
             added: false,
             paused: initial_paused,
+            active_pins: 0,
+            click_through_pins: 0,
         };
         host.add_to_tray()?;
         Ok(host)
+    }
+
+    /// 同步活跃贴图总数与鼠标穿透贴图数（供右键菜单动态展示防锁死恢复入口）
+    pub fn set_pin_counts(&mut self, active_pins: usize, click_through_pins: usize) {
+        self.active_pins = active_pins;
+        self.click_through_pins = click_through_pins;
     }
 
     /// 向系统托盘注册图标（亦用于 TaskbarCreated 后自动自愈重建）
@@ -133,6 +155,35 @@ impl TrayHost {
             "全局暂停（挂起手势与连点）"
         };
         append_menu_item(&menu, pause_flags, TrayMenuCommand::ToggleGlobalPause, pause_text);
+        append_separator(&menu);
+        append_menu_item(
+            &menu,
+            MF_STRING,
+            TrayMenuCommand::StartScreenshot,
+            "立即截图 (F1)",
+        );
+        append_menu_item(
+            &menu,
+            MF_STRING,
+            TrayMenuCommand::PinFromClipboard,
+            "剪贴板贴图 (F3)",
+        );
+        if self.click_through_pins > 0 {
+            append_menu_item(
+                &menu,
+                MF_STRING,
+                TrayMenuCommand::DisableAllPinClickThrough,
+                &format!("解除全部贴图鼠标穿透 ({})", self.click_through_pins),
+            );
+        }
+        if self.active_pins > 0 {
+            append_menu_item(
+                &menu,
+                MF_STRING,
+                TrayMenuCommand::CloseAllPins,
+                &format!("关闭全部桌面贴图 ({})", self.active_pins),
+            );
+        }
         append_separator(&menu);
         append_menu_item(&menu, MF_STRING, TrayMenuCommand::OpenSettings, "打开设置...");
         append_menu_item(

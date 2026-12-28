@@ -13,3 +13,4 @@ workspace = true
 ergonkit-core = { path = "../ergonkit-core" }
 serde_json.workspace = true
 windows.workspace = true
+windows-numerics.workspace = true

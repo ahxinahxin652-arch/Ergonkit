@@ -21,6 +21,7 @@ use ergonkit_platform::win32::{
     save_config, AppPaths, FluentWindowDelegate, FluentWindowHandle, SystemClock,
 };
 use ergonkit_ui::theme::FluentTheme;
+use crate::screenshot::{PinWindowManager, ScreenshotCoordinator};
 use ergonkit_ui::widgets::{
     draw_badge, draw_button, draw_metric_card, draw_nav_item, draw_page_header, draw_setting_card,
     draw_setting_card_with_reserve, draw_toggle_switch, hit_test, HitRegion,
@@ -71,6 +72,7 @@ pub struct AppSharedState {
     pub logger: AsyncLogger,
     pub hook_histogram: LatencyHistogram,
     pub leak_detector: HandleLeakDetector,
+    pub screenshot: Rc<ScreenshotCoordinator>,
     pub open_window: Option<FluentWindowHandle>,
     pub on_pause_changed: Option<Box<dyn FnMut(bool)>>,
 }
@@ -193,6 +195,8 @@ enum ControlId {
     OpenDataDir,
     ToggleScreenshotEnabled,
     ToggleSmartSnap,
+    TriggerCaptureNow,
+    TriggerPinClipboard,
     ToggleGestureEnabled,
     ToggleGestureTrail,
     CycleWheelAction,
@@ -267,6 +271,20 @@ impl SettingsWindowView {
                 let mut st = self.shared.borrow_mut();
                 st.config.screenshot.smart_window_snap = !st.config.screenshot.smart_window_snap;
                 st.persist_config();
+            }
+            ControlId::TriggerCaptureNow => {
+                let (snap, coord) = {
+                    let st = self.shared.borrow();
+                    (
+                        st.config.screenshot.smart_window_snap,
+                        Rc::clone(&st.screenshot),
+                    )
+                };
+                coord.start_capture(snap);
+            }
+            ControlId::TriggerPinClipboard => {
+                let coord = Rc::clone(&self.shared.borrow().screenshot);
+                coord.trigger_pin_from_clipboard();
             }
             ControlId::ToggleGestureEnabled => {
                 let mut st = self.shared.borrow_mut();
@@ -349,7 +367,7 @@ impl SettingsWindowView {
 
         let ver_text = {
             let st = self.shared.borrow();
-            format!("v{} · 原生底座", st.app_version)
+            format!("v{} · 原生效率集", st.app_version)
         };
         let ver_rect = DipRect::from_xywh(18.0, 42.0, sidebar_w - 36.0, 18.0);
         canvas.draw_text(
@@ -533,16 +551,18 @@ impl SettingsWindowView {
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
             "截图与桌面贴图",
-            "DXGI 极速抓屏、轻量标注与无边框置顶贴图（完整引擎将于 v1.0.0 里程碑上线）",
+            "DXGI 极速抓屏（含 HDR 色调映射与 GDI 降级）、7 类轻量标注与无边框置顶桌面贴图",
         );
 
-        let (enabled, smart_snap, cap_hk, pin_hk) = {
+        let (enabled, smart_snap, cap_hk, pin_hk, active_pins) = {
             let st = self.shared.borrow();
+            let pins = st.screenshot.pin_manager().borrow().active_count();
             (
                 st.config.screenshot.enabled,
                 st.config.screenshot.smart_window_snap,
                 st.config.screenshot.capture_hotkey.display_label(),
                 st.config.screenshot.pin_hotkey.display_label(),
+                pins,
             )
         };
 
@@ -609,6 +629,39 @@ impl SettingsWindowView {
             &format!("贴图 {pin_hk}"),
             false,
         );
+        cy += 84.0;
+
+        let c4 = DipRect::from_xywh(x, cy, w, 72.0);
+        draw_setting_card_with_reserve(
+            canvas,
+            theme,
+            c4,
+            "快捷操作与桌面贴图状态",
+            &format!("当前活跃桌面贴图：{active_pins} 张（贴图支持滚轮缩放、Ctrl+滚轮透明度与右键穿透）"),
+            252.0,
+        );
+        let btn_cap = DipRect::from_xywh(c4.right - 236.0, c4.top + 21.0, 108.0, 30.0);
+        let btn_pin = DipRect::from_xywh(c4.right - 120.0, c4.top + 21.0, 104.0, 30.0);
+        draw_button(
+            canvas,
+            theme,
+            btn_cap,
+            "立即截图",
+            true,
+            self.hovered == Some(ControlId::TriggerCaptureNow),
+        );
+        draw_button(
+            canvas,
+            theme,
+            btn_pin,
+            "剪贴板贴图",
+            false,
+            self.hovered == Some(ControlId::TriggerPinClipboard),
+        );
+        self.hits
+            .push(HitRegion::new(ControlId::TriggerCaptureNow, btn_cap));
+        self.hits
+            .push(HitRegion::new(ControlId::TriggerPinClipboard, btn_pin));
     }
 
     fn paint_gesture_tab(
@@ -854,10 +907,12 @@ impl SettingsWindowView {
             )
         };
         let health = self.cached_health;
-        let ws_mb = health.working_set_mb();
-        let ws_color = if ws_mb < 10.0 {
+        let pws_mb = health.private_working_set_mb();
+        let total_ws_mb = health.working_set_mb();
+        // 开窗期专用工作集 < 16 MB 为绿色健康态（托盘静默态自动回落 < 2 MB）
+        let ws_color = if pws_mb < 16.0 {
             theme.status_ok
-        } else if ws_mb < 15.0 {
+        } else if pws_mb < 25.0 {
             theme.status_warn
         } else {
             theme.status_error
@@ -875,14 +930,14 @@ impl SettingsWindowView {
         let row1_y = y + 70.0;
         let card_h = 88.0;
 
-        // 第一行：3 项指标卡
+        // 第一行：3 项指标卡（主值对齐任务管理器专用工作集）
         draw_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x, row1_y, col3_w, card_h),
-            "当前工作集内存",
-            &format!("{ws_mb:.2} MB"),
-            "静默目标 < 10 MB（关窗即回落）",
+            "专用工作集内存 (任务管理器)",
+            &format!("{pws_mb:.2} MB"),
+            &format!("总工作集 {total_ws_mb:.1} MB · 关窗即回落"),
             ws_color,
         );
         draw_metric_card(
@@ -1128,6 +1183,8 @@ pub fn build_shared_state(
     logger: AsyncLogger,
 ) -> Rc<RefCell<AppSharedState>> {
     let os_info = query_windows_version();
+    let pin_mgr = PinWindowManager::new(logger.clone());
+    let screenshot = Rc::new(ScreenshotCoordinator::new(pin_mgr, logger.clone()));
     Rc::new(RefCell::new(AppSharedState {
         app_version: app_version.to_string(),
         version_code,
@@ -1138,6 +1195,7 @@ pub fn build_shared_state(
         logger,
         hook_histogram: LatencyHistogram::new(),
         leak_detector: HandleLeakDetector::new(),
+        screenshot,
         open_window: None,
         on_pause_changed: None,
     }))

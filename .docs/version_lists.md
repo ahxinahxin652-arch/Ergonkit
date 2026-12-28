@@ -4,6 +4,26 @@
 
 ---
 
+## v1.0.0（2026-12-28）· 大迭代（里程碑一：极速截图、轻量标注与桌面贴图全闭环）
+### 新增（Added）
+- **多屏负坐标图像缓冲、选区吸附与标注状态机（`ergonkit-core::screenshot`）**：
+  - 落地 `BgraImage`（副屏负坐标虚拟桌面拼接、无损裁切、像素 RGB/`#HEX` 拾取、网格均值不可逆马赛克与 IEEE-754 `f16` scRGB HDR→SDR 色调映射）；
+  - 落地 `SelectionModel`（子控件最小面积优先吸附、单点锁定窗口、自由框选、8 方向控制柄缩放、方向键/`Shift+方向键` `1 px` 微调及工具栏/放大镜防出屏自动翻转算法）；
+  - 落地 `AnnotationTool`（矩形、椭圆、燕尾箭头、自由画笔、马赛克、自动递增序号气泡、文字共 7 类高频工具）、6 色调色板、3 档粗细与 `UndoRedoStack`（`Ctrl+Z`/`Ctrl+Y` 撤销重做并自动回退序号计数），以及 `PinTransformState`（`10%–500%` 锚点无漂移缩放、`20%–100%` 透明度与穿透态），全量 23 项纯逻辑单元测试通过。
+- **DXGI+HDR+GDI 极速抓屏、窗口/UIA 双阶探测与剪贴板双格式直发（`ergonkit-platform::graphics`）**：
+  - 实现按需逐输出 `IDXGIOutput1::DuplicateOutput` 捕获（兼容 `B8G8R8A8_UNORM`、`R16G16B16A16_FLOAT` HDR 与 `R10G10B10A2`，抓屏完毕即刻释放 `OutputDuplication` 并调用 `IDXGIDevice3::Trim()` 绝不后台常驻占独显），遇静止帧短超时、混合显卡或 RDP 会话毫秒级无感自动降级 `GdiFallbackCapturer`（`CreateDIBSection` + `BitBlt`）；
+  - 实现 `snapshot_visible_window_bounds`（`EnumWindows` + `DWMWA_CLOAKED` + `DWMWA_EXTENDED_FRAME_BOUNDS` 剔除阴影同步快扫）与 `AsyncUiaProber` 后台独立线程异步探测光标下 UI Automation 子控件矩形；
+  - 实现 `compose_selection_image`（WIC + Direct2D 离屏 1:1 合成标注与马赛克）、`write_image_to_clipboard`（`CF_DIBV5` 自底向上 + WIC `"PNG"` 双格式直发，兼容微信/飞书/钉钉/浏览器/图像软件）、`read_image_from_clipboard`（解码剪贴板 PNG/DIB 供 `F3` 贴图）与 `prompt_and_save_png` 原生另存为对话框。
+- **全虚拟桌面冻结遮罩、悬浮工具栏与无边框置顶桌面贴图（`ergonkit-platform::win32` / `ergonkit-features::screenshot` / `ergonkit-app`）**：
+  - 落地 `ScreenshotCoordinator`、全虚拟桌面遮罩 `OverlayWindow`、`11×11` 最近邻像素放大镜（按 `C` 复制 `#HEX` 色值）与自适应屏幕 DPI 的 `AnnotationToolbar`；双击选区、`Enter` 或点击「完成」固定复制剪贴板并退出，点击「贴图」或按 `F3` 像素级原位生成桌面贴图，退出即释放全屏位图并修剪工作集；
+  - 落地 `PinWindowManager` 与 `WS_EX_TOPMOST | WS_EX_LAYERED` 无边框贴图窗（支持拖拽、滚轮缩放、`Ctrl+滚轮` 透明度、右键菜单、双击/`Esc` 关闭及 `WS_EX_TRANSPARENT` 鼠标穿透），并在系统托盘菜单与设置页同步接入「立即截图 (F1)」「剪贴板贴图 (F3)」「解除全部贴图鼠标穿透」与「关闭全部桌面贴图」入口。
+
+### 优化（Changed）
+- **诊断面板内存口径与 Windows 任务管理器对齐（`ergonkit-platform::diagnostics::sample_resource_health` / `SettingsWindow`）**：
+  - 基于 `PROCESS_MEMORY_COUNTERS_EX2` 精确采集进程独占物理页（`PrivateWorkingSetSize`），将诊断页第 1 张健康卡片主值对齐为与任务管理器「进程」页一致的专用工作集，副标题同步展示含系统共享 DLL 的总工作集。
+
+---
+
 ## v0.1.1（2026-12-28）· 小迭代（设置窗低内存渲染与界面打磨）
 ### 优化（Changed）
 - **设置窗切换轻量纯软件 Direct2D 管线与资源缓存（`ergonkit-platform::graphics::D2dWindowSurface`）**：

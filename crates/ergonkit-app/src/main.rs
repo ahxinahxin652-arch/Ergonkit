@@ -124,6 +124,14 @@ struct ErgonkitHostHandler {
 impl HostEventHandler for ErgonkitHostHandler {
     fn on_event(&mut self, ctx: &mut HostRuntimeContext, event: HostEvent) {
         match event {
+            HostEvent::BeforeTrayMenuOpen => {
+                let (active_pins, ct_pins) = {
+                    let st = self.shared.borrow();
+                    let pm = st.screenshot.pin_manager().borrow();
+                    (pm.active_count(), pm.click_through_count())
+                };
+                ctx.set_tray_pin_counts(active_pins, ct_pins);
+            }
             HostEvent::TrayDoubleClick | HostEvent::ActivateExistingInstance => {
                 open_or_activate_settings_window(&self.shared);
             }
@@ -132,6 +140,28 @@ impl HostEventHandler for ErgonkitHostHandler {
                     let next = !self.shared.borrow().config.general.global_paused;
                     self.shared.borrow_mut().set_global_paused(next);
                     ctx.set_tray_paused(next);
+                }
+                TrayMenuCommand::StartScreenshot => {
+                    let (snap, coord) = {
+                        let st = self.shared.borrow();
+                        (
+                            st.config.screenshot.smart_window_snap,
+                            Rc::clone(&st.screenshot),
+                        )
+                    };
+                    coord.start_capture(snap);
+                }
+                TrayMenuCommand::PinFromClipboard => {
+                    let coord = Rc::clone(&self.shared.borrow().screenshot);
+                    coord.trigger_pin_from_clipboard();
+                }
+                TrayMenuCommand::DisableAllPinClickThrough => {
+                    let pm = Rc::clone(self.shared.borrow().screenshot.pin_manager());
+                    pm.borrow_mut().disable_all_click_through();
+                }
+                TrayMenuCommand::CloseAllPins => {
+                    let pm = Rc::clone(self.shared.borrow().screenshot.pin_manager());
+                    pm.borrow().close_all();
                 }
                 TrayMenuCommand::OpenSettings => {
                     open_or_activate_settings_window(&self.shared);
@@ -144,6 +174,8 @@ impl HostEventHandler for ErgonkitHostHandler {
                     let _ = open_in_explorer(&logs_dir);
                 }
                 TrayMenuCommand::ExitApp => {
+                    let coord = Rc::clone(&self.shared.borrow().screenshot);
+                    coord.shutdown_all();
                     if let Some(win) = self.shared.borrow().open_window.as_ref() {
                         win.close();
                     }
@@ -151,13 +183,33 @@ impl HostEventHandler for ErgonkitHostHandler {
                 }
             },
             HostEvent::HotkeyTriggered(action) => {
-                let st = self.shared.borrow();
-                let paused = st.config.general.global_paused;
-                st.logger.log(
+                let (paused, ss_enabled, smart_snap, coord, logger) = {
+                    let st = self.shared.borrow();
+                    (
+                        st.config.general.global_paused,
+                        st.config.screenshot.enabled,
+                        st.config.screenshot.smart_window_snap,
+                        Rc::clone(&st.screenshot),
+                        st.logger.clone(),
+                    )
+                };
+                logger.log(
                     LogLevel::Info,
                     LogDomain::App,
-                    &format!("hotkey_triggered action={} global_paused={paused}", action.log_key()),
+                    &format!(
+                        "hotkey_triggered action={} global_paused={paused}",
+                        action.log_key()
+                    ),
                 );
+                match action {
+                    HotkeyAction::ScreenshotCapture if ss_enabled => {
+                        coord.start_capture(smart_snap);
+                    }
+                    HotkeyAction::ScreenshotPin if ss_enabled => {
+                        coord.trigger_pin_from_clipboard();
+                    }
+                    _ => {}
+                }
             }
             HostEvent::DisplayTopologyChanged => {
                 let monitors = enumerate_monitors();
@@ -182,9 +234,28 @@ impl HostEventHandler for ErgonkitHostHandler {
             }
         }
 
-        // 同步设置窗中触发的全局暂停变更回托盘图标提示
-        let current_paused = self.shared.borrow().config.general.global_paused;
+        // 同步设置窗中触发的开关状态与贴图计数至托盘与全局热键
+        let (current_paused, ss_enabled, cap_hk, pin_hk, active_pins, ct_pins) = {
+            let st = self.shared.borrow();
+            let pm = st.screenshot.pin_manager().borrow();
+            (
+                st.config.general.global_paused,
+                st.config.screenshot.enabled,
+                st.config.screenshot.capture_hotkey,
+                st.config.screenshot.pin_hotkey,
+                pm.active_count(),
+                pm.click_through_count(),
+            )
+        };
         ctx.set_tray_paused(current_paused);
+        ctx.set_tray_pin_counts(active_pins, ct_pins);
+        if ss_enabled {
+            let _ = ctx.bind_hotkey(HotkeyAction::ScreenshotCapture, cap_hk);
+            let _ = ctx.bind_hotkey(HotkeyAction::ScreenshotPin, pin_hk);
+        } else {
+            ctx.unbind_hotkey(HotkeyAction::ScreenshotCapture);
+            ctx.unbind_hotkey(HotkeyAction::ScreenshotPin);
+        }
     }
 }
 

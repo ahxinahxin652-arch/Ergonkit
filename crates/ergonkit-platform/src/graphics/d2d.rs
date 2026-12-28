@@ -13,11 +13,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_ROUNDED_RECT,
 };
+use windows_numerics::Vector2;
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -64,7 +65,7 @@ impl ColorRgba {
         }
     }
 
-    fn to_d2d(self) -> D2D1_COLOR_F {
+    pub(crate) fn to_d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: self.r,
             g: self.g,
@@ -132,6 +133,7 @@ pub trait Canvas2D {
     fn clear(&mut self, color: ColorRgba);
     fn fill_rounded_rect(&mut self, rect: DipRect, radius: f32, color: ColorRgba);
     fn stroke_rounded_rect(&mut self, rect: DipRect, radius: f32, color: ColorRgba, width: f32);
+    fn stroke_ellipse(&mut self, rect: DipRect, color: ColorRgba, width: f32);
     fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: ColorRgba);
     fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: ColorRgba, width: f32);
     fn draw_text(&mut self, text: &str, rect: DipRect, style: TextStyle);
@@ -369,32 +371,37 @@ impl Canvas2D for D2dFrameCanvas<'_> {
         }
     }
 
+    fn stroke_ellipse(&mut self, rect: DipRect, color: ColorRgba, width: f32) {
+        self.set_brush_color(color);
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2::new(cx, cy),
+            radiusX: rect.width() * 0.5,
+            radiusY: rect.height() * 0.5,
+        };
+        // SAFETY: 使用已预分配的复用画刷描边抗锯齿椭圆
+        unsafe {
+            self.rt.DrawEllipse(&ellipse, self.brush, width, None);
+        }
+    }
+
     fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: ColorRgba) {
         let rect = DipRect::new(cx - radius, cy - radius, cx + radius, cy + radius);
         self.fill_rounded_rect(rect, radius, color);
     }
 
     fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: ColorRgba, width: f32) {
-        let half = (width.max(0.5)) * 0.5;
-        let rect = if (x1 - x2).abs() <= 0.01 {
-            D2D_RECT_F {
-                left: x1 - half,
-                top: y1.min(y2),
-                right: x1 + half,
-                bottom: y1.max(y2),
-            }
-        } else {
-            D2D_RECT_F {
-                left: x1.min(x2),
-                top: y1 - half,
-                right: x1.max(x2),
-                bottom: y1 + half,
-            }
-        };
         self.set_brush_color(color);
-        // SAFETY: 使用复用画刷填充像素对齐分割线
+        // SAFETY: 使用复用画刷绘制任意角度抗锯齿直线
         unsafe {
-            self.rt.FillRectangle(&rect, self.brush);
+            self.rt.DrawLine(
+                Vector2::new(x1, y1),
+                Vector2::new(x2, y2),
+                self.brush,
+                width,
+                None,
+            );
         }
     }
 

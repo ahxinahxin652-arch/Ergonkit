@@ -41,6 +41,8 @@ use crate::graphics::{Canvas2D, D2dWindowSurface};
 /// 后台宿主事件（由 Win32 消息泵转换为纯 Safe 领域事件）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostEvent {
+    /// 即将弹出托盘右键菜单（供业务层同步最新贴图计数与状态）
+    BeforeTrayMenuOpen,
     /// 点击托盘菜单项
     TrayCommand(TrayMenuCommand),
     /// 双击托盘图标（打开或激活设置窗）
@@ -74,6 +76,11 @@ impl HostRuntimeContext {
     /// 更新托盘「全局暂停」视觉状态
     pub fn set_tray_paused(&mut self, paused: bool) {
         self.tray.set_paused(paused);
+    }
+
+    /// 同步活跃桌面贴图与鼠标穿透计数至托盘右键菜单
+    pub fn set_tray_pin_counts(&mut self, active_pins: usize, click_through_pins: usize) {
+        self.tray.set_pin_counts(active_pins, click_through_pins);
     }
 
     /// 绑定或更新全局热键
@@ -229,6 +236,9 @@ unsafe extern "system" fn host_wnd_proc(
             let mouse_event = lparam.0 as u32;
             match mouse_event {
                 WM_RBUTTONUP => {
+                    state
+                        .handler
+                        .on_event(&mut state.ctx, HostEvent::BeforeTrayMenuOpen);
                     let _ = state.ctx.tray.show_context_menu();
                 }
                 WM_LBUTTONDBLCLK => {

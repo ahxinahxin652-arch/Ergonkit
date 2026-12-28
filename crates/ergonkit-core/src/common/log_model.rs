@@ -161,6 +161,9 @@ impl LogRecord {
 /// @date 2026-12-28
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResourceHealthSnapshot {
+    /// 与任务管理器「进程」页一致的专用工作集（Private Working Set）
+    pub private_working_set_kb: u64,
+    /// 含系统共享 DLL / 字体页的总工作集（WorkingSetSize）
     pub working_set_kb: u64,
     pub private_bytes_kb: u64,
     pub gdi_objects: u32,
@@ -169,12 +172,22 @@ pub struct ResourceHealthSnapshot {
 }
 
 impl ResourceHealthSnapshot {
-    /// 工作集内存（单位 MB，保留两位小数展示用）
+    /// 专用工作集内存（单位 MB，与任务管理器一致）
+    pub fn private_working_set_mb(self) -> f64 {
+        let kb = if self.private_working_set_kb > 0 {
+            self.private_working_set_kb
+        } else {
+            self.working_set_kb
+        };
+        kb as f64 / 1024.0
+    }
+
+    /// 总工作集内存（单位 MB，含共享 DLL）
     pub fn working_set_mb(self) -> f64 {
         self.working_set_kb as f64 / 1024.0
     }
 
-    /// 私有字节（单位 MB）
+    /// 私有提交字节（单位 MB）
     pub fn private_bytes_mb(self) -> f64 {
         self.private_bytes_kb as f64 / 1024.0
     }
@@ -258,7 +271,12 @@ impl DiagnosticsFormatter {
 
         out.push_str("[1] 内存与句柄健康采样\n");
         out.push_str(&format!(
-            "  Working Set   : {:.2} MB ({} KB)\n",
+            "  Private WS    : {:.2} MB ({} KB) [对齐任务管理器]\n",
+            snapshot.health.private_working_set_mb(),
+            snapshot.health.private_working_set_kb
+        ));
+        out.push_str(&format!(
+            "  Total WS      : {:.2} MB ({} KB) [含共享系统 DLL]\n",
             snapshot.health.working_set_mb(),
             snapshot.health.working_set_kb
         ));
@@ -369,6 +387,7 @@ mod tests {
                 is_primary: true,
             }],
             health: ResourceHealthSnapshot {
+                private_working_set_kb: 3_072,
                 working_set_kb: 6_144,
                 private_bytes_kb: 4_096,
                 gdi_objects: 22,

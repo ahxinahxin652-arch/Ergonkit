@@ -1,5 +1,13 @@
-//! 极速截图、标注工具栏与桌面贴图业务编排子域
+//! 极速截图、轻量标注与桌面贴图业务编排子域导出
 //!
-//! @description 协调抓屏会话、窗口吸附、标注交互与贴图全生命周期管理及显存回收
+//! @description 导出截图会话协调器 ScreenshotCoordinator、悬浮标注工具栏与桌面贴图管理器 PinWindowManager
 //! @author Ahxin
-//! @date 2026-12-27
+//! @date 2026-12-28
+
+pub mod pin_manager;
+pub mod session;
+pub mod toolbar;
+
+pub use pin_manager::PinWindowManager;
+pub use session::ScreenshotCoordinator;
+pub use toolbar::{AnnotationToolbar, ToolbarAction};
