@@ -4,6 +4,20 @@
 
 ---
 
+## v0.1.1（2026-12-28）· 小迭代（设置窗低内存渲染与界面打磨）
+### 优化（Changed）
+- **设置窗切换轻量纯软件 Direct2D 管线与资源缓存（`ergonkit-platform::graphics::D2dWindowSurface`）**：
+  - 将设置窗渲染器由硬件 `D3D11 + DXGI SwapChain + DirectComposition` 重构为纯软件 `ID2D1HwndRenderTarget(D2D1_RENDER_TARGET_TYPE_SOFTWARE)`，彻底避免打开轻量设置页时加载几十 MB 显卡用户态 3D 驱动 DLL；
+  - 预分配并复用单支 `ID2D1SolidColorBrush`（通过 `SetColor` 原地切换）与按样式键去重的 `IDWriteTextFormat` 缓存表，消除每帧与 2 秒定时刷新时的重复 COM 分配和内存漂移。
+- **暗色主题视觉对比度优化（`ergonkit-ui::theme::FluentTheme` / `ergonkit-platform::win32::window_host`）**：
+  - 保留 Win11 沉浸暗色标题栏与系统圆角，客户区采用高对比度深色不透明 Fluent 2 面板并提升次级文案亮度，解决失焦态浅灰底导致副标题与版本号发灰难辨的问题。
+
+### 修复（Fixed）
+- **修复设置卡片多按钮区域遮挡左侧说明文案（`ergonkit-ui::widgets::draw_setting_card_with_reserve` / `ergonkit-features::settings::window`）**：
+  - 新增支持自定义右侧预留宽度的卡片绘制接口，为「诊断快照与本地日志目录」（272 DIP）、「异步日志级别热切换」（236 DIP）与双快捷键卡片精确预留右侧控件空间，彻底消除文字与按钮重叠。
+
+---
+
 ## v0.1.0（2026-12-28）· 中迭代（架构底座）
 ### 新增（Added）
 - **PE 资源与 `PerMonitorV2` 清单自动嵌入（`crates/ergonkit-app/build.rs`）**：

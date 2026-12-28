@@ -12,12 +12,11 @@ use ergonkit_core::common::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWCP_ROUND,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -488,7 +487,7 @@ pub fn create_fluent_window(
 fn apply_dwm_appearance(
     hwnd: HWND,
     is_dark: bool,
-    supports_mica: bool,
+    _supports_mica: bool,
     supports_rounded: bool,
 ) -> bool {
     let dark_val: i32 = if is_dark { 1 } else { 0 };
@@ -515,27 +514,7 @@ fn apply_dwm_appearance(
         }
     }
 
-    if supports_mica {
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let backdrop = DWMSBT_MAINWINDOW.0;
-        // SAFETY: 将 DWM Mica 材质延展至整个客户区并启用主窗体 Mica 材质
-        unsafe {
-            let ext_ok = DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok();
-            let mica_ok = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&backdrop as *const i32).cast::<c_void>(),
-                size_of::<i32>() as u32,
-            )
-            .is_ok();
-            return ext_ok && mica_ok;
-        }
-    }
+    // 轻量设置窗采用纯软件 Direct2D 不透明现代 Fluent 表面（免加载 D3D11/DXGI 显卡驱动，避免失焦 Mica 发灰）
     false
 }
 

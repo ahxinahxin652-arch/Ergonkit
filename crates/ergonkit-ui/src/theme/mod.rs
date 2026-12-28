@@ -57,35 +57,35 @@ impl FluentTheme {
             window_clear: if mica_active {
                 ColorRgba::TRANSPARENT
             } else {
-                ColorRgba::from_rgb_u8(32, 32, 36, 1.0)
+                ColorRgba::from_rgb_u8(28, 29, 34, 1.0)
             },
             sidebar_bg: if mica_active {
-                ColorRgba::from_rgb_u8(24, 24, 28, 0.32)
+                ColorRgba::from_rgb_u8(24, 24, 28, 0.72)
             } else {
-                ColorRgba::from_rgb_u8(26, 26, 30, 1.0)
+                ColorRgba::from_rgb_u8(22, 23, 27, 1.0)
             },
             content_bg: if mica_active {
-                ColorRgba::from_rgb_u8(34, 34, 38, 0.42)
+                ColorRgba::from_rgb_u8(32, 33, 38, 0.78)
             } else {
-                ColorRgba::from_rgb_u8(32, 32, 36, 1.0)
+                ColorRgba::from_rgb_u8(30, 31, 36, 1.0)
             },
-            divider: ColorRgba::from_rgb_u8(255, 255, 255, 0.08),
+            divider: ColorRgba::from_rgb_u8(255, 255, 255, 0.09),
             card_bg: if mica_active {
-                ColorRgba::from_rgb_u8(46, 46, 52, 0.72)
+                ColorRgba::from_rgb_u8(46, 47, 54, 0.86)
             } else {
-                ColorRgba::from_rgb_u8(43, 43, 48, 1.0)
+                ColorRgba::from_rgb_u8(41, 42, 49, 1.0)
             },
-            card_border: ColorRgba::from_rgb_u8(255, 255, 255, 0.09),
-            nav_selected_bg: ColorRgba::from_rgb_u8(255, 255, 255, 0.08),
-            nav_hover_bg: ColorRgba::from_rgb_u8(255, 255, 255, 0.045),
-            control_bg: ColorRgba::from_rgb_u8(58, 58, 66, 0.85),
-            control_hover: ColorRgba::from_rgb_u8(70, 70, 78, 0.92),
-            control_border: ColorRgba::from_rgb_u8(255, 255, 255, 0.12),
+            card_border: ColorRgba::from_rgb_u8(255, 255, 255, 0.10),
+            nav_selected_bg: ColorRgba::from_rgb_u8(255, 255, 255, 0.10),
+            nav_hover_bg: ColorRgba::from_rgb_u8(255, 255, 255, 0.055),
+            control_bg: ColorRgba::from_rgb_u8(56, 58, 66, 0.95),
+            control_hover: ColorRgba::from_rgb_u8(69, 71, 82, 1.0),
+            control_border: ColorRgba::from_rgb_u8(255, 255, 255, 0.14),
             accent: ColorRgba::from_rgb_u8(76, 194, 255, 1.0),
             accent_hover: ColorRgba::from_rgb_u8(102, 206, 255, 1.0),
             accent_text: ColorRgba::from_rgb_u8(12, 18, 24, 1.0),
-            text_primary: ColorRgba::from_rgb_u8(245, 246, 248, 1.0),
-            text_secondary: ColorRgba::from_rgb_u8(170, 174, 184, 1.0),
+            text_primary: ColorRgba::from_rgb_u8(246, 247, 250, 1.0),
+            text_secondary: ColorRgba::from_rgb_u8(184, 189, 202, 1.0),
             badge_bg: ColorRgba::from_rgb_u8(76, 194, 255, 0.16),
             status_ok: ColorRgba::from_rgb_u8(108, 203, 95, 1.0),
             status_warn: ColorRgba::from_rgb_u8(252, 211, 77, 1.0),

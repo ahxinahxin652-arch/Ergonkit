@@ -23,7 +23,7 @@ use ergonkit_platform::win32::{
 use ergonkit_ui::theme::FluentTheme;
 use ergonkit_ui::widgets::{
     draw_badge, draw_button, draw_metric_card, draw_nav_item, draw_page_header, draw_setting_card,
-    draw_toggle_switch, hit_test, HitRegion,
+    draw_setting_card_with_reserve, draw_toggle_switch, hit_test, HitRegion,
 };
 
 /// 设置页左侧 5 栏导航枚举
@@ -509,11 +509,8 @@ impl SettingsWindowView {
 
         // 4. 运行环境与版本卡片
         let c4 = DipRect::from_xywh(x, cy, w, 72.0);
-        let about_desc = format!(
-            "{os_line} · 纯原生 Rust + Direct2D ({})",
-            if theme.mica_active { "Win11 Mica 已启用" } else { "纯色主题降级" }
-        );
-        draw_setting_card(canvas, theme, c4, &version_line, &about_desc);
+        let about_desc = format!("{os_line} · 纯原生 Rust + 轻量软件 Direct2D（零 D3D11 驱动常驻）");
+        draw_setting_card_with_reserve(canvas, theme, c4, &version_line, &about_desc, 132.0);
         draw_badge(
             canvas,
             theme,
@@ -589,13 +586,14 @@ impl SettingsWindowView {
         self.hits.push(HitRegion::new(ControlId::ToggleSmartSnap, sw2));
         cy += 80.0;
 
-        let c3 = DipRect::from_xywh(x, cy, w, 68.0);
-        draw_setting_card(
+        let c3 = DipRect::from_xywh(x, cy, w, 72.0);
+        draw_setting_card_with_reserve(
             canvas,
             theme,
             c3,
             "默认全局快捷键",
             "双击选区与 Enter 固定执行「复制到剪贴板并退出」；贴图通过工具栏或贴图热键触发",
+            172.0,
         );
         draw_badge(
             canvas,
@@ -805,13 +803,14 @@ impl SettingsWindowView {
             .push(HitRegion::new(ControlId::ToggleClickerMiniBar, sw2));
         cy += 80.0;
 
-        let c3 = DipRect::from_xywh(x, cy, w, 68.0);
-        draw_setting_card(
+        let c3 = DipRect::from_xywh(x, cy, w, 72.0);
+        draw_setting_card_with_reserve(
             canvas,
             theme,
             c3,
             "当前默认热键与点击间隔",
             "按 ESC 或连点热键可在 5 ms 内紧急中断并自动补发弹起防卡键",
+            184.0,
         );
         draw_badge(
             canvas,
@@ -945,15 +944,16 @@ impl SettingsWindowView {
             },
         );
 
-        // 第三行：日志级别热切换卡片
+        // 第三行：日志级别热切换卡片（右侧 3 枚按钮，预留 236 DIP）
         let row3_y = row2_y + card_h + 16.0;
         let log_card = DipRect::from_xywh(x, row3_y, w, 68.0);
-        draw_setting_card(
+        draw_setting_card_with_reserve(
             canvas,
             theme,
             log_card,
             "异步日志级别热切换",
             &format!("5 MB × 5 自动轮转 · 已丢弃低级日志 {dropped} 条"),
+            236.0,
         );
         let levels = [LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
         let seg_w = 64.0;
@@ -977,15 +977,16 @@ impl SettingsWindowView {
             self.hits.push(HitRegion::new(cid, rect));
         }
 
-        // 第四行：诊断快照与打开 .logs/
+        // 第四行：诊断快照与打开 .logs/（右侧双按钮共宽 252 DIP，预留 272 DIP 彻底杜绝重叠）
         let row4_y = row3_y + 80.0;
-        let act_card = DipRect::from_xywh(x, row4_y, w, 68.0);
-        draw_setting_card(
+        let act_card = DipRect::from_xywh(x, row4_y, w, 72.0);
+        draw_setting_card_with_reserve(
             canvas,
             theme,
             act_card,
             "诊断快照与本地日志目录",
             "一键汇总内存、句柄、显示器拓扑与近期运行日志导出至 .logs/",
+            272.0,
         );
         let btn_export = DipRect::from_xywh(act_card.right - 252.0, act_card.top + 19.0, 126.0, 30.0);
         let btn_logs = DipRect::from_xywh(act_card.right - 118.0, act_card.top + 19.0, 102.0, 30.0);

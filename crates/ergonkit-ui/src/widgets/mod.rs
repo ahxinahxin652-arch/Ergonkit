@@ -108,7 +108,7 @@ pub fn draw_page_header(
     );
 }
 
-/// 绘制标准 Fluent 圆角设置卡片（标题 + 说明文案）
+/// 绘制标准 Fluent 圆角设置卡片（默认右侧预留 170 DIP 控件区）
 pub fn draw_setting_card(
     canvas: &mut dyn Canvas2D,
     theme: &FluentTheme,
@@ -116,11 +116,23 @@ pub fn draw_setting_card(
     title: &str,
     description: &str,
 ) {
+    draw_setting_card_with_reserve(canvas, theme, rect, title, description, 170.0);
+}
+
+/// 绘制支持自定义右侧预留宽度的 Fluent 圆角设置卡片（避免多按钮组遮挡左侧说明文字）
+pub fn draw_setting_card_with_reserve(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    title: &str,
+    description: &str,
+    right_reserve_dip: f32,
+) {
     canvas.fill_rounded_rect(rect, 8.0, theme.card_bg);
     canvas.stroke_rounded_rect(rect, 8.0, theme.card_border, 1.0);
 
-    let text_right = (rect.right - 170.0).max(rect.left + 120.0);
-    let title_rect = DipRect::new(rect.left + 16.0, rect.top + 12.0, text_right, rect.top + 32.0);
+    let text_right = (rect.right - right_reserve_dip).max(rect.left + 120.0);
+    let title_rect = DipRect::new(rect.left + 16.0, rect.top + 11.0, text_right, rect.top + 31.0);
     canvas.draw_text(
         title,
         title_rect,
@@ -136,9 +148,9 @@ pub fn draw_setting_card(
 
     let desc_rect = DipRect::new(
         rect.left + 16.0,
-        rect.top + 34.0,
+        rect.top + 33.0,
         text_right,
-        rect.bottom - 10.0,
+        rect.bottom - 8.0,
     );
     canvas.draw_text(
         description,
