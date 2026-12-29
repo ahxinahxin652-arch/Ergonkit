@@ -1,12 +1,12 @@
-//! 共享图像处理工具栏纯逻辑布局与命中测试模型（ToolbarLayout）
+//! 共享图像处理图标工具栏纯逻辑布局与命中测试模型（ToolbarLayout）
 //!
-//! @description 统一计算截图模式（Screenshot）与贴图编辑模式（PinEdit）的工具栏防出屏位置、
-//!              PerMonitorV2 DPI 缩放尺寸、子调色栏几何及局部/虚拟坐标命中测试，100% 脱离 Win32 与渲染细节
+//! @description 统一计算截图模式（Screenshot）与贴图编辑模式（PinEdit）的紧凑纯图标工具栏防出屏位置、
+//!              PerMonitorV2 DPI 缩放尺寸、子调色栏、防裁切透明悬浮提示带（Tooltip Band）与命中测试，100% 脱离 Win32
 //! @author Ahxin
 //! @date 2026-12-29
 
 use crate::common::{
-    dpi_scale, DipPoint, DipRect, MonitorInfo, PhysicalPoint, PhysicalRect, PhysicalSize,
+    dpi_scale, DipPoint, DipRect, MonitorInfo, PhysicalPoint, PhysicalRect, PhysicalSize, TextKey,
     STANDARD_DPI,
 };
 
@@ -20,9 +20,9 @@ use super::image_buffer::PixelRgb;
 /// @date 2026-12-29
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarMode {
-    /// 普通截图模式：撤销 / 重做 / 贴图 / 保存 / 取消 / 完成（复制并退出）
+    /// 普通截图模式：7 标注工具 | 撤销 / 重做 | 取消 / 贴图 / 保存 / 完成复制
     Screenshot,
-    /// 贴图编辑模式：撤销 / 重做 / 复制 / 保存 / 完成（收起工具栏并保留标注）
+    /// 贴图编辑模式：7 标注工具 | 撤销 / 重做 | 复制 / 保存 / 完成收起
     PinEdit,
 }
 
@@ -41,11 +41,36 @@ pub enum ToolbarAction {
     Finish,
 }
 
-/// 主工具栏按钮几何与视觉状态描述（坐标为工具栏局部 96-DPI 像素空间）
+impl ToolbarAction {
+    /// 返回该动作对应的多语言悬浮提示键（供鼠标悬停图标时从当前单语言 LocaleCatalog 取词）
+    pub const fn tooltip_key(self, mode: ToolbarMode) -> Option<TextKey> {
+        match self {
+            Self::SelectTool(AnnotationTool::Rect) => Some(TextKey::ToolRect),
+            Self::SelectTool(AnnotationTool::Ellipse) => Some(TextKey::ToolEllipse),
+            Self::SelectTool(AnnotationTool::Arrow) => Some(TextKey::ToolArrow),
+            Self::SelectTool(AnnotationTool::Freehand) => Some(TextKey::ToolFreehand),
+            Self::SelectTool(AnnotationTool::Mosaic) => Some(TextKey::ToolMosaic),
+            Self::SelectTool(AnnotationTool::StepBadge) => Some(TextKey::ToolStepBadge),
+            Self::SelectTool(AnnotationTool::Text) => Some(TextKey::ToolText),
+            Self::Undo => Some(TextKey::ToolUndo),
+            Self::Redo => Some(TextKey::ToolRedo),
+            Self::PinSelection => Some(TextKey::ToolPin),
+            Self::CopyImage => Some(TextKey::ToolCopy),
+            Self::SavePng => Some(TextKey::ToolSave),
+            Self::Cancel => Some(TextKey::ToolCancel),
+            Self::Finish => match mode {
+                ToolbarMode::Screenshot => Some(TextKey::ToolFinish),
+                ToolbarMode::PinEdit => Some(TextKey::ToolFinishPin),
+            },
+            Self::SelectColor(_) | Self::SelectThickness(_) => None,
+        }
+    }
+}
+
+/// 主工具栏图标按钮几何与视觉状态描述（坐标为工具栏局部 96-DPI 像素空间）
 #[derive(Debug, Clone, Copy)]
 pub struct ToolbarButtonSpec {
     pub action: ToolbarAction,
-    pub label: &'static str,
     pub rect: DipRect,
     pub selected: bool,
     pub primary: bool,
@@ -81,9 +106,10 @@ pub struct ToolbarSeparator {
     pub y1: f32,
 }
 
-/// 完整计算后的共享工具栏布局快照
+/// 完整计算后的共享图标工具栏布局快照
 ///
-/// @description 同时输出虚拟桌面包围盒 `bounds_virtual`（供独立浮窗定位）与局部几何列表（供 Canvas2D 统一绘制与命中）
+/// @description 输出总虚拟桌面包围盒 `bounds_virtual`（含透明悬浮提示预留带，悬停零重建零裁切）、
+///              主栏实区、可选调色子栏、悬浮提示带与全部图标/分隔线局部几何
 /// @author Ahxin
 /// @date 2026-12-29
 #[derive(Debug, Clone)]
@@ -91,12 +117,16 @@ pub struct ToolbarLayout {
     pub mode: ToolbarMode,
     pub dpi: u32,
     pub scale: f32,
-    /// 工具栏（含主栏、可选子栏及抗锯齿外边距）在虚拟桌面上的绝对物理包围盒
+    /// 工具栏（含主栏、可选子栏、透明悬浮提示带及抗锯齿外边距）在虚拟桌面上的总包围盒
     pub bounds_virtual: PhysicalRect,
+    /// 主图标工具栏实体在虚拟桌面上的物理矩形
+    pub main_bar_virtual: PhysicalRect,
     /// 主工具栏在 `bounds_virtual` 局部坐标下的矩形
     pub main_bar_local: DipRect,
     /// 粗细/调色子栏在 `bounds_virtual` 局部坐标下的矩形
     pub sub_bar_local: Option<DipRect>,
+    /// 悬浮文字提示气泡专用渲染带（空悬停时全透明穿透，悬停图标时零重建即刻绘制）
+    pub tooltip_band_local: DipRect,
     pub buttons: Vec<ToolbarButtonSpec>,
     pub separators: Vec<ToolbarSeparator>,
     pub thickness_dots: Vec<ToolbarThicknessSpec>,
@@ -104,7 +134,7 @@ pub struct ToolbarLayout {
 }
 
 impl ToolbarLayout {
-    /// 按目标锚点矩形（截图选区或贴图窗口）与多屏拓扑计算防出屏、按屏 DPI 缩放的完整工具栏布局
+    /// 按目标锚点矩形（截图选区或贴图窗口）与多屏拓扑计算 Snipaste 风格紧凑纯图标工具栏布局
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         mode: ToolbarMode,
@@ -134,52 +164,54 @@ impl ToolbarLayout {
         let s = dpi_scale(dpi);
         let px = |dip: f32| -> i32 { (dip * s).round() as i32 };
 
-        let pad_x = px(8.0);
-        let gap = px(4.0);
-        let sep_w = px(10.0);
+        // Snipaste 风格紧凑正方图标按钮（30×28 DIP），整栏比纯文字栏精简 ~35%
+        let pad_x = px(6.0);
+        let gap = px(2.0);
+        let sep_w = px(9.0);
+        let btn_w = px(30.0);
         let btn_h = px(28.0);
-        let bar_h = px(38.0).max(28);
-        let tool_w = px(44.0);
-        let act_w = px(44.0);
-        let finish_w = px(58.0);
+        let bar_h = px(36.0).max(28);
 
-        let action_defs: Vec<(ToolbarAction, &'static str, bool, bool)> = match mode {
+        let history_defs: [(ToolbarAction, bool); 2] = [
+            (ToolbarAction::Undo, can_undo),
+            (ToolbarAction::Redo, can_redo),
+        ];
+        // 对齐 Snipaste 右侧动作组顺序：截图态 [×][📌][💾][✓]，贴图态 [⧉][💾][✓]
+        let right_defs: Vec<(ToolbarAction, bool)> = match mode {
             ToolbarMode::Screenshot => vec![
-                (ToolbarAction::Undo, "撤销", can_undo, false),
-                (ToolbarAction::Redo, "重做", can_redo, false),
-                (ToolbarAction::PinSelection, "贴图", true, false),
-                (ToolbarAction::SavePng, "保存", true, false),
-                (ToolbarAction::Cancel, "取消", true, false),
-                (ToolbarAction::Finish, "完成", true, true),
+                (ToolbarAction::Cancel, false),
+                (ToolbarAction::PinSelection, false),
+                (ToolbarAction::SavePng, false),
+                (ToolbarAction::Finish, true),
             ],
             ToolbarMode::PinEdit => vec![
-                (ToolbarAction::Undo, "撤销", can_undo, false),
-                (ToolbarAction::Redo, "重做", can_redo, false),
-                (ToolbarAction::CopyImage, "复制", true, false),
-                (ToolbarAction::SavePng, "保存", true, false),
-                (ToolbarAction::Finish, "完成", true, true),
+                (ToolbarAction::CopyImage, false),
+                (ToolbarAction::SavePng, false),
+                (ToolbarAction::Finish, true),
             ],
         };
 
-        let non_primary_actions = action_defs.iter().filter(|a| !a.3).count() as i32;
-        let primary_actions = action_defs.iter().filter(|a| a.3).count() as i32;
-        let action_count = action_defs.len() as i32;
+        let tool_count = AnnotationTool::ALL.len() as i32;
+        let hist_count = history_defs.len() as i32;
+        let right_count = right_defs.len() as i32;
 
+        let group_w = |n: i32| -> i32 { btn_w * n + gap * (n - 1).max(0) };
         let total_w = (pad_x * 2
-            + tool_w * (AnnotationTool::ALL.len() as i32)
-            + gap * ((AnnotationTool::ALL.len() as i32) - 1)
+            + group_w(tool_count)
             + sep_w
-            + act_w * non_primary_actions
-            + finish_w * primary_actions
-            + gap * (action_count - 1).max(0))
+            + group_w(hist_count)
+            + sep_w
+            + group_w(right_count))
         .max(120);
 
         let anchor_gap = px(8.0);
         let sub_h = px(32.0);
-        let sub_w = px(256.0);
+        let sub_w = px(252.0);
         let sub_gap = px(4.0);
+        let tip_h = px(24.0);
+        let tip_gap = px(4.0);
 
-        // 水平定位：窄锚点（如小型贴图）优先居中对齐，宽锚点右对齐（Snipaste 习惯），并严格钳位在屏幕内
+        // 水平定位：窄锚点居中对齐，宽锚点右对齐（Snipaste 习惯），并钳位在屏幕内
         let min_x = mon_bounds.left + 8;
         let max_x = (mon_bounds.right - total_w - 8).max(min_x);
         let bar_x = if anchor_rect.width() < total_w {
@@ -188,7 +220,7 @@ impl ToolbarLayout {
             (anchor_rect.right - total_w).clamp(min_x, max_x)
         };
 
-        // 垂直定位：默认紧贴目标下方；若下方空间不足（考虑展开子栏高度避免抖动翻转），翻至上方；全屏则收入底边内侧
+        // 垂直定位：默认紧贴目标下方；空间不足翻至上方；全屏则收入底边内侧
         let extra_below = if active_tool.is_some() {
             sub_gap + sub_h
         } else {
@@ -247,11 +279,41 @@ impl ToolbarLayout {
             None
         };
 
-        // 留出 2px 外边距保护圆角描边抗锯齿不被分层窗口边缘裁切
-        let union = match sub_virtual {
-            Some(sr) => main_virtual.union(sr),
-            None => main_virtual,
+        // 计算悬浮提示带位置：始终位于子调色栏的对侧（不遮挡子栏），若遇屏幕顶/底边自动翻转
+        let sub_is_above = sub_virtual.is_some_and(|sv| sv.bottom <= main_virtual.top);
+        let tip_above_y = main_virtual.top - tip_gap - tip_h;
+        let tip_below_y = main_virtual.bottom + tip_gap;
+        let prefer_tip_above = if sub_is_above {
+            false
+        } else {
+            !placed_above
         };
+        let tip_y = if prefer_tip_above {
+            if tip_above_y >= mon_bounds.top + 2 {
+                tip_above_y
+            } else {
+                match sub_virtual {
+                    Some(sv) if sv.top >= main_virtual.bottom => sv.bottom + tip_gap,
+                    _ => tip_below_y,
+                }
+            }
+        } else if tip_below_y + tip_h <= mon_bounds.bottom - 2 {
+            tip_below_y
+        } else {
+            match sub_virtual {
+                Some(sv) if sv.bottom <= main_virtual.top => (sv.top - tip_gap - tip_h).max(mon_bounds.top + 2),
+                _ => tip_above_y.max(mon_bounds.top + 2),
+            }
+        };
+        let tooltip_virtual = PhysicalRect::from_origin_size(
+            PhysicalPoint::new(main_virtual.left, tip_y),
+            PhysicalSize::new(total_w as u32, tip_h as u32),
+        );
+
+        let mut union = main_virtual.union(tooltip_virtual);
+        if let Some(sr) = sub_virtual {
+            union = union.union(sr);
+        }
         let outer_pad = 2;
         let bounds_virtual = PhysicalRect::new(
             union.left - outer_pad,
@@ -271,54 +333,84 @@ impl ToolbarLayout {
 
         let main_bar_local = to_local(main_virtual);
         let sub_bar_local = sub_virtual.map(to_local);
+        let tooltip_band_local = to_local(tooltip_virtual);
 
-        let mut buttons = Vec::with_capacity(AnnotationTool::ALL.len() + action_defs.len());
-        let mut separators = Vec::with_capacity(2);
+        let mut buttons =
+            Vec::with_capacity(AnnotationTool::ALL.len() + history_defs.len() + right_defs.len());
+        let mut separators = Vec::with_capacity(3);
         let mut thickness_dots = Vec::with_capacity(3);
         let mut color_swatches = Vec::with_capacity(ANNOTATION_PALETTE.len());
 
         let mut cur_x = main_virtual.left + pad_x;
         let btn_y = main_virtual.top + (bar_h - btn_h) / 2;
+        let sep_y0 = (main_virtual.top + px(8.0) - bounds_virtual.top) as f32;
+        let sep_y1 = (main_virtual.bottom - px(8.0) - bounds_virtual.top) as f32;
 
-        // 1. 7 个标注工具按钮
-        for tool in AnnotationTool::ALL {
-            let r = PhysicalRect::new(cur_x, btn_y, cur_x + tool_w, btn_y + btn_h);
+        // 1. 7 个标注工具图标按钮
+        for (idx, tool) in AnnotationTool::ALL.iter().copied().enumerate() {
+            if idx > 0 {
+                cur_x += gap;
+            }
+            let r = PhysicalRect::new(cur_x, btn_y, cur_x + btn_w, btn_y + btn_h);
             buttons.push(ToolbarButtonSpec {
                 action: ToolbarAction::SelectTool(tool),
-                label: tool.short_label(),
                 rect: to_local(r),
                 selected: active_tool == Some(tool),
                 primary: false,
                 enabled: true,
             });
-            cur_x += tool_w + gap;
+            cur_x += btn_w;
         }
 
-        // 分隔竖线
-        let sep_x = cur_x - gap / 2 + sep_w / 2;
+        // 分隔线 1（标注工具 | 撤销重做）
         separators.push(ToolbarSeparator {
-            x: (sep_x - bounds_virtual.left) as f32,
-            y0: (main_virtual.top + px(8.0) - bounds_virtual.top) as f32,
-            y1: (main_virtual.bottom - px(8.0) - bounds_virtual.top) as f32,
+            x: (cur_x + sep_w / 2 - bounds_virtual.left) as f32,
+            y0: sep_y0,
+            y1: sep_y1,
         });
-        cur_x += sep_w - gap;
+        cur_x += sep_w;
 
-        // 2. 右侧动作按钮组
-        for (action, label, enabled, primary) in action_defs {
-            let w = if primary { finish_w } else { act_w };
-            let r = PhysicalRect::new(cur_x, btn_y, cur_x + w, btn_y + btn_h);
+        // 2. 撤销 / 重做图标按钮
+        for (idx, (action, enabled)) in history_defs.iter().copied().enumerate() {
+            if idx > 0 {
+                cur_x += gap;
+            }
+            let r = PhysicalRect::new(cur_x, btn_y, cur_x + btn_w, btn_y + btn_h);
             buttons.push(ToolbarButtonSpec {
                 action,
-                label,
+                rect: to_local(r),
+                selected: false,
+                primary: false,
+                enabled,
+            });
+            cur_x += btn_w;
+        }
+
+        // 分隔线 2（撤销重做 | 结束操作）
+        separators.push(ToolbarSeparator {
+            x: (cur_x + sep_w / 2 - bounds_virtual.left) as f32,
+            y0: sep_y0,
+            y1: sep_y1,
+        });
+        cur_x += sep_w;
+
+        // 3. 右侧动作图标按钮
+        for (idx, (action, primary)) in right_defs.iter().copied().enumerate() {
+            if idx > 0 {
+                cur_x += gap;
+            }
+            let r = PhysicalRect::new(cur_x, btn_y, cur_x + btn_w, btn_y + btn_h);
+            buttons.push(ToolbarButtonSpec {
+                action,
                 rect: to_local(r),
                 selected: false,
                 primary,
-                enabled,
+                enabled: true,
             });
-            cur_x += w + gap;
+            cur_x += btn_w;
         }
 
-        // 3. 粗细 + 6 色调色子栏
+        // 4. 粗细 + 6 色调色子栏
         if let Some(sv) = sub_virtual {
             let cy = sv.top + sub_h / 2;
             let mut sx = sv.left + px(14.0);
@@ -369,8 +461,10 @@ impl ToolbarLayout {
             dpi,
             scale: s,
             bounds_virtual,
+            main_bar_virtual: main_virtual,
             main_bar_local,
             sub_bar_local,
+            tooltip_band_local,
             buttons,
             separators,
             thickness_dots,
@@ -388,7 +482,7 @@ impl ToolbarLayout {
         if h > 1 { h as u32 } else { 1 }
     }
 
-    /// 局部坐标是否落入主栏或子栏实体区域内（空白缝隙返回 false）
+    /// 局部坐标是否落入主栏或子栏实体区域内（透明悬浮提示带返回 false 保持穿透）
     pub fn contains_local(&self, pt: DipPoint) -> bool {
         self.main_bar_local.contains(pt)
             || self.sub_bar_local.is_some_and(|r| r.contains(pt))
@@ -403,33 +497,45 @@ impl ToolbarLayout {
         self.contains_local(local)
     }
 
-    /// 局部坐标命中测试
-    pub fn hit_test_local(&self, pt: DipPoint) -> Option<ToolbarAction> {
+    /// 局部坐标悬停探测（返回 `(命中的动作, 是否可点击启用)`；禁用中的撤销/重做也会返回以展示提示说明）
+    pub fn hover_test_local(&self, pt: DipPoint) -> Option<(ToolbarAction, bool)> {
         for btn in self.buttons.iter().rev() {
-            if btn.enabled && btn.rect.contains(pt) {
-                return Some(btn.action);
+            if btn.rect.contains(pt) {
+                return Some((btn.action, btn.enabled));
             }
         }
         for dot in self.thickness_dots.iter().rev() {
             if dot.hit_rect.contains(pt) {
-                return Some(ToolbarAction::SelectThickness(dot.thickness));
+                return Some((ToolbarAction::SelectThickness(dot.thickness), true));
             }
         }
         for sw in self.color_swatches.iter().rev() {
             if sw.hit_rect.contains(pt) {
-                return Some(ToolbarAction::SelectColor(sw.index));
+                return Some((ToolbarAction::SelectColor(sw.index), true));
             }
         }
         None
     }
 
-    /// 虚拟桌面坐标命中测试
-    pub fn hit_test_virtual(&self, pt: PhysicalPoint) -> Option<ToolbarAction> {
+    /// 虚拟桌面坐标悬停探测
+    pub fn hover_test_virtual(&self, pt: PhysicalPoint) -> Option<(ToolbarAction, bool)> {
         let local = DipPoint::new(
             (pt.x - self.bounds_virtual.left) as f32,
             (pt.y - self.bounds_virtual.top) as f32,
         );
-        self.hit_test_local(local)
+        self.hover_test_local(local)
+    }
+
+    /// 局部坐标可点击命中测试（仅返回当前已启用的可交互控件）
+    pub fn hit_test_local(&self, pt: DipPoint) -> Option<ToolbarAction> {
+        self.hover_test_local(pt)
+            .and_then(|(act, enabled)| if enabled { Some(act) } else { None })
+    }
+
+    /// 虚拟桌面坐标可点击命中测试
+    pub fn hit_test_virtual(&self, pt: PhysicalPoint) -> Option<ToolbarAction> {
+        self.hover_test_virtual(pt)
+            .and_then(|(act, enabled)| if enabled { Some(act) } else { None })
     }
 }
 
@@ -464,9 +570,13 @@ mod tests {
             false,
         );
         assert!(ss.sub_bar_local.is_some());
+        assert_eq!(ss.separators.len(), 3); // 2 条主栏分组线 + 1 条子栏分隔线
         assert!(ss.buttons.iter().any(|b| b.action == ToolbarAction::PinSelection));
         assert!(ss.buttons.iter().any(|b| b.action == ToolbarAction::Cancel));
         assert!(!ss.buttons.iter().any(|b| b.action == ToolbarAction::CopyImage));
+        // 提示带不与子调色栏重叠
+        let sub = ss.sub_bar_local.unwrap();
+        assert!(ss.tooltip_band_local.bottom <= ss.main_bar_local.top || ss.tooltip_band_local.top >= sub.bottom);
 
         let pin = ToolbarLayout::compute(
             ToolbarMode::PinEdit,
@@ -482,7 +592,7 @@ mod tests {
         assert!(pin.buttons.iter().any(|b| b.action == ToolbarAction::CopyImage));
         assert!(!pin.buttons.iter().any(|b| b.action == ToolbarAction::PinSelection));
 
-        // 命中测试：点击“复制”按钮中心应精确命中 CopyImage
+        // 命中测试：点击“复制”图标中心应精确命中 CopyImage
         let copy_btn = pin
             .buttons
             .iter()
@@ -493,6 +603,14 @@ mod tests {
             (copy_btn.rect.top + copy_btn.rect.bottom) * 0.5,
         );
         assert_eq!(pin.hit_test_local(center), Some(ToolbarAction::CopyImage));
+        assert_eq!(
+            ToolbarAction::SelectTool(AnnotationTool::Mosaic).tooltip_key(ToolbarMode::Screenshot),
+            Some(TextKey::ToolMosaic)
+        );
+        assert_eq!(
+            ToolbarAction::Finish.tooltip_key(ToolbarMode::PinEdit),
+            Some(TextKey::ToolFinishPin)
+        );
     }
 
     #[test]
@@ -509,8 +627,8 @@ mod tests {
             false,
             false,
         );
-        // 翻转到贴图上方且整体不越出屏幕上界
-        assert!(layout.bounds_virtual.bottom <= near_bottom_pin.top + 2);
+        // 主工具栏实体翻转到贴图上方且整体不越出屏幕上界
+        assert!(layout.main_bar_virtual.bottom <= near_bottom_pin.top);
         assert!(layout.bounds_virtual.top >= 0);
     }
 }

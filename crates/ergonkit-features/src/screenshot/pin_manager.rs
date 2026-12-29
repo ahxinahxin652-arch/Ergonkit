@@ -70,6 +70,11 @@ impl PinWindowManager {
         self.closed_stash.len()
     }
 
+    /// 共享当前进程唯一的单语言资源池句柄（零拷贝、零额外内存）
+    pub fn locale(&self) -> Rc<RefCell<LocaleCatalog>> {
+        Rc::clone(&self.locale)
+    }
+
     /// 记录最近一次截图写入剪贴板时的序列号与原始屏幕坐标，供后续按贴图热键时原位贴图
     pub fn record_copied_capture(&mut self, clipboard_seq: u32, origin: PhysicalPoint) {
         self.last_copied_capture = Some(LastCopiedCapture {

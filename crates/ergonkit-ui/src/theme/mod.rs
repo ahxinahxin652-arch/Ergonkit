@@ -108,6 +108,7 @@ impl FluentTheme {
     }
 
     pub fn light(mica_active: bool) -> Self {
+        // 以 #ECF4FD (236, 244, 253) 为核心基准，向上延展更清透浅蓝（侧边栏/卡片/按钮），向下延展轻盈深蓝（悬停/选中/描边）
         Self {
             is_dark: false,
             mica_active,
@@ -115,43 +116,43 @@ impl FluentTheme {
             window_clear: if mica_active {
                 ColorRgba::TRANSPARENT
             } else {
-                ColorRgba::from_rgb_u8(232, 242, 253, 1.0)
+                ColorRgba::from_rgb_u8(236, 244, 253, 1.0)
             },
             sidebar_bg: if mica_active {
-                ColorRgba::from_rgb_u8(222, 236, 252, 0.65)
+                ColorRgba::from_rgb_u8(243, 248, 254, 0.72)
             } else {
-                ColorRgba::from_rgb_u8(222, 236, 252, 1.0)
+                ColorRgba::from_rgb_u8(243, 248, 254, 1.0)
             },
             content_bg: if mica_active {
                 ColorRgba::from_rgb_u8(236, 244, 253, 0.72)
             } else {
                 ColorRgba::from_rgb_u8(236, 244, 253, 1.0)
             },
-            divider: ColorRgba::from_rgb_u8(24, 106, 190, 0.18),
+            divider: ColorRgba::from_rgb_u8(48, 122, 200, 0.12),
             card_bg: if mica_active {
-                ColorRgba::from_rgb_u8(246, 250, 255, 0.88)
+                ColorRgba::from_rgb_u8(248, 251, 255, 0.90)
             } else {
-                ColorRgba::from_rgb_u8(245, 250, 255, 1.0)
+                ColorRgba::from_rgb_u8(248, 251, 255, 1.0)
             },
-            card_border: ColorRgba::from_rgb_u8(26, 112, 198, 0.24),
-            nav_selected_bg: ColorRgba::from_rgb_u8(16, 118, 214, 0.22),
-            nav_hover_bg: ColorRgba::from_rgb_u8(16, 118, 214, 0.11),
-            control_bg: ColorRgba::from_rgb_u8(226, 239, 253, 1.0),
-            control_hover: ColorRgba::from_rgb_u8(204, 227, 251, 1.0),
-            control_border: ColorRgba::from_rgb_u8(24, 110, 196, 0.34),
-            accent: ColorRgba::from_rgb_u8(12, 110, 206, 1.0),
-            accent_hover: ColorRgba::from_rgb_u8(30, 128, 224, 1.0),
+            card_border: ColorRgba::from_rgb_u8(48, 122, 200, 0.15),
+            nav_selected_bg: ColorRgba::from_rgb_u8(216, 233, 252, 1.0),
+            nav_hover_bg: ColorRgba::from_rgb_u8(228, 239, 252, 1.0),
+            control_bg: ColorRgba::from_rgb_u8(245, 250, 255, 1.0),
+            control_hover: ColorRgba::from_rgb_u8(226, 238, 252, 1.0),
+            control_border: ColorRgba::from_rgb_u8(48, 122, 200, 0.22),
+            accent: ColorRgba::from_rgb_u8(34, 124, 224, 1.0),
+            accent_hover: ColorRgba::from_rgb_u8(56, 140, 232, 1.0),
             accent_text: ColorRgba::from_rgb_u8(255, 255, 255, 1.0),
-            text_primary: ColorRgba::from_rgb_u8(18, 36, 58, 1.0),
-            text_secondary: ColorRgba::from_rgb_u8(66, 98, 134, 1.0),
-            text_disabled: ColorRgba::from_rgb_u8(84, 114, 146, 0.46),
-            popup_bg: ColorRgba::from_rgb_u8(243, 249, 255, 1.0),
-            popup_border: ColorRgba::from_rgb_u8(24, 110, 196, 0.30),
-            segment_track_bg: ColorRgba::from_rgb_u8(218, 234, 251, 1.0),
-            scrollbar_track: ColorRgba::from_rgb_u8(16, 114, 208, 0.09),
-            scrollbar_thumb: ColorRgba::from_rgb_u8(16, 114, 208, 0.34),
-            scrollbar_thumb_hover: ColorRgba::from_rgb_u8(16, 114, 208, 0.54),
-            badge_bg: ColorRgba::from_rgb_u8(16, 116, 212, 0.22),
+            text_primary: ColorRgba::from_rgb_u8(27, 46, 70, 1.0),
+            text_secondary: ColorRgba::from_rgb_u8(84, 112, 145, 1.0),
+            text_disabled: ColorRgba::from_rgb_u8(88, 114, 145, 0.45),
+            popup_bg: ColorRgba::from_rgb_u8(248, 251, 255, 1.0),
+            popup_border: ColorRgba::from_rgb_u8(48, 122, 200, 0.20),
+            segment_track_bg: ColorRgba::from_rgb_u8(231, 241, 252, 1.0),
+            scrollbar_track: ColorRgba::from_rgb_u8(34, 124, 224, 0.06),
+            scrollbar_thumb: ColorRgba::from_rgb_u8(34, 124, 224, 0.24),
+            scrollbar_thumb_hover: ColorRgba::from_rgb_u8(34, 124, 224, 0.42),
+            badge_bg: ColorRgba::from_rgb_u8(223, 238, 253, 1.0),
             status_ok: ColorRgba::from_rgb_u8(15, 123, 15, 1.0),
             status_warn: ColorRgba::from_rgb_u8(157, 93, 0, 1.0),
             status_error: ColorRgba::from_rgb_u8(196, 43, 28, 1.0),

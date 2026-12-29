@@ -248,6 +248,26 @@ define_text_keys! {
     PinInfoAnnotations => ("pin.info_annotations", "Annotations: {0}"),
     PinInfoFormat => ("pin.info_format", "Format: 32-bit BGRA"),
     PinInfoMem => ("pin.info_mem", "Image RAM: {0} MB"),
+
+    // 截图/贴图共享图标工具栏悬浮提示与遮罩提示
+    ToolRect => ("tool.rect", "Rectangle"),
+    ToolEllipse => ("tool.ellipse", "Ellipse"),
+    ToolArrow => ("tool.arrow", "Arrow"),
+    ToolFreehand => ("tool.freehand", "Brush"),
+    ToolMosaic => ("tool.mosaic", "Mosaic"),
+    ToolStepBadge => ("tool.step_badge", "Number"),
+    ToolText => ("tool.text", "Text"),
+    ToolUndo => ("tool.undo", "Undo (Ctrl+Z)"),
+    ToolRedo => ("tool.redo", "Redo (Ctrl+Y)"),
+    ToolPin => ("tool.pin", "Pin to Screen"),
+    ToolCopy => ("tool.copy", "Copy (Ctrl+C)"),
+    ToolSave => ("tool.save", "Save (Ctrl+S)"),
+    ToolCancel => ("tool.cancel", "Cancel (Esc)"),
+    ToolFinish => ("tool.finish", "Copy & Done (Enter)"),
+    ToolFinishPin => ("tool.finish_pin", "Done"),
+    OverlayTipQuick => ("overlay.tip_quick", "Quick: release to copy · Esc cancel"),
+    OverlayTipNormal => ("overlay.tip_normal", "C copy HEX · Right-click / Esc cancel"),
+    OverlayCopiedHex => ("overlay.copied_hex", "Copied {0}"),
 }
 
 /// 单语言紧凑平铺内存池（整份语言包仅占 1 次连续堆分配，零 HashMap 开销）

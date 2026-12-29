@@ -52,6 +52,7 @@ struct PinSessionState {
     stash_on_destroy: bool,
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
+    locale: Rc<RefCell<LocaleCatalog>>,
 }
 
 impl PinSessionState {
@@ -62,6 +63,7 @@ impl PinSessionState {
         editor: AnnotationEditor,
         mgr: Weak<RefCell<PinWindowManager>>,
         logger: AsyncLogger,
+        locale: Rc<RefCell<LocaleCatalog>>,
     ) -> Self {
         image.origin = PhysicalPoint::new(0, 0);
         let clock = SystemClock::new();
@@ -82,6 +84,7 @@ impl PinSessionState {
             stash_on_destroy: false,
             mgr,
             logger,
+            locale,
         }
     }
 
@@ -105,10 +108,14 @@ impl PinSessionState {
 
     /// 返回 `(最新工具栏虚拟包围盒, 内部主/子栏相对布局是否发生变化需要重绘)`
     fn recompute_toolbar_layout(&mut self) -> Option<(PhysicalRect, bool)> {
-        let prev_shape = self
-            .toolbar_layout
-            .as_ref()
-            .map(|l| (l.main_bar_local, l.sub_bar_local, l.scale));
+        let prev_shape = self.toolbar_layout.as_ref().map(|l| {
+            (
+                l.main_bar_local,
+                l.sub_bar_local,
+                l.tooltip_band_local,
+                l.scale,
+            )
+        });
         let monitors = enumerate_monitors();
         let layout = ToolbarLayout::compute(
             ToolbarMode::PinEdit,
@@ -120,7 +127,12 @@ impl PinSessionState {
             self.editor.can_undo(),
             self.editor.can_redo(),
         );
-        let next_shape = (layout.main_bar_local, layout.sub_bar_local, layout.scale);
+        let next_shape = (
+            layout.main_bar_local,
+            layout.sub_bar_local,
+            layout.tooltip_band_local,
+            layout.scale,
+        );
         let shape_changed = prev_shape != Some(next_shape);
         let bounds = layout.bounds_virtual;
         self.toolbar_layout = Some(layout);
@@ -213,7 +225,13 @@ pub fn spawn_pin_session_window_with_state(
     locale: Rc<RefCell<LocaleCatalog>>,
 ) -> ErgonResult<PinWindowHandle> {
     let state = Rc::new(RefCell::new(PinSessionState::from_parts(
-        pin_id, image, transform, editor, mgr, logger,
+        pin_id,
+        image,
+        transform,
+        editor,
+        mgr,
+        logger,
+        Rc::clone(&locale),
     )));
     let controller = Box::new(PinWindowController { state });
     create_pin_window(pin_id, locale, controller)
@@ -925,7 +943,12 @@ impl FloatingToolbarDelegate for PinToolbarController {
         };
         let s = rc.borrow();
         if let Some(layout) = s.toolbar_layout.as_ref() {
-            paint_annotation_toolbar(canvas, layout, self.hovered);
+            let loc = s.locale.borrow();
+            let tooltip_text = self
+                .hovered
+                .and_then(|act| act.tooltip_key(ToolbarMode::PinEdit))
+                .map(|k| loc.get(k));
+            paint_annotation_toolbar(canvas, layout, self.hovered, tooltip_text);
         }
     }
 
@@ -933,12 +956,13 @@ impl FloatingToolbarDelegate for PinToolbarController {
         let Some(rc) = self.state.upgrade() else {
             return (false, false);
         };
-        let next = rc
+        let hit = rc
             .borrow()
             .toolbar_layout
             .as_ref()
-            .and_then(|l| l.hit_test_local(local_pt));
-        let interactive = next.is_some();
+            .and_then(|l| l.hover_test_local(local_pt));
+        let next = hit.map(|(act, _)| act);
+        let interactive = hit.is_some_and(|(_, enabled)| enabled);
         if next != self.hovered {
             self.hovered = next;
             (true, interactive)

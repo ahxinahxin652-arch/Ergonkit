@@ -4,6 +4,20 @@
 
 ---
 
+## v1.1.4（2026-12-29）· 小迭代（#ECF4FD 轻盈淡蓝色阶重构、Snipaste 风格纯图标工具栏与 5 语种悬浮说明、关闭按钮手型指针）
+### 新增（Added）
+- **Snipaste 风格纯矢量图标工具栏与 5 语种悬浮说明气泡（`ergonkit-core::screenshot::toolbar_model` / `ergonkit-ui::widgets::toolbar` / `assets/locales/*.lang` / `ergonkit-features::screenshot`）**：
+  - 截图遮罩与贴图浮动工具栏全面告别文字按钮，重构为 `30×28 DIP` 紧凑三段式纯矢量图标栏（标注工具 7 项 | 撤销/重做 | 取消/贴图/保存/完成 或 复制/保存/完成），涵盖矩形、椭圆、对角箭头、铅笔、3×3 棋盘格马赛克、圆环序号、衬线 T、回退/重做弧箭、取消 ×、斜向图钉、软盘保存、双页复制与完成 ✓ 共 14 枚零位图纯 Direct2D 矢量图标，整栏宽度精简约 35%；
+  - 在 `ToolbarLayout` 内置透明穿透悬浮提示带（`tooltip_band_local`，自动避让调色子栏与屏幕上下边界），鼠标悬停任意图标即时浮现当前激活语言的精准说明气泡（如「箭头」「马赛克」「Arrow」「モザイク」「화살표」），零额外 HWND、零悬停重建闪烁，并同步将截图放大镜提示纳入全部 5 套按需语言包（`en` / `zh-CN` / `zh-TW` / `ja` / `ko`）。
+
+### 优化（Changed）
+- **浅色模式以 `#ECF4FD` 为基准建立柔和清透蓝色阶（`ergonkit-ui::theme`）**：
+  - 以 `#ECF4FD` 为内容画布基准色，向上调整侧边栏（`#F3F8FE`）、按钮与控件底面（`#F5FAFF`）、卡片底面（`#F8FBFF`）为更轻盈的浅蓝，向下调整分段底槽（`#E7F1FC`）、悬停态（`#E2EEFC` / `#E4EFFC`）、选中态（`#D8E9FC`）与强调蓝（`#227CE0`），解决原先侧边栏与按钮偏蓝偏重的问题。
+- **窗口关闭按钮悬停切换 pointer 手型指针（`ergonkit-platform::win32::window_host`）**：
+  - 在 `WM_SETCURSOR` 拦截非客户区 `HTCLOSE` 命中码并设为 `IDC_HAND`，悬停设置窗口右上角原生关闭按钮 `×` 与截图工具栏 `×` 按钮均统一呈现 pointer 手型光标。
+
+---
+
 ## v1.1.3（2026-12-29）· 小迭代（全局暂停全链路生效修复、淡蓝浅色美学升级与单语言按需加载多语言引擎）
 ### 新增（Added）
 - **常规设置多语言切换与单语言按需内存加载架构（`assets/locales/*.lang` / `ergonkit-core::common::i18n` / `ergonkit-platform::win32::locale` / `ergonkit-app/build.rs`）**：

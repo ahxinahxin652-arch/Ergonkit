@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use ergonkit_core::common::{
     dpi_scale, Clock, HotkeySpec, LogDomain, LogLevel, MonitorInfo, PhysicalPoint, PhysicalRect,
-    PhysicalSize, STANDARD_DPI,
+    PhysicalSize, TextKey, STANDARD_DPI,
 };
 use ergonkit_core::screenshot::{
     compute_magnifier_rect, AnnotationEditor, AnnotationTool, BgraImage, CaptureMode, ResizeHandle,
@@ -394,7 +394,11 @@ impl ScreenshotOverlayView {
 
     fn resolve_cursor(&self, pt: PhysicalPoint) -> OverlayCursor {
         if self.toolbar.contains_point(pt) {
-            return OverlayCursor::Hand;
+            return if self.toolbar.hit_test(pt).is_some() {
+                OverlayCursor::Hand
+            } else {
+                OverlayCursor::Arrow
+            };
         }
         if self.selection.phase() != SelectionPhase::Locked {
             return OverlayCursor::Cross;
@@ -559,9 +563,11 @@ impl ScreenshotOverlayView {
             },
         );
 
+        let locale_rc = self.pin_manager.borrow().locale();
+        let loc = locale_rc.borrow();
         let default_tip = match self.mode {
-            CaptureMode::Quick => "快速模式：松手即复制 · Esc 退出",
-            CaptureMode::Normal => "按 C 复制色值 · 右键/Esc 退出",
+            CaptureMode::Quick => loc.get(TextKey::OverlayTipQuick),
+            CaptureMode::Normal => loc.get(TextKey::OverlayTipNormal),
         };
         let tip_text = self.copied_hex_toast.as_deref().unwrap_or(default_tip);
         canvas.draw_text(
@@ -633,14 +639,14 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             };
             canvas.stroke_rect(rect, accent, border_w);
 
-            // 左上角物理像素尺寸胶囊（快速截图带「快速」标识）
+            // 左上角物理像素尺寸胶囊（快速截图带绿色高对比标识）
             let badge_label = if self.mode == CaptureMode::Quick {
-                format!("快速 · {} × {} px", rect.width(), rect.height())
+                format!("⚡ {} × {} px", rect.width(), rect.height())
             } else {
                 format!("{} × {} px", rect.width(), rect.height())
             };
             let badge_w = ((if self.mode == CaptureMode::Quick {
-                138.0
+                122.0
             } else {
                 108.0
             }) * s)
@@ -686,7 +692,10 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                     );
                 }
 
-                self.toolbar.paint(canvas, rect, &self.monitors, &self.editor);
+                let loc_rc = self.pin_manager.borrow().locale();
+                let loc = loc_rc.borrow();
+                self.toolbar
+                    .paint(canvas, rect, &self.monitors, &self.editor, &loc);
             } else {
                 self.toolbar.clear_layout();
             }
@@ -910,7 +919,9 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 if let Some(rgb) = self.frozen.pixel_at_virtual(self.cursor_virtual) {
                     let hex = rgb.to_hex();
                     if write_text_to_clipboard(None, &hex).is_ok() {
-                        self.copied_hex_toast = Some(format!("已复制 {hex} 到剪贴板"));
+                        let loc_rc = self.pin_manager.borrow().locale();
+                        let loc = loc_rc.borrow();
+                        self.copied_hex_toast = Some(loc.fmt1(TextKey::OverlayCopiedHex, &hex));
                     }
                 }
                 OverlayResponse::Repaint

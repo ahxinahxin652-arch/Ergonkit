@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_NO, MSG,
+    CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, HTCLOSE, IDC_ARROW, IDC_HAND, IDC_NO, MSG,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -841,7 +841,16 @@ unsafe extern "system" fn fluent_wnd_proc(
                 }
                 return LRESULT(1);
             }
-            // SAFETY: 标题栏与非客户区保持 Windows 默认光标行为
+            if hit_code == HTCLOSE {
+                // SAFETY: 悬停原生标题栏关闭按钮时切换为 pointer（IDC_HAND）手型光标
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(Some(cur));
+                    }
+                }
+                return LRESULT(1);
+            }
+            // SAFETY: 其余非客户区保持 Windows 默认光标行为
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER if wparam.0 == FLUENT_TIMER_ID => {

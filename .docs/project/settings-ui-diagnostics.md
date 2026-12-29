@@ -13,7 +13,7 @@
   - `motion.rs`：`MotionConfig`（统一定义浮层渐入 `90 ms`、控件按压回弹 `120 ms`、标签页切换 `140 ms` 等干脆无拖影参数与三次贝塞尔曲线）
   - `log_model.rs`：`LogLevel`、`LogDomain`（8 域枚举）、定长零堆分配 `LogRecord`、`DiagnosticsFormatter`（纯文本诊断快照格式化，可全量单测）
 - **纯原生 UI 微内核（`crates/ergonkit-ui/src/`）**：
-  - `theme/mod.rs`：`FluentTheme`（支持 `ThemeMode::System / Light / Dark` 三态切换，浅色模式采用清新柔和淡蓝色系表面与控件，监听 `WM_SETTINGCHANGE` 自动响应系统深浅色并同步 `DWMWA_USE_IMMERSIVE_DARK_MODE` 标题栏）
+  - `theme/mod.rs`：`FluentTheme`（支持 `ThemeMode::System / Light / Dark` 三态切换，浅色模式以 `#ECF4FD` 为基准向上延展更轻盈浅蓝侧边栏/卡片/按钮、向下延展柔和深蓝悬停/选中态，标题栏关闭按钮悬停 `HTCLOSE` 切为 `IDC_HAND` 手型指针，监听 `WM_SETTINGCHANGE` 同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`）
   - `widgets/`：`draw_toggle_switch`、`draw_compact_setting_card`、`draw_segmented_control`（三态主题分段条）、`draw_dropdown_trigger` / `draw_dropdown_popup`（零额外 HWND 纯 Direct2D 下拉选择器，去除左侧蓝条改为柔和淡蓝选中胶囊）、`draw_link_button`（纯矢量外链图标）、`draw_vertical_scrollbar` / `ScrollBarMetrics`（按真实内容高度动态显隐与拖拽）、`draw_hotkey_recorder`、`paint_annotation_toolbar`、`draw_nav_item`（去除左侧蓝条，支持未开放页禁用态）、`draw_compact_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，复用 `TextFormatCache` 与 `utf16_scratch` 临时缓冲，按当前语言动态切换 DirectWrite 排版区域，**零 WebView2 / 零 D3D11 常驻**）
 - **日志与诊断采集层（`crates/ergonkit-platform/src/diagnostics/`）**：
   - `async_logger.rs`：`AsyncLogger`（无锁有界 MPSC 环形缓冲 + 独立低优先级 `LogWriterThread` + `5 MB × 5` 自动轮转 + 动态原子 `AtomicU8` 日志级别热切换）

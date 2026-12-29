@@ -1,17 +1,18 @@
-//! 截图选区悬浮工具栏交互控制器（复用共享 ToolbarLayout 与 Direct2D 绘制器）
+//! 截图选区悬浮纯图标工具栏交互控制器（复用共享 ToolbarLayout 与 Direct2D 矢量图标绘制器）
 //!
-//! @description 将截图遮罩内的工具栏布局与悬停命中收敛为轻量包装，彻底消除与贴图工具栏的重复绘制代码
+//! @description 将截图遮罩内的工具栏布局、悬停提示（含多语言说明）与点击命中收敛为轻量包装，
+//!              彻底消除与贴图工具栏的重复绘制代码
 //! @author Ahxin
 //! @date 2026-12-29
 
-use ergonkit_core::common::{MonitorInfo, PhysicalPoint, PhysicalRect};
+use ergonkit_core::common::{LocaleCatalog, MonitorInfo, PhysicalPoint, PhysicalRect};
 use ergonkit_core::screenshot::{AnnotationEditor, ToolbarAction, ToolbarLayout, ToolbarMode};
 use ergonkit_platform::win32::OverlayCanvas;
 use ergonkit_ui::widgets::paint_annotation_toolbar;
 
 /// 截图遮罩工具栏状态控制器
 ///
-/// @description 持有最新计算的 `ToolbarLayout` 与悬停项，通过 `OverlayCanvas::with_offset_canvas2d` 复用共享渲染器
+/// @description 持有最新计算的 `ToolbarLayout` 与悬停项，通过 `OverlayCanvas::with_offset_canvas2d` 复用共享图标渲染器
 /// @author Ahxin
 /// @date 2026-12-29
 #[derive(Default)]
@@ -30,9 +31,13 @@ impl AnnotationToolbar {
         self.layout.as_ref().is_some_and(|l| l.contains_virtual(pt))
     }
 
-    /// 更新悬停命中状态，返回是否发生视觉变化需要重绘
+    /// 更新悬停命中状态（含禁用按钮以展示悬浮多语言说明），返回是否发生视觉变化需要重绘
     pub fn update_hover(&mut self, pt: PhysicalPoint) -> bool {
-        let next = self.hit_test(pt);
+        let next = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.hover_test_virtual(pt))
+            .map(|(act, _)| act);
         if next != self.hovered {
             self.hovered = next;
             true
@@ -41,7 +46,7 @@ impl AnnotationToolbar {
         }
     }
 
-    /// 查询虚拟桌面物理坐标命中的工具栏按钮动作
+    /// 查询虚拟桌面物理坐标命中的可点击工具栏按钮动作
     pub fn hit_test(&self, pt: PhysicalPoint) -> Option<ToolbarAction> {
         self.layout.as_ref().and_then(|l| l.hit_test_virtual(pt))
     }
@@ -52,13 +57,14 @@ impl AnnotationToolbar {
         self.hovered = None;
     }
 
-    /// 计算防出屏布局并通过共享 `paint_annotation_toolbar` 渲染至截图遮罩画布
+    /// 计算防出屏布局并通过共享 `paint_annotation_toolbar` 渲染纯图标工具栏与多语言悬浮说明
     pub fn paint(
         &mut self,
         canvas: &mut OverlayCanvas<'_>,
         selection: PhysicalRect,
         monitors: &[MonitorInfo],
         editor: &AnnotationEditor,
+        locale: &LocaleCatalog,
     ) {
         let layout = ToolbarLayout::compute(
             ToolbarMode::Screenshot,
@@ -72,8 +78,11 @@ impl AnnotationToolbar {
         );
         let origin = PhysicalPoint::new(layout.bounds_virtual.left, layout.bounds_virtual.top);
         let hovered = self.hovered;
+        let tooltip_text = hovered
+            .and_then(|act| act.tooltip_key(ToolbarMode::Screenshot))
+            .map(|k| locale.get(k));
         canvas.with_offset_canvas2d(origin, |c| {
-            paint_annotation_toolbar(c, &layout, hovered);
+            paint_annotation_toolbar(c, &layout, hovered, tooltip_text);
         });
         self.layout = Some(layout);
     }
