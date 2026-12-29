@@ -27,7 +27,7 @@ pub use overlay_host::{
     WM_OVERLAY_UIA_UPDATED,
 };
 pub use paths::{
-    atomic_write_utf8, load_or_init_config, open_in_explorer, save_config, AppPaths,
+    atomic_write_utf8, load_or_init_config, open_in_explorer, open_url, save_config, AppPaths,
 };
 pub use pin_host::{
     create_pin_window, PinMenuCommand, PinMenuState, PinRenderContext, PinResponse,
@@ -43,5 +43,6 @@ pub use tray::{TrayHost, TrayMenuCommand};
 pub use uipi::{is_current_process_elevated, query_windows_version, WindowsVersionInfo};
 pub use window_host::{
     create_fluent_window, run_tray_host_loop, FluentWindowDelegate, FluentWindowHandle,
-    HostControlHandle, HostEvent, HostEventHandler, HostRuntimeContext,
+    FluentWindowOptions, HostControlHandle, HostEvent, HostEventHandler, HostRuntimeContext,
+    WindowCursor,
 };

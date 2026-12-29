@@ -8,12 +8,12 @@
 ## 关键入口与核心数据模型
 
 - **纯逻辑与配置层（`crates/ergonkit-core/src/common/` & `motion/`）**：
-  - `config.rs`：`AppConfig`（`CURRENT_SCHEMA_VERSION = 2`，含常规、普通/快速截图与贴图三项可自定义热键、手势规则表、连点器、日志级别配置）、`HotkeySlot` 合法性/应用内冲突校验与 `ConfigMigrator`（v0/v1 → v2 向前无损迁移）
+  - `config.rs`：`AppConfig`（`CURRENT_SCHEMA_VERSION = 2`，含常规、`ThemeMode` 经典三态外观主题、普通/快速截图与贴图三项可自定义热键、手势规则表、连点器、日志级别配置）、`HotkeySlot` 合法性/应用内冲突校验与 `ConfigMigrator`（v0/v1 → v2 向前无损迁移）
   - `motion.rs`：`MotionConfig`（统一定义浮层渐入 `90 ms`、控件按压回弹 `120 ms`、标签页切换 `140 ms` 等干脆无拖影参数与三次贝塞尔曲线）
   - `log_model.rs`：`LogLevel`、`LogDomain`（8 域枚举）、定长零堆分配 `LogRecord`、`DiagnosticsFormatter`（纯文本诊断快照格式化，可全量单测）
 - **纯原生 UI 微内核（`crates/ergonkit-ui/src/`）**：
-  - `theme/fluent.rs`：`FluentTheme`（监听 `WM_SETTINGCHANGE` 自动切换系统浅色/深色、`DWMWA_SYSTEMBACKDROP_TYPE` / 暗色标题栏与现代 Fluent 降级）
-  - `widgets/`：`draw_toggle_switch`、`draw_setting_card_with_reserve`、`draw_button`、`draw_hotkey_recorder`（点击进入录制态并高亮边框捕获热键）、`paint_annotation_toolbar`（截图与贴图共享工具栏绘制器）、`draw_nav_item`、`draw_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，**零 WebView2 / 零 D3D11 常驻**）
+  - `theme/mod.rs`：`FluentTheme`（支持 `ThemeMode::System / Light / Dark` 三态切换，监听 `WM_SETTINGCHANGE` 自动响应系统深浅色并同步 `DWMWA_USE_IMMERSIVE_DARK_MODE` 标题栏）
+  - `widgets/`：`draw_toggle_switch`、`draw_compact_setting_card`、`draw_segmented_control`（三态主题分段条）、`draw_dropdown_trigger` / `draw_dropdown_popup`（零额外 HWND 纯 Direct2D 下拉选择器，带底部越界自动上翻）、`draw_link_button`（纯矢量外链图标）、`draw_vertical_scrollbar` / `ScrollBarMetrics`（按真实内容高度动态显隐与拖拽）、`draw_hotkey_recorder`、`paint_annotation_toolbar`、`draw_nav_item`（支持未开放页禁用态）、`draw_compact_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，复用 `TextFormatCache` 与 `utf16_scratch` 临时缓冲，**零 WebView2 / 零 D3D11 常驻**）
 - **日志与诊断采集层（`crates/ergonkit-platform/src/diagnostics/`）**：
   - `async_logger.rs`：`AsyncLogger`（无锁有界 MPSC 环形缓冲 + 独立低优先级 `LogWriterThread` + `5 MB × 5` 自动轮转 + 动态原子 `AtomicU8` 日志级别热切换）
   - `perf_metrics.rs`：`PerfMetricsRegistry`（Hook 延迟对数分桶直方图 `P50/P95/P99`、抓屏耗时、连点漂移统计）
@@ -22,9 +22,11 @@
 
 ## 核心状态流转与跨组件链路
 
-1. **按需设置窗生命周期（零常驻 UI 开销）**：
-   - 用户点击托盘「设置」→ 若窗口已存在则激活置顶；否则创建 Win32 `HWND` + 启用 Win11 Mica/暗色标题栏 + 初始化设置窗专属 `ID2D1DeviceContext`（`< 25 ms`，记录 `[UI] settings_open_ms=...`）；
-   - 修改任意设置项 → `AppConfig` 校验通过 → 写入 `config.json.tmp` → `FlushFileBuffers` → 原子替换 `config.json` → 通过主线程 `HostControlHandle` 立即同步热更新系统全局热键、托盘菜单快捷键文案或日志级别；
+1. **按需设置窗生命周期（固定 500×500 DIP 置顶、零常驻 UI 开销）**：
+   - 用户点击托盘「设置」→ 若窗口已存在则激活置顶；否则按需创建固定 `500×500 DIP` 置顶无缩放 Win32 `HWND`（去除最小化/最大化按键，避免缩放引发软件后备缓冲重分配）+ 窄侧边栏（`122 DIP`，未开放的鼠标手势/连点页禁用且悬停显示 `IDC_NO`）+ 轻量软件 `D2dWindowSurface`（`< 25 ms`，记录 `[UI] settings_open_ms=...`）；
+   - 仅当停留在「诊断与日志」页时通过 `FluentWindowHandle::set_timer(Some(2000))` 启用健康指标定时采样，切离诊断页即刻 `KillTimer` 归零定时唤醒；
+   - 依据当前标签页真实内容高度与视口高度动态计算 `ScrollBarMetrics`：内容未超出视口时锁死 `scroll_y = 0` 且不渲染滚动条，超出视口时渲染极简圆角垂直滚动条并支持滚轮与鼠标拖拽滑块；
+   - 修改任意设置项 → `AppConfig` 校验通过 → 写入 `config.json.tmp` → `FlushFileBuffers` → 原子替换 `config.json` → 立即同步生效（含主题模式即时刷新 DWM 标题栏、热键重绑与托盘菜单文案刷新、日志级别热切换）；
    - **快捷键捕获录制链路**：点击截图/快速截图/贴图任意 `HotkeyRecorder` → 立即调用 `HotkeyManager::suspend_all()` 临时挂起全局热键防止自触发 → 拦截 `WM_KEYDOWN` / `WM_SYSKEYDOWN`（支持 `Alt` 组合无蜂鸣）校验按键合法性、应用内冲突与系统占用探测（`probe_os_available`）→ 通过则落盘并 `resume_all()` 即时生效；失败则保留原绑定并在页面状态栏告警；按 `Esc`、点击空白、切页、窗口失焦（`WM_KILLFOCUS`）或关窗均自动取消录制并恢复原热键。
    - 关闭设置窗 → 销毁 `HWND`、释放 Direct2D 渲染目标与字体缓存 → 触发 `IDXGIDevice3::Trim()` → `ResourceHealthSampler` 记录关闭前后工作集与 GDI/USER 句柄差值至 `[UI]` 日志。
 2. **三维度异步日志与安全兜底链路**：

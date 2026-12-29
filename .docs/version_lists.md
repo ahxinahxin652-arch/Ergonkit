@@ -4,6 +4,31 @@
 
 ---
 
+## v1.1.2（2026-12-29）· 小迭代（固定 500×500 置顶设置窗、经典三态深浅色主题、纯原生下拉/滚动条与渲染资源复用）
+### 新增（Added）
+- **经典三态外观主题切换（`ergonkit-core::common::ThemeMode` / `ergonkit-platform::win32::window_host` / `ergonkit-ui::widgets` / `ergonkit-features::settings`）**：
+  - 在「常规」页新增「外观主题」分段选择条（`跟随系统` / `浅色` / `深色`），持久化至 `config.json` 并零延迟即时同步 Win32 沉浸式标题栏（`DWMWA_USE_IMMERSIVE_DARK_MODE`）与 Direct2D 界面配色；跟随系统模式下自动响应 `WM_SETTINGCHANGE`。
+- **常规页 GitHub 开源仓库外链入口（`ergonkit-platform::win32::paths::open_url` / `ergonkit-ui::widgets::draw_link_button`）**：
+  - 「关于 Ergonkit」卡片去除灰色附加信息，右侧改为纯 Direct2D 矢量外链图标按钮，点击调用默认浏览器安全直达 GitHub 仓库主页。
+- **纯 Direct2D 浮动下拉选择框与动态交互式垂直滚动条（`ergonkit-ui::widgets`）**：
+  - 新增零额外 HWND 开销的 `draw_dropdown_trigger` / `draw_dropdown_popup` / `DropdownMenuLayout`（自动检测窗口底部越界向上翻转），统一服务于「诊断与日志 · 日志级别」与「常规 · 开机自启」；
+  - 新增 `ScrollBarMetrics` 与 `draw_vertical_scrollbar`，支持滚轮滚动与鼠标拖拽滑块（配合 `SetCapture`/`ReleaseCapture` 防脱手），并补充 3 项 UI 几何单测。
+
+### 优化（Changed）
+- **设置窗口固定 500×500 DIP 置顶、低内存防波动与极致去噪（`ergonkit-platform::win32::window_host` / `ergonkit-features::settings`）**：
+  - 取消最小化/最大化按键与拖拽缩放边框（`WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU`），窗口固定为 `500×500 DIP` 且常驻置顶（`WS_EX_TOPMOST`），将软件 Direct2D 后备缓冲显存/内存占用降低超 50% 并彻底消除拖拽改尺寸导致的专用内存波动；
+  - 全面移除页面副标题与所有卡片的灰色附加说明文字；移除「截图与贴图」页的「快捷操作」卡片；将「诊断与日志」的日志级别按钮重构为下拉框，并将「诊断报告与日志」标题及按钮精简为「诊断日志」「导出快照」「日志目录」；
+  - 侧边栏宽度由 `196 DIP` 收窄至 `122 DIP`；未正式上线的「鼠标手势（v2.0.0）」「鼠标连点（v3.0.0）」导航项设为不可点击禁用灰态，悬停时显示原生 Windows 禁止指针（`IDC_NO`），可交互控件悬停显示手型指针（`IDC_HAND`）。
+- **底层渲染与定时唤醒资源复用优化（`ergonkit-platform::graphics::d2d` / `win32::window_host`）**：
+  - 在共享 `TextFormatCache` 内新增可复用 `utf16_scratch` 缓冲，彻底消除设置窗、截图遮罩与贴图悬浮工具栏每次 `draw_text` 产生的临时 `Vec<u16>` 堆分配；
+  - 新增 `FluentWindowHandle::set_timer`，仅在停留在「诊断与日志」页时启用 2 秒健康采样定时器，停留在「常规」或「截图与贴图」页时彻底 `KillTimer` 保持 0% 空载唤醒。
+
+### 修复（Fixed）
+- **修复设置页滚动边界错误与内容溢出不显示滚动条的问题（`ergonkit-features::settings` / `ergonkit-ui::widgets`）**：
+  - 废除原先硬编码 `260.0 DIP` 的固定滚轮上限，改为实时测量当前页精确内容高度并计算 `max_scroll = (content_h - viewport_h).max(0.0)`；内容未超出视口时严格锁定 `scroll_y = 0` 禁止伪滚动且隐藏滚动条，内容超出视口时自动显示可拖拽圆角垂直滚动条。
+
+---
+
 ## v1.1.1（2026-12-29）· 小迭代（Snipaste 风格即时 10% 缩放、多屏防出屏自动归位与设置页去噪）
 ### 优化（Changed）
 - **贴图缩放对齐 Snipaste 即时固定 ±10% 步长与零拖影效率优化（`ergonkit-core::screenshot::pin_state` / `ergonkit-features::screenshot::pin_session` / `ergonkit-platform::win32::pin_host`）**：

@@ -124,20 +124,29 @@ impl TextFormatKey {
     }
 }
 
-/// 跨渲染目标复用的 DirectWrite 字体格式缓存表（消除每帧重复 COM 分配）
+/// 跨渲染目标复用的 DirectWrite 字体格式缓存表与 UTF-16 临时缓冲（消除每帧重复 COM 与堆分配）
 ///
 /// @description 统一服务于设置窗、截图遮罩与贴图悬浮工具栏，销毁窗口时一并释放
 /// @author Ahxin
 /// @date 2026-12-29
 pub(crate) struct TextFormatCache {
     entries: HashMap<TextFormatKey, IDWriteTextFormat>,
+    utf16_scratch: Vec<u16>,
 }
 
 impl TextFormatCache {
     pub(crate) fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(16),
+            utf16_scratch: Vec::with_capacity(64),
         }
+    }
+
+    /// 复用内部缓冲将 UTF-8 字符串编码为 UTF-16，消除每次 draw_text 的临时 Vec 堆分配
+    pub(crate) fn encode_utf16(&mut self, text: &str) -> &[u16] {
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
+        &self.utf16_scratch
     }
 
     pub(crate) fn get_or_create(
@@ -320,13 +329,13 @@ impl Canvas2D for D2dRtCanvas<'_> {
         let Some(format) = self.text_formats.get_or_create(self.dwrite, style) else {
             return;
         };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
         self.set_brush_color(style.color);
         let d2d_rect = self.shift_rect(rect);
-        // SAFETY: format 来自缓存且 brush 为复用纯色画刷，在 BeginDraw / EndDraw 之间绘制抗锯齿文本
+        let utf16 = self.text_formats.encode_utf16(text);
+        // SAFETY: format 来自缓存、utf16 借用复用临时缓冲且 brush 为复用纯色画刷，零每调用堆分配
         unsafe {
             self.rt.DrawText(
-                &utf16,
+                utf16,
                 &format,
                 &d2d_rect,
                 self.brush,

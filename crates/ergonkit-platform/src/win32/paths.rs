@@ -288,3 +288,35 @@ pub fn open_in_explorer(path: &Path) -> ErgonResult<()> {
     }
     Ok(())
 }
+
+/// 调用系统默认浏览器打开安全的 HTTP/HTTPS 外部链接
+///
+/// @description 仅允许 https:// 与 http:// 协议前缀，杜绝任意 Shell 命令注入风险
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn open_url(url: &str) -> ErgonResult<()> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(ErgonError::Config(String::from("仅允许打开 HTTP/HTTPS 链接")));
+    }
+    let verb = to_wide_null("open");
+    let target = to_wide_null(url);
+    // SAFETY: url 已校验为 HTTP/HTTPS 协议，verb 与 target 为有效 NUL 结尾宽字符指针
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            as_pcwstr(&verb),
+            as_pcwstr(&target),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        return Err(ErgonError::platform(
+            "ShellExecuteW",
+            Some(ret.0 as u32),
+            format!("无法打开链接 {url}"),
+        ));
+    }
+    Ok(())
+}

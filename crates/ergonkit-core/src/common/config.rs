@@ -16,6 +16,45 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// 连点器默认安全最小间隔（毫秒，100 CPS）
 pub const CLICKER_SAFE_MIN_INTERVAL_MS: u32 = 10;
 
+/// 应用外观主题模式（经典三态：跟随系统 / 浅色 / 深色）
+///
+/// @description 持久化保存用户偏好的深浅色主题，设置窗开启与系统主题变化时按此解析实际显示模式
+/// @author Ahxin
+/// @date 2026-12-29
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// 自动跟随 Windows 系统浅色/深色主题
+    #[default]
+    System,
+    /// 始终浅色主题
+    Light,
+    /// 始终深色主题
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// 供设置界面展示的简洁中文标签
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    /// 结合系统当前深色状态解析实际应生效的深/浅色标志
+    pub const fn resolve_is_dark(self, system_is_dark: bool) -> bool {
+        match self {
+            Self::System => system_is_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
 /// 开机自启权限模式
 ///
 /// @description 默认标准用户权限（免 UAC 弹窗），按需支持通过任务计划程序提权自启
@@ -212,6 +251,8 @@ impl HotkeySlot {
 pub struct GeneralConfig {
     /// 开机自启模式（默认禁用，启用时默认标准用户权限）
     pub autostart: AutostartMode,
+    /// 外观主题模式（默认跟随系统，可切换浅色/深色）
+    pub theme: ThemeMode,
     /// 启动时是否默认全局暂停手势与连点器
     pub global_paused: bool,
     /// 是否优先使用便携目录保存配置与日志
@@ -222,6 +263,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             autostart: AutostartMode::Disabled,
+            theme: ThemeMode::System,
             global_paused: false,
             prefer_portable: true,
         }
@@ -615,5 +657,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn theme_mode_resolves_and_backward_compat_defaults_to_system() {
+        assert!(ThemeMode::System.resolve_is_dark(true));
+        assert!(!ThemeMode::System.resolve_is_dark(false));
+        assert!(!ThemeMode::Light.resolve_is_dark(true));
+        assert!(ThemeMode::Dark.resolve_is_dark(false));
+
+        // 缺少 theme 字段的旧版 v2 配置自动默认跟随系统
+        let v2_without_theme = r#"{
+            "schema_version": 2,
+            "general": { "autostart": "disabled", "global_paused": false }
+        }"#;
+        let outcome = ConfigMigrator::parse_and_migrate(v2_without_theme).unwrap();
+        assert_eq!(outcome.config.general.theme, ThemeMode::System);
+        assert!(!outcome.needs_save);
+
+        let mut cfg = AppConfig::default();
+        cfg.general.theme = ThemeMode::Dark;
+        let json = cfg.to_pretty_json().unwrap();
+        let reparsed = ConfigMigrator::parse_and_migrate(&json).unwrap();
+        assert_eq!(reparsed.config.general.theme, ThemeMode::Dark);
     }
 }

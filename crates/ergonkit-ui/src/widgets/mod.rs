@@ -39,7 +39,7 @@ pub fn hit_test<Id: Copy>(regions: &[HitRegion<Id>], pt: DipPoint) -> Option<Id>
         .map(|r| r.id)
 }
 
-/// 绘制左侧导航项（含 Fluent 左侧选中强调竖条）
+/// 绘制左侧导航项（支持选中强调竖条、悬停态与未开放功能禁用灰态）
 pub fn draw_nav_item(
     canvas: &mut dyn Canvas2D,
     theme: &FluentTheme,
@@ -47,22 +47,30 @@ pub fn draw_nav_item(
     label: &str,
     selected: bool,
     hovered: bool,
+    disabled: bool,
 ) {
-    if selected {
-        canvas.fill_rounded_rect(rect, 6.0, theme.nav_selected_bg);
-        let pill = DipRect::from_xywh(rect.left + 3.0, rect.top + 9.0, 3.0, rect.height() - 18.0);
-        canvas.fill_rounded_rect(pill, 1.5, theme.accent);
-    } else if hovered {
-        canvas.fill_rounded_rect(rect, 6.0, theme.nav_hover_bg);
+    if !disabled {
+        if selected {
+            canvas.fill_rounded_rect(rect, 6.0, theme.nav_selected_bg);
+            let pill = DipRect::from_xywh(
+                rect.left + 3.0,
+                rect.top + 8.0,
+                3.0,
+                (rect.height() - 16.0).max(8.0),
+            );
+            canvas.fill_rounded_rect(pill, 1.5, theme.accent);
+        } else if hovered {
+            canvas.fill_rounded_rect(rect, 6.0, theme.nav_hover_bg);
+        }
     }
 
-    let text_rect = DipRect::new(rect.left + 16.0, rect.top, rect.right - 10.0, rect.bottom);
+    let text_rect = DipRect::new(rect.left + 12.0, rect.top, rect.right - 8.0, rect.bottom);
     canvas.draw_text(
         label,
         text_rect,
         TextStyle {
-            size_dip: 14.0,
-            weight: if selected {
+            size_dip: 13.0,
+            weight: if selected && !disabled {
                 FontWeight::SemiBold
             } else {
                 FontWeight::Regular
@@ -70,9 +78,463 @@ pub fn draw_nav_item(
             align: TextAlign::Leading,
             vcenter: true,
             wrap: false,
+            color: if disabled {
+                theme.text_disabled
+            } else {
+                theme.text_primary
+            },
+        },
+    );
+}
+
+/// 绘制简洁单行页面主标题（去除冗余灰色副标题，紧凑清晰）
+pub fn draw_compact_page_title(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    title: &str,
+) {
+    canvas.draw_text(
+        title,
+        rect,
+        TextStyle {
+            size_dip: 18.0,
+            weight: FontWeight::Bold,
+            align: TextAlign::Leading,
+            vcenter: true,
+            wrap: false,
             color: theme.text_primary,
         },
     );
+}
+
+/// 绘制紧凑单行 Fluent 圆角设置卡片（仅保留主标题，彻底去除灰色说明文字）
+pub fn draw_compact_setting_card(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    title: &str,
+    right_reserve_dip: f32,
+) {
+    canvas.fill_rounded_rect(rect, 8.0, theme.card_bg);
+    canvas.stroke_rounded_rect(rect, 8.0, theme.card_border, 1.0);
+
+    let text_right = (rect.right - right_reserve_dip).max(rect.left + 72.0);
+    let title_rect = DipRect::new(rect.left + 14.0, rect.top, text_right, rect.bottom);
+    canvas.draw_text(
+        title,
+        title_rect,
+        TextStyle {
+            size_dip: 13.5,
+            weight: FontWeight::SemiBold,
+            align: TextAlign::Leading,
+            vcenter: true,
+            wrap: false,
+            color: theme.text_primary,
+        },
+    );
+}
+
+/// 绘制带矢量外部链接图标的链接按钮（供 GitHub 仓库入口等使用，零位图额外内存开销）
+///
+/// @description 矢量绘制标准 Fluent 外链方框与右上箭头图标，任意 DPI 缩放均锐利无锯齿
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn draw_link_button(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    label: &str,
+    hovered: bool,
+) {
+    let bg = if hovered {
+        theme.badge_bg
+    } else {
+        theme.control_bg
+    };
+    let border = if hovered {
+        theme.accent
+    } else {
+        theme.control_border
+    };
+    let fg = if hovered {
+        theme.accent
+    } else {
+        theme.text_primary
+    };
+    let icon_color = theme.accent;
+
+    canvas.fill_rounded_rect(rect, 6.0, bg);
+    canvas.stroke_rounded_rect(rect, 6.0, border, 1.0);
+
+    let icon_size = 9.0;
+    let icon_x = if label.is_empty() {
+        (rect.left + rect.right - icon_size) * 0.5
+    } else {
+        let text_rect = DipRect::new(rect.left + 9.0, rect.top, rect.right - 22.0, rect.bottom);
+        canvas.draw_text(
+            label,
+            text_rect,
+            TextStyle {
+                size_dip: 12.0,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Leading,
+                vcenter: true,
+                wrap: false,
+                color: fg,
+            },
+        );
+        rect.right - 19.0
+    };
+    let icon_y = (rect.top + rect.bottom - icon_size) * 0.5;
+    draw_external_link_icon(canvas, icon_x, icon_y, icon_size, icon_color);
+}
+
+/// 矢量绘制 9×9 DIP 外部链接图标（缺口方框 + 右上箭头）
+fn draw_external_link_icon(
+    canvas: &mut dyn Canvas2D,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: ColorRgba,
+) {
+    let stroke = 1.35;
+    let l = x;
+    let t = y + 1.0;
+    let r = x + size - 1.0;
+    let b = y + size;
+    // 左侧与底部及部分顶/右边框
+    canvas.draw_line(l, t, l + size * 0.45, t, color, stroke);
+    canvas.draw_line(l, t, l, b, color, stroke);
+    canvas.draw_line(l, b, r, b, color, stroke);
+    canvas.draw_line(r, b, r, y + size * 0.55, color, stroke);
+    // 右上角外链箭头
+    let ax = x + size;
+    let ay = y;
+    canvas.draw_line(x + size * 0.44, y + size * 0.56, ax, ay, color, stroke);
+    canvas.draw_line(ax - 3.6, ay, ax, ay, color, stroke);
+    canvas.draw_line(ax, ay, ax, ay + 3.6, color, stroke);
+}
+
+/// 绘制 Fluent 2 分段选择控件（经典多选一胶囊条，供外观主题「跟随系统 / 浅色 / 深色」一键切换）
+///
+/// @description 内部零额外分配，直接依据外部传入的段落矩形渲染圆角底槽、选中强调胶囊与悬停高亮
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn draw_segmented_control(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    track_rect: DipRect,
+    item_rects: &[DipRect],
+    labels: &[&str],
+    selected_idx: usize,
+    hovered_idx: Option<usize>,
+) {
+    canvas.fill_rounded_rect(track_rect, 6.0, theme.segment_track_bg);
+    canvas.stroke_rounded_rect(track_rect, 6.0, theme.control_border, 1.0);
+
+    for (idx, (&rect, &label)) in item_rects.iter().zip(labels.iter()).enumerate() {
+        let is_selected = idx == selected_idx;
+        let is_hovered = hovered_idx == Some(idx);
+
+        if is_selected {
+            let bg = if is_hovered {
+                theme.accent_hover
+            } else {
+                theme.accent
+            };
+            canvas.fill_rounded_rect(rect, 4.5, bg);
+            canvas.draw_text(
+                label,
+                rect,
+                TextStyle {
+                    size_dip: 11.5,
+                    weight: FontWeight::SemiBold,
+                    align: TextAlign::Center,
+                    vcenter: true,
+                    wrap: false,
+                    color: theme.accent_text,
+                },
+            );
+        } else {
+            if is_hovered {
+                canvas.fill_rounded_rect(rect, 4.5, theme.nav_hover_bg);
+            }
+            canvas.draw_text(
+                label,
+                rect,
+                TextStyle {
+                    size_dip: 11.5,
+                    weight: FontWeight::Regular,
+                    align: TextAlign::Center,
+                    vcenter: true,
+                    wrap: false,
+                    color: theme.text_primary,
+                },
+            );
+        }
+    }
+}
+
+/// 绘制 Fluent 2 下拉选择框触发器（内置抗锯齿矢量倒三角/正三角指示器）
+///
+/// @description 与 draw_dropdown_popup 配套实现纯 Direct2D 下拉选择器，零额外 HWND 与系统句柄占用
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn draw_dropdown_trigger(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    label: &str,
+    open: bool,
+    hovered: bool,
+) {
+    let bg = if open || hovered {
+        theme.control_hover
+    } else {
+        theme.control_bg
+    };
+    let border = if open || hovered {
+        theme.accent
+    } else {
+        theme.control_border
+    };
+    canvas.fill_rounded_rect(rect, 6.0, bg);
+    canvas.stroke_rounded_rect(rect, 6.0, border, if open { 1.4 } else { 1.0 });
+
+    let text_rect = DipRect::new(rect.left + 10.0, rect.top, rect.right - 24.0, rect.bottom);
+    canvas.draw_text(
+        label,
+        text_rect,
+        TextStyle {
+            size_dip: 12.5,
+            weight: FontWeight::Regular,
+            align: TextAlign::Leading,
+            vcenter: true,
+            wrap: false,
+            color: theme.text_primary,
+        },
+    );
+
+    let cx = rect.right - 13.0;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let color = if open { theme.accent } else { theme.text_secondary };
+    if open {
+        canvas.draw_line(cx - 3.5, cy + 1.5, cx, cy - 2.0, color, 1.4);
+        canvas.draw_line(cx, cy - 2.0, cx + 3.5, cy + 1.5, color, 1.4);
+    } else {
+        canvas.draw_line(cx - 3.5, cy - 1.5, cx, cy + 2.0, color, 1.4);
+        canvas.draw_line(cx, cy + 2.0, cx + 3.5, cy - 1.5, color, 1.4);
+    }
+}
+
+/// 纯几何下拉菜单弹出定位模型（自动检测底部越界并向上翻转，保证 500×500 紧凑窗口内永不被裁切）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropdownMenuLayout {
+    pub menu_rect: DipRect,
+    pub item_height: f32,
+    pub padding: f32,
+    pub count: usize,
+    pub flipped_up: bool,
+}
+
+impl DropdownMenuLayout {
+    pub const ITEM_HEIGHT: f32 = 28.0;
+    pub const PADDING: f32 = 4.0;
+    pub const GAP: f32 = 4.0;
+
+    /// 按触发器位置与视口高度计算弹出菜单矩形
+    pub fn compute(trigger: DipRect, viewport_h: f32, count: usize) -> Self {
+        let menu_h = (count as f32) * Self::ITEM_HEIGHT + Self::PADDING * 2.0;
+        let down_top = trigger.bottom + Self::GAP;
+        let fits_down = down_top + menu_h <= viewport_h - 8.0;
+        let up_top = (trigger.top - Self::GAP - menu_h).max(8.0);
+        let (top, flipped_up) = if fits_down {
+            (down_top, false)
+        } else {
+            (up_top, true)
+        };
+        Self {
+            menu_rect: DipRect::from_xywh(trigger.left, top, trigger.width(), menu_h),
+            item_height: Self::ITEM_HEIGHT,
+            padding: Self::PADDING,
+            count,
+            flipped_up,
+        }
+    }
+
+    /// 返回第 index 项菜单选项的精确矩形
+    pub fn item_rect(&self, index: usize) -> DipRect {
+        let y = self.menu_rect.top + self.padding + (index as f32) * self.item_height;
+        DipRect::from_xywh(
+            self.menu_rect.left + self.padding,
+            y,
+            (self.menu_rect.width() - self.padding * 2.0).max(16.0),
+            self.item_height,
+        )
+    }
+}
+
+/// 绘制纯 Direct2D Fluent 2 浮动下拉菜单面板
+pub fn draw_dropdown_popup(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    layout: &DropdownMenuLayout,
+    labels: &[&str],
+    selected_idx: usize,
+    hovered_idx: Option<usize>,
+) {
+    // 柔和外阴影层
+    let shadow = DipRect::new(
+        layout.menu_rect.left - 1.0,
+        layout.menu_rect.top + 2.0,
+        layout.menu_rect.right + 1.0,
+        layout.menu_rect.bottom + 3.0,
+    );
+    let shadow_color = if theme.is_dark {
+        ColorRgba::new(0.0, 0.0, 0.0, 0.36)
+    } else {
+        ColorRgba::new(0.0, 0.0, 0.0, 0.12)
+    };
+    canvas.fill_rounded_rect(shadow, 8.0, shadow_color);
+    canvas.fill_rounded_rect(layout.menu_rect, 7.0, theme.popup_bg);
+    canvas.stroke_rounded_rect(layout.menu_rect, 7.0, theme.popup_border, 1.0);
+
+    for (idx, label) in labels.iter().enumerate() {
+        let item_r = layout.item_rect(idx);
+        let is_selected = idx == selected_idx;
+        let is_hovered = hovered_idx == Some(idx);
+
+        if is_selected {
+            canvas.fill_rounded_rect(item_r, 5.0, theme.nav_selected_bg);
+            let pill = DipRect::from_xywh(
+                item_r.left + 2.0,
+                item_r.top + 6.0,
+                2.5,
+                (item_r.height() - 12.0).max(6.0),
+            );
+            canvas.fill_rounded_rect(pill, 1.25, theme.accent);
+        } else if is_hovered {
+            canvas.fill_rounded_rect(item_r, 5.0, theme.nav_hover_bg);
+        }
+
+        canvas.draw_text(
+            label,
+            DipRect::new(item_r.left + 10.0, item_r.top, item_r.right - 8.0, item_r.bottom),
+            TextStyle {
+                size_dip: 12.5,
+                weight: if is_selected {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Regular
+                },
+                align: TextAlign::Leading,
+                vcenter: true,
+                wrap: false,
+                color: theme.text_primary,
+            },
+        );
+    }
+}
+
+/// 垂直滚动条动态几何计算模型（内容未超出视口时严格返回 None，绝不出现伪滚动）
+///
+/// @description 依据真实内容总高度与视口高度精确计算最大滚动量、滑块高度、位置与拖拽反映射
+/// @author Ahxin
+/// @date 2026-12-29
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollBarMetrics {
+    pub max_scroll: f32,
+    pub track_rect: DipRect,
+    pub thumb_rect: DipRect,
+}
+
+impl ScrollBarMetrics {
+    /// 当 `content_h > viewport_h + 0.5` 时返回垂直滚动条几何参数，否则返回 `None`
+    pub fn compute(
+        content_right: f32,
+        viewport_h: f32,
+        content_h: f32,
+        scroll_y: f32,
+    ) -> Option<Self> {
+        let max_scroll = content_h - viewport_h;
+        if max_scroll <= 0.5 || viewport_h <= 24.0 {
+            return None;
+        }
+        let clamped_y = scroll_y.clamp(0.0, max_scroll);
+        let track_top = 8.0;
+        let track_bottom = (viewport_h - 8.0).max(track_top + 28.0);
+        let track_h = track_bottom - track_top;
+        let thumb_h = ((viewport_h / content_h) * track_h).clamp(28.0, track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let ratio = clamped_y / max_scroll;
+        let thumb_top = track_top + ratio * travel;
+
+        let track_rect = DipRect::new(
+            (content_right - 12.0).max(0.0),
+            track_top,
+            (content_right - 2.0).max(4.0),
+            track_bottom,
+        );
+        let thumb_rect = DipRect::new(
+            (content_right - 8.5).max(0.0),
+            thumb_top,
+            (content_right - 3.5).max(4.0),
+            thumb_top + thumb_h,
+        );
+        Some(Self {
+            max_scroll,
+            track_rect,
+            thumb_rect,
+        })
+    }
+
+    /// 将拖拽得到的期望滑块顶部 Y 坐标精确反映射为 `[0.0, max_scroll]` 滚动偏移
+    pub fn scroll_y_for_thumb_top(&self, desired_thumb_top: f32) -> f32 {
+        let travel = (self.track_rect.height() - self.thumb_rect.height()).max(0.0);
+        if travel <= 0.01 {
+            return 0.0;
+        }
+        let ratio = ((desired_thumb_top - self.track_rect.top) / travel).clamp(0.0, 1.0);
+        ratio * self.max_scroll
+    }
+}
+
+/// 绘制极简 Fluent 2 垂直圆角滚动条（仅在内容超出视口时显示）
+pub fn draw_vertical_scrollbar(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    metrics: &ScrollBarMetrics,
+    hovered: bool,
+    dragging: bool,
+) {
+    let active = hovered || dragging;
+    if active {
+        let visual_track = DipRect::new(
+            metrics.thumb_rect.left - 1.5,
+            metrics.track_rect.top,
+            metrics.thumb_rect.right + 1.0,
+            metrics.track_rect.bottom,
+        );
+        canvas.fill_rounded_rect(visual_track, 4.0, theme.scrollbar_track);
+    }
+
+    let thumb = if active {
+        DipRect::new(
+            metrics.thumb_rect.left - 0.8,
+            metrics.thumb_rect.top,
+            metrics.thumb_rect.right + 0.5,
+            metrics.thumb_rect.bottom,
+        )
+    } else {
+        metrics.thumb_rect
+    };
+    let color = if active {
+        theme.scrollbar_thumb_hover
+    } else {
+        theme.scrollbar_thumb
+    };
+    canvas.fill_rounded_rect(thumb, thumb.width() * 0.5, color);
 }
 
 /// 绘制页面顶部主标题与副标题
@@ -305,7 +767,7 @@ pub fn draw_hotkey_recorder(
         canvas.fill_rounded_rect(rect, 6.0, theme.badge_bg);
         canvas.stroke_rounded_rect(rect, 6.0, theme.accent, 1.8);
         canvas.draw_text(
-            "请按快捷键... (Esc取消)",
+            "请按快捷键...",
             rect.inset(6.0, 0.0),
             TextStyle {
                 size_dip: 12.0,
@@ -405,4 +867,109 @@ pub fn draw_metric_card(
             color: theme.text_secondary,
         },
     );
+}
+
+/// 绘制紧凑版诊断指标卡片（适配 500×500 紧凑窗口 2 列栅格，保留关键调试数值）
+pub fn draw_compact_metric_card(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    title: &str,
+    value: &str,
+    subtext: &str,
+    status_color: ColorRgba,
+) {
+    canvas.fill_rounded_rect(rect, 8.0, theme.card_bg);
+    canvas.stroke_rounded_rect(rect, 8.0, theme.card_border, 1.0);
+
+    canvas.fill_circle(rect.left + 13.0, rect.top + 15.0, 3.5, status_color);
+
+    let title_rect = DipRect::new(rect.left + 22.0, rect.top + 6.0, rect.right - 10.0, rect.top + 24.0);
+    canvas.draw_text(
+        title,
+        title_rect,
+        TextStyle {
+            size_dip: 11.5,
+            weight: FontWeight::Regular,
+            align: TextAlign::Leading,
+            vcenter: true,
+            wrap: false,
+            color: theme.text_secondary,
+        },
+    );
+
+    let val_rect = DipRect::new(rect.left + 12.0, rect.top + 24.0, rect.right - 10.0, rect.top + 48.0);
+    canvas.draw_text(
+        value,
+        val_rect,
+        TextStyle {
+            size_dip: 16.5,
+            weight: FontWeight::Bold,
+            align: TextAlign::Leading,
+            vcenter: true,
+            wrap: false,
+            color: theme.text_primary,
+        },
+    );
+
+    let sub_rect = DipRect::new(
+        rect.left + 12.0,
+        rect.top + 49.0,
+        rect.right - 10.0,
+        rect.bottom - 6.0,
+    );
+    canvas.draw_text(
+        subtext,
+        sub_rect,
+        TextStyle {
+            size_dip: 11.0,
+            weight: FontWeight::Regular,
+            align: TextAlign::Leading,
+            vcenter: true,
+            wrap: false,
+            color: theme.text_secondary,
+        },
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_is_hidden_when_content_fits_viewport() {
+        assert!(ScrollBarMetrics::compute(480.0, 460.0, 340.0, 0.0).is_none());
+        assert!(ScrollBarMetrics::compute(480.0, 460.0, 460.0, 0.0).is_none());
+        assert!(ScrollBarMetrics::compute(480.0, 460.0, 460.4, 0.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_computes_bounds_and_roundtrips_drag_mapping() {
+        let m_top = ScrollBarMetrics::compute(480.0, 400.0, 800.0, 0.0).unwrap();
+        assert!((m_top.max_scroll - 400.0).abs() < 0.01);
+        assert!((m_top.thumb_rect.top - m_top.track_rect.top).abs() < 0.01);
+        assert!((m_top.scroll_y_for_thumb_top(m_top.track_rect.top) - 0.0).abs() < 0.01);
+
+        let m_mid = ScrollBarMetrics::compute(480.0, 400.0, 800.0, 200.0).unwrap();
+        let recovered = m_mid.scroll_y_for_thumb_top(m_mid.thumb_rect.top);
+        assert!((recovered - 200.0).abs() < 0.5);
+
+        let m_bot = ScrollBarMetrics::compute(480.0, 400.0, 800.0, 999.0).unwrap();
+        assert!((m_bot.thumb_rect.bottom - m_bot.track_rect.bottom).abs() < 0.01);
+        assert!((m_bot.scroll_y_for_thumb_top(m_bot.thumb_rect.top) - 400.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn dropdown_flips_upward_when_near_bottom_edge() {
+        let near_top = DipRect::from_xywh(300.0, 120.0, 110.0, 28.0);
+        let down = DropdownMenuLayout::compute(near_top, 460.0, 3);
+        assert!(!down.flipped_up);
+        assert!(down.menu_rect.top > near_top.bottom);
+
+        let near_bottom = DipRect::from_xywh(300.0, 410.0, 110.0, 28.0);
+        let up = DropdownMenuLayout::compute(near_bottom, 460.0, 3);
+        assert!(up.flipped_up);
+        assert!(up.menu_rect.bottom < near_bottom.top);
+    }
 }
