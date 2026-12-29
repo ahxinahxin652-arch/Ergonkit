@@ -1,8 +1,12 @@
 //! 纯原生 Fluent 2 Direct2D 微控件集合
 //!
-//! @description 提供导航栏、圆角设置卡片、滑动开关、按钮、分段选择器、诊断指标卡与命中测试区域，完全零 unsafe
+//! @description 提供导航栏、圆角设置卡片、滑动开关、按钮、快捷键捕获框、共享标注工具栏、诊断指标卡与命中测试区域，完全零 unsafe
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
+
+pub mod toolbar;
+
+pub use toolbar::{paint_annotation_toolbar, pixel_to_rgba};
 
 use ergonkit_core::common::{DipPoint, DipRect};
 use ergonkit_platform::graphics::{Canvas2D, ColorRgba, FontWeight, TextAlign, TextStyle};
@@ -282,6 +286,62 @@ pub fn draw_badge(
             color: fg,
         },
     );
+}
+
+/// 绘制交互式快捷键录制框（点击进入录制态，高亮强调边框等待按键捕获）
+///
+/// @description 常规态展示当前已绑定快捷键，录制态切换主题高亮框并提示按下新快捷键
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn draw_hotkey_recorder(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    label: &str,
+    recording: bool,
+    hovered: bool,
+) {
+    if recording {
+        canvas.fill_rounded_rect(rect, 6.0, theme.badge_bg);
+        canvas.stroke_rounded_rect(rect, 6.0, theme.accent, 1.8);
+        canvas.draw_text(
+            "请按快捷键... (Esc取消)",
+            rect.inset(6.0, 0.0),
+            TextStyle {
+                size_dip: 12.0,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Center,
+                vcenter: true,
+                wrap: false,
+                color: theme.accent,
+            },
+        );
+    } else {
+        let bg = if hovered {
+            theme.control_hover
+        } else {
+            theme.control_bg
+        };
+        let border = if hovered {
+            theme.accent
+        } else {
+            theme.control_border
+        };
+        canvas.fill_rounded_rect(rect, 6.0, bg);
+        canvas.stroke_rounded_rect(rect, 6.0, border, 1.0);
+        canvas.draw_text(
+            label,
+            rect.inset(6.0, 0.0),
+            TextStyle {
+                size_dip: 12.5,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Center,
+                vcenter: true,
+                wrap: false,
+                color: theme.text_primary,
+            },
+        );
+    }
 }
 
 /// 绘制诊断页健康指标卡片（指标名 + 醒目主值 + 辅助说明 + 左上角状态点）

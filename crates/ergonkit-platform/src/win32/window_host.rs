@@ -4,11 +4,13 @@
 //! @author Ahxin
 //! @date 2026-12-28
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::rc::Rc;
 
 use ergonkit_core::common::{
-    dip_to_physical, DipPoint, ErgonError, ErgonResult, PhysicalSize, STANDARD_DPI,
+    dip_to_physical, DipPoint, ErgonError, ErgonResult, HotkeySpec, PhysicalSize, STANDARD_DPI,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -25,12 +27,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
     GWLP_USERDATA, HICON, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
     WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use super::hotkey::{HotkeyAction, HotkeyManager};
+use super::overlay_host::{read_current_key_modifiers, KeyModifiers};
 use super::raii::{as_pcwstr, to_wide_null};
 use super::single_instance::activate_window_message_id;
 use super::system_events::{enumerate_monitors, is_system_dark_mode};
@@ -64,37 +68,97 @@ pub trait HostEventHandler {
     fn on_event(&mut self, ctx: &mut HostRuntimeContext, event: HostEvent);
 }
 
+/// 主线程内可克隆共享的宿主控制句柄（供设置窗即时同步全局热键与托盘菜单文案）
+///
+/// @description 与隐藏宿主窗口运行在同一主 UI 线程，避免跨窗口消息延迟并能同步返回系统热键占用冲突
+/// @author Ahxin
+/// @date 2026-12-29
+#[derive(Clone)]
+pub struct HostControlHandle {
+    tray: Rc<RefCell<TrayHost>>,
+    hotkeys: Rc<RefCell<HotkeyManager>>,
+}
+
+impl HostControlHandle {
+    pub fn set_tray_paused(&self, paused: bool) {
+        self.tray.borrow_mut().set_paused(paused);
+    }
+
+    pub fn set_tray_pin_counts(&self, active_pins: usize, click_through_pins: usize) {
+        self.tray
+            .borrow_mut()
+            .set_pin_counts(active_pins, click_through_pins);
+    }
+
+    pub fn set_tray_hotkey_labels(&self, capture: String, quick_capture: String, pin: String) {
+        self.tray
+            .borrow_mut()
+            .set_hotkey_labels(capture, quick_capture, pin);
+    }
+
+    pub fn bind_hotkey(&self, action: HotkeyAction, spec: HotkeySpec) -> ErgonResult<()> {
+        self.hotkeys.borrow_mut().bind(action, spec)
+    }
+
+    pub fn unbind_hotkey(&self, action: HotkeyAction) {
+        self.hotkeys.borrow_mut().unbind(action);
+    }
+
+    pub fn suspend_hotkeys(&self) {
+        self.hotkeys.borrow_mut().suspend_all();
+    }
+
+    pub fn resume_hotkeys(&self) -> Vec<(HotkeyAction, ErgonError)> {
+        self.hotkeys.borrow_mut().resume_all()
+    }
+
+    pub fn probe_hotkey_available(
+        &self,
+        action: HotkeyAction,
+        spec: HotkeySpec,
+    ) -> ErgonResult<()> {
+        self.hotkeys.borrow().probe_os_available(action, spec)
+    }
+}
+
 /// 暴露给上层业务的安全宿主控制句柄
 pub struct HostRuntimeContext {
     hwnd: HWND,
-    tray: TrayHost,
-    hotkeys: HotkeyManager,
+    control: HostControlHandle,
     should_quit: bool,
 }
 
 impl HostRuntimeContext {
+    /// 获取可存储于 `AppSharedState` 的同步控制句柄
+    pub fn control_handle(&self) -> HostControlHandle {
+        self.control.clone()
+    }
+
     /// 更新托盘「全局暂停」视觉状态
     pub fn set_tray_paused(&mut self, paused: bool) {
-        self.tray.set_paused(paused);
+        self.control.set_tray_paused(paused);
     }
 
     /// 同步活跃桌面贴图与鼠标穿透计数至托盘右键菜单
     pub fn set_tray_pin_counts(&mut self, active_pins: usize, click_through_pins: usize) {
-        self.tray.set_pin_counts(active_pins, click_through_pins);
+        self.control
+            .set_tray_pin_counts(active_pins, click_through_pins);
+    }
+
+    /// 同步托盘菜单中的截图快捷键显示文本
+    pub fn set_tray_hotkey_labels(&mut self, capture: String, quick_capture: String, pin: String) {
+        self.control
+            .set_tray_hotkey_labels(capture, quick_capture, pin);
     }
 
     /// 绑定或更新全局热键
-    pub fn bind_hotkey(
-        &mut self,
-        action: HotkeyAction,
-        spec: ergonkit_core::common::HotkeySpec,
-    ) -> ErgonResult<()> {
-        self.hotkeys.bind(action, spec)
+    pub fn bind_hotkey(&mut self, action: HotkeyAction, spec: HotkeySpec) -> ErgonResult<()> {
+        self.control.bind_hotkey(action, spec)
     }
 
     /// 解除指定全局热键
     pub fn unbind_hotkey(&mut self, action: HotkeyAction) {
-        self.hotkeys.unbind(action);
+        self.control.unbind_hotkey(action);
     }
 
     /// 请求退出主消息循环
@@ -162,8 +226,8 @@ pub fn run_tray_host_loop(
     }
     .map_err(|e| ErgonError::platform("CreateWindowExW(Host)", Some(e.code().0 as u32), e.message()))?;
 
-    let tray = TrayHost::create(hwnd, initial_paused)?;
-    let hotkeys = HotkeyManager::new(hwnd);
+    let tray = Rc::new(RefCell::new(TrayHost::create(hwnd, initial_paused)?));
+    let hotkeys = Rc::new(RefCell::new(HotkeyManager::new(hwnd)));
 
     let taskbar_msg_name = to_wide_null("TaskbarCreated");
     // SAFETY: 注册 Explorer 重启广播消息
@@ -173,8 +237,7 @@ pub fn run_tray_host_loop(
     let mut state = HostWindowState {
         ctx: HostRuntimeContext {
             hwnd,
-            tray,
-            hotkeys,
+            control: HostControlHandle { tray, hotkeys },
             should_quit: false,
         },
         taskbar_created_msg,
@@ -221,7 +284,7 @@ unsafe extern "system" fn host_wnd_proc(
     let state = unsafe { &mut *(ptr as *mut HostWindowState<'_>) };
 
     if msg == state.taskbar_created_msg && msg != 0 {
-        let _ = state.ctx.tray.add_to_tray();
+        let _ = state.ctx.control.tray.borrow_mut().add_to_tray();
         return LRESULT(0);
     }
     if msg == state.activate_msg && msg != 0 {
@@ -239,7 +302,7 @@ unsafe extern "system" fn host_wnd_proc(
                     state
                         .handler
                         .on_event(&mut state.ctx, HostEvent::BeforeTrayMenuOpen);
-                    let _ = state.ctx.tray.show_context_menu();
+                    let _ = state.ctx.control.tray.borrow().show_context_menu();
                 }
                 WM_LBUTTONDBLCLK => {
                     state
@@ -307,6 +370,14 @@ pub trait FluentWindowDelegate {
     fn on_mouse_down(&mut self, pt: DipPoint) -> bool;
     fn on_mouse_up(&mut self, pt: DipPoint) -> bool;
     fn on_mouse_wheel(&mut self, delta: i16) -> bool;
+    /// 键盘按键事件（含 `WM_SYSKEYDOWN` 以捕获 `Alt+...` / `F10`）；返回 true 表示消费该事件并重绘
+    fn on_key_down(&mut self, _vk: u32, _mods: KeyModifiers) -> bool {
+        false
+    }
+    /// 窗口失去键盘焦点（供快捷键录制态自动取消并恢复全局热键）
+    fn on_focus_lost(&mut self) -> bool {
+        false
+    }
     fn on_timer(&mut self) -> bool;
     fn on_theme_changed(&mut self, is_dark: bool);
     fn on_closed(&mut self);
@@ -666,6 +737,29 @@ unsafe extern "system" fn fluent_wnd_proc(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             if state.delegate.on_mouse_wheel(delta) {
                 // SAFETY: 滚动偏移变更后重绘
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u32;
+            let mods = read_current_key_modifiers();
+            if state.delegate.on_key_down(vk, mods) {
+                // SAFETY: 已消费按键（如快捷键录制）触发重绘，同时拦截 Alt 组合键避免系统菜单蜂鸣
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            // SAFETY: 未消费的系统键（如 Alt+F4 关窗）交还系统默认处理
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSCHAR => LRESULT(0),
+        WM_KILLFOCUS => {
+            if state.delegate.on_focus_lost() {
+                // SAFETY: 失焦退出录制态后刷新按钮外观
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }

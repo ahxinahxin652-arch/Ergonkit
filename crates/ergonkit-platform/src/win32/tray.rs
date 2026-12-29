@@ -43,7 +43,7 @@ pub enum TrayMenuCommand {
     OpenLogsFolder = 2004,
     /// 安全退出 Ergonkit
     ExitApp = 2005,
-    /// 立即发起极速截图
+    /// 立即发起普通截图
     StartScreenshot = 2010,
     /// 从系统剪贴板直接生成桌面贴图
     PinFromClipboard = 2011,
@@ -51,6 +51,8 @@ pub enum TrayMenuCommand {
     DisableAllPinClickThrough = 2012,
     /// 一键关闭全部桌面贴图
     CloseAllPins = 2013,
+    /// 立即发起快速截图（选区松手即复制）
+    StartQuickScreenshot = 2014,
 }
 
 impl TrayMenuCommand {
@@ -65,6 +67,7 @@ impl TrayMenuCommand {
             2011 => Some(Self::PinFromClipboard),
             2012 => Some(Self::DisableAllPinClickThrough),
             2013 => Some(Self::CloseAllPins),
+            2014 => Some(Self::StartQuickScreenshot),
             _ => None,
         }
     }
@@ -82,6 +85,9 @@ pub struct TrayHost {
     paused: bool,
     active_pins: usize,
     click_through_pins: usize,
+    capture_hotkey_label: String,
+    quick_capture_hotkey_label: String,
+    pin_hotkey_label: String,
 }
 
 impl TrayHost {
@@ -95,6 +101,9 @@ impl TrayHost {
             paused: initial_paused,
             active_pins: 0,
             click_through_pins: 0,
+            capture_hotkey_label: String::from("F1"),
+            quick_capture_hotkey_label: String::from("Shift+F1"),
+            pin_hotkey_label: String::from("F3"),
         };
         host.add_to_tray()?;
         Ok(host)
@@ -104,6 +113,13 @@ impl TrayHost {
     pub fn set_pin_counts(&mut self, active_pins: usize, click_through_pins: usize) {
         self.active_pins = active_pins;
         self.click_through_pins = click_through_pins;
+    }
+
+    /// 同步截图相关全局热键显示文案，确保托盘右键菜单实时反映用户最新快捷键设置
+    pub fn set_hotkey_labels(&mut self, capture: String, quick_capture: String, pin: String) {
+        self.capture_hotkey_label = capture;
+        self.quick_capture_hotkey_label = quick_capture;
+        self.pin_hotkey_label = pin;
     }
 
     /// 向系统托盘注册图标（亦用于 TaskbarCreated 后自动自愈重建）
@@ -160,13 +176,19 @@ impl TrayHost {
             &menu,
             MF_STRING,
             TrayMenuCommand::StartScreenshot,
-            "立即截图 (F1)",
+            &format!("普通截图 ({})", self.capture_hotkey_label),
+        );
+        append_menu_item(
+            &menu,
+            MF_STRING,
+            TrayMenuCommand::StartQuickScreenshot,
+            &format!("快速截图 ({})", self.quick_capture_hotkey_label),
         );
         append_menu_item(
             &menu,
             MF_STRING,
             TrayMenuCommand::PinFromClipboard,
-            "剪贴板贴图 (F3)",
+            &format!("剪贴板贴图 ({})", self.pin_hotkey_label),
         );
         if self.click_through_pins > 0 {
             append_menu_item(

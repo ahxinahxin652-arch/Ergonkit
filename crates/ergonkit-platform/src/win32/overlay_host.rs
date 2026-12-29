@@ -1,16 +1,14 @@
 //! 全虚拟桌面冻结截图遮罩原生窗口宿主
 //!
 //! @description 创建覆盖全虚拟桌面（支持副屏负坐标）的无边框置顶工具窗，以 96 DPI (1:1 物理像素) Direct2D 渲染冻结底图、
-//!              像素放大镜与标注图元；销毁时立即释放全屏位图并修剪工作集内存
+//!              像素放大镜、共享 Canvas2D 浮层与标注图元；支持零冗余拷贝上传位图并在销毁时立即回收内存
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
 
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use ergonkit_core::common::{
-    DipRect, ErgonError, ErgonResult, PhysicalPoint, PhysicalRect,
-};
+use ergonkit_core::common::{DipRect, ErgonError, ErgonResult, PhysicalPoint, PhysicalRect};
 use ergonkit_core::screenshot::{AnnotationItem, BgraImage};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -26,17 +24,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW,
@@ -44,22 +39,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::Vector2;
 
 use super::raii::{as_pcwstr, to_wide_null};
 use crate::diagnostics::trim_process_working_set;
-use crate::graphics::{
-    draw_annotation_item_on_rt, ColorRgba, FontWeight, TextAlign, TextStyle,
-};
+use crate::graphics::d2d::{D2dRtCanvas, TextFormatCache};
+use crate::graphics::{draw_annotation_item_on_rt, Canvas2D, ColorRgba, TextStyle};
 use crate::win32::AsyncUiaProber;
 
 /// 异步 UIA 探测完成通知消息 ID
 pub const WM_OVERLAY_UIA_UPDATED: u32 = WM_APP + 61;
 
-/// 截图遮罩鼠标指针形态
+/// 遮罩与贴图共享鼠标指针形态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayCursor {
     #[default]
@@ -75,7 +69,7 @@ pub enum OverlayCursor {
 }
 
 impl OverlayCursor {
-    fn resource_id(self) -> PCWSTR {
+    pub(crate) fn resource_id(self) -> PCWSTR {
         match self {
             Self::Cross => IDC_CROSS,
             Self::Arrow => IDC_ARROW,
@@ -90,11 +84,27 @@ impl OverlayCursor {
     }
 }
 
-/// 键盘修饰键快照
+/// 完整 4 键键盘修饰态快照（供遮罩、贴图与设置页快捷键录制共享）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyModifiers {
     pub ctrl: bool,
+    pub alt: bool,
     pub shift: bool,
+    pub win: bool,
+}
+
+/// 同步读取当前 UI 线程消息对应的 Ctrl / Alt / Shift / Win 修饰键按下状态
+pub fn read_current_key_modifiers() -> KeyModifiers {
+    // SAFETY: GetKeyState 查询当前线程消息队列同步修饰键状态，无副作用
+    unsafe {
+        let down = |vk: u16| -> bool { (GetKeyState(i32::from(vk)) as u16 & 0x8000) != 0 };
+        KeyModifiers {
+            ctrl: down(VK_CONTROL.0),
+            alt: down(VK_MENU.0),
+            shift: down(VK_SHIFT.0),
+            win: down(VK_LWIN.0) || down(VK_RWIN.0),
+        }
+    }
 }
 
 /// 截图遮罩 1:1 物理像素安全画布（所有坐标统一使用虚拟桌面有符号物理像素）
@@ -106,6 +116,7 @@ pub struct OverlayCanvas<'a> {
     brush: &'a ID2D1SolidColorBrush,
     desktop_bmp: &'a ID2D1Bitmap,
     desktop_size: (u32, u32),
+    text_formats: &'a mut TextFormatCache,
 }
 
 impl OverlayCanvas<'_> {
@@ -124,6 +135,23 @@ impl OverlayCanvas<'_> {
         unsafe {
             self.brush.SetColor(&c);
         }
+    }
+
+    /// 以指定虚拟桌面左上角为局部 `(0, 0)` 基准，借用共享 `Canvas2D` 绘制器（供共享工具栏直接复用）
+    pub fn with_offset_canvas2d(
+        &mut self,
+        virtual_origin: PhysicalPoint,
+        draw_fn: impl FnOnce(&mut dyn Canvas2D),
+    ) {
+        let mut adapted = D2dRtCanvas {
+            rt: self.rt,
+            brush: self.brush,
+            dwrite: self.dwrite,
+            text_formats: self.text_formats,
+            offset_x: (virtual_origin.x - self.origin.x) as f32,
+            offset_y: (virtual_origin.y - self.origin.y) as f32,
+        };
+        draw_fn(&mut adapted);
     }
 
     /// 绘制整张冻结虚拟桌面底图
@@ -349,45 +377,14 @@ impl OverlayCanvas<'_> {
         if text.is_empty() {
             return;
         }
-        let family = to_wide_null("Segoe UI Variable Text");
-        let locale = to_wide_null("zh-CN");
-        let weight = match style.weight {
-            FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
-            FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+        let Some(fmt) = self.text_formats.get_or_create(self.dwrite, style) else {
+            return;
         };
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let d2d_rect = self.to_local_rect(vrect);
-
-        // SAFETY: 使用 DirectWrite 绘制清晰 UI 文本
+        self.set_color(style.color);
+        // SAFETY: 使用缓存的 DirectWrite TextFormat 绘制清晰 UI 文本
         unsafe {
-            let Ok(fmt) = self.dwrite.CreateTextFormat(
-                as_pcwstr(&family),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                style.size_dip,
-                as_pcwstr(&locale),
-            ) else {
-                return;
-            };
-            let _ = fmt.SetTextAlignment(match style.align {
-                TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            });
-            let _ = fmt.SetParagraphAlignment(if style.vcenter {
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            } else {
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-            });
-            let _ = fmt.SetWordWrapping(if style.wrap {
-                DWRITE_WORD_WRAPPING_WRAP
-            } else {
-                DWRITE_WORD_WRAPPING_NO_WRAP
-            });
-            self.set_color(style.color);
             self.rt.DrawText(
                 &utf16,
                 &fmt,
@@ -419,6 +416,8 @@ pub enum OverlayResponse {
 
 /// 截图遮罩业务代理接口（完全 Safe，不含任何 Win32 指针）
 pub trait OverlayWindowDelegate {
+    /// 只读暴露冻结全屏底图供宿主一次性零拷贝上传至 Direct2D 位图
+    fn frozen_image(&self) -> &BgraImage;
     fn on_attached(&mut self, hwnd_raw: isize, uia_prober: Option<AsyncUiaProber>);
     fn on_paint(&mut self, canvas: &mut OverlayCanvas<'_>);
     fn on_mouse_move(&mut self, virtual_pt: PhysicalPoint) -> (OverlayResponse, OverlayCursor);
@@ -459,13 +458,13 @@ struct OverlayWindowInner {
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     desktop_bmp: Option<ID2D1Bitmap>,
+    text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
     delegate: Box<dyn OverlayWindowDelegate>,
 }
 
-/// 创建覆盖全虚拟桌面的无边框置顶冻结截图遮罩窗口
+/// 创建覆盖全虚拟桌面的无边框置顶冻结截图遮罩窗口（零冗余位图克隆）
 pub fn create_screenshot_overlay_window(
-    frozen_image: &BgraImage,
     enable_async_uia: bool,
     delegate: Box<dyn OverlayWindowDelegate>,
 ) -> ErgonResult<OverlayWindowHandle> {
@@ -490,15 +489,20 @@ pub fn create_screenshot_overlay_window(
         let _ = RegisterClassExW(&wc);
     }
 
-    let bounds = frozen_image.bounds();
+    let (bounds, origin, desktop_size) = {
+        let img = delegate.frozen_image();
+        (img.bounds(), img.origin, (img.width, img.height))
+    };
+
     let inner = Box::new(OverlayWindowInner {
-        origin: frozen_image.origin,
-        desktop_size: (frozen_image.width, frozen_image.height),
+        origin,
+        desktop_size,
         d2d_factory: None,
         dwrite: None,
         rt: None,
         brush: None,
         desktop_bmp: None,
+        text_formats: TextFormatCache::new(),
         current_cursor: OverlayCursor::Cross,
         delegate,
     });
@@ -563,14 +567,16 @@ pub fn create_screenshot_overlay_window(
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
                 pixelSize: D2D_SIZE_U {
-                    width: frozen_image.width,
-                    height: frozen_image.height,
+                    width: desktop_size.0,
+                    height: desktop_size.1,
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let rt = factory
                 .CreateHwndRenderTarget(&rt_props, &hwnd_props)
-                .map_err(|e| ErgonError::Graphics(format!("Overlay CreateHwndRenderTarget 失败: {e}")))?;
+                .map_err(|e| {
+                    ErgonError::Graphics(format!("Overlay CreateHwndRenderTarget 失败: {e}"))
+                })?;
 
             let brush = rt
                 .CreateSolidColorBrush(
@@ -592,17 +598,19 @@ pub fn create_screenshot_overlay_window(
                 dpiX: 96.0,
                 dpiY: 96.0,
             };
-            let bmp = rt
-                .CreateBitmap(
+            let bmp = {
+                let img = state.delegate.frozen_image();
+                rt.CreateBitmap(
                     D2D_SIZE_U {
-                        width: frozen_image.width,
-                        height: frozen_image.height,
+                        width: img.width,
+                        height: img.height,
                     },
-                    Some(frozen_image.pixels.as_ptr().cast::<c_void>()),
-                    frozen_image.stride(),
+                    Some(img.pixels.as_ptr().cast::<c_void>()),
+                    img.stride(),
                     &bmp_props,
                 )
-                .map_err(|e| ErgonError::Graphics(format!("上传冻结桌面位图失败: {e}")))?;
+                .map_err(|e| ErgonError::Graphics(format!("上传冻结桌面位图失败: {e}")))?
+            };
 
             state.d2d_factory = Some(factory);
             state.dwrite = Some(dwrite);
@@ -611,7 +619,10 @@ pub fn create_screenshot_overlay_window(
             state.desktop_bmp = Some(bmp);
 
             let prober = if enable_async_uia {
-                Some(AsyncUiaProber::start(hwnd.0 as isize, WM_OVERLAY_UIA_UPDATED))
+                Some(AsyncUiaProber::start(
+                    hwnd.0 as isize,
+                    WM_OVERLAY_UIA_UPDATED,
+                ))
             } else {
                 None
             };
@@ -737,15 +748,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             apply_overlay_response(hwnd, resp);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
-            // SAFETY: 读取当前线程消息同步的 Ctrl / Shift 按键按下状态
-            let mods = unsafe {
-                KeyModifiers {
-                    ctrl: (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0,
-                    shift: (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0,
-                }
-            };
+            let mods = read_current_key_modifiers();
             let resp = state.delegate.on_key_down(vk, mods);
             apply_overlay_response(hwnd, resp);
             LRESULT(0)
@@ -790,6 +795,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             brush,
                             desktop_bmp,
                             desktop_size: state.desktop_size,
+                            text_formats: &mut state.text_formats,
                         };
                         state.delegate.on_paint(&mut canvas);
                     }

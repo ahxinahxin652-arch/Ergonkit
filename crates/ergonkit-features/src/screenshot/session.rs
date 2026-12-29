@@ -1,36 +1,37 @@
-//! 极速截图会话控制器与全虚拟桌面交互视图
+//! 极速截图会话控制器与全虚拟桌面交互视图（支持普通截图与快速截图双模式）
 //!
-//! @description 串联 DXGI/GDI 极速抓屏、窗口快扫与异步 UIA 子控件吸附、11x11 像素放大镜取色、
-//!              8 控制柄选区调整、7 类标注工具（含实时马赛克预览与中英文文字输入）、CF_DIBV5+PNG 剪贴板直发、PNG 存盘与原位转贴图
+//! @description 串联 DXGI/GDI 极速抓屏（零全屏位图冗余拷贝）、窗口快扫与异步 UIA 子控件吸附、11x11 像素放大镜取色、
+//!              普通模式（8 控制柄选区 + 共享 AnnotationEditor + 共享工具栏 + 贴图/存盘/复制）与
+//!              快速模式（选定区域松手即复制退出，并记录剪贴板序列号供后续原位快速贴图）
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use ergonkit_core::common::{
-    dpi_scale, Clock, LogDomain, LogLevel, MonitorInfo, PhysicalPoint, PhysicalRect, PhysicalSize,
-    STANDARD_DPI,
+    dpi_scale, Clock, HotkeySpec, LogDomain, LogLevel, MonitorInfo, PhysicalPoint, PhysicalRect,
+    PhysicalSize, STANDARD_DPI,
 };
 use ergonkit_core::screenshot::{
-    compute_magnifier_rect, AnnotationItem, AnnotationTool, BgraImage, PixelRgb, ResizeHandle,
-    SelectionHit, SelectionModel, SelectionPhase, StrokeThickness, UndoRedoStack,
-    ANNOTATION_PALETTE,
+    compute_magnifier_rect, AnnotationEditor, AnnotationTool, BgraImage, CaptureMode, ResizeHandle,
+    SelectionHit, SelectionModel, SelectionPhase, ToolbarAction,
 };
 use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
-    capture_virtual_desktop, compose_selection_image, prompt_and_save_png,
-    snapshot_visible_window_bounds, write_image_to_clipboard, write_text_to_clipboard, ColorRgba,
-    FontWeight, TextAlign, TextStyle,
+    capture_virtual_desktop, clipboard_sequence_number, compose_selection_image,
+    prompt_and_save_png, snapshot_visible_window_bounds, write_image_to_clipboard,
+    write_text_to_clipboard, ColorRgba, FontWeight, TextAlign, TextStyle,
 };
 use ergonkit_platform::win32::{
     create_screenshot_overlay_window, enumerate_monitors, AsyncUiaProber, KeyModifiers,
     OverlayCanvas, OverlayCursor, OverlayResponse, OverlayWindowDelegate, OverlayWindowHandle,
     SystemClock,
 };
+use ergonkit_ui::widgets::pixel_to_rgba;
 
 use super::pin_manager::PinWindowManager;
-use super::toolbar::{pixel_to_rgba, AnnotationToolbar, ToolbarAction};
+use super::toolbar::AnnotationToolbar;
 
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
@@ -43,13 +44,12 @@ const VK_C: u32 = 0x43;
 const VK_S: u32 = 0x53;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
-const VK_F3: u32 = 0x72;
 
 /// 极速截图会话总协调器（单例防重入）
 ///
-/// @description 保证同一时刻至多存在一个冻结遮罩会话；截图退出即彻底释放全屏位图并核验内存回落
+/// @description 统一调度普通截图（Normal）与快速截图（Quick），确保同一时刻至多存在一个冻结遮罩并零冗余拷贝上传位图
 /// @author Ahxin
-/// @date 2026-12-28
+/// @date 2026-12-29
 pub struct ScreenshotCoordinator {
     active_overlay: Rc<RefCell<Option<OverlayWindowHandle>>>,
     pin_manager: Rc<RefCell<PinWindowManager>>,
@@ -73,8 +73,13 @@ impl ScreenshotCoordinator {
         &self.pin_manager
     }
 
-    /// 发起一次全虚拟桌面极速抓屏并拉起冻结选区遮罩（已有活跃会话时自动忽略重入）
-    pub fn start_capture(&self, smart_window_snap: bool) {
+    /// 发起一次全虚拟桌面极速抓屏并拉起指定模式的冻结选区遮罩（已有活跃会话时自动忽略重入）
+    pub fn start_capture(
+        &self,
+        mode: CaptureMode,
+        smart_window_snap: bool,
+        pin_hotkey: HotkeySpec,
+    ) {
         if self.is_session_active() {
             return;
         }
@@ -99,8 +104,11 @@ impl ScreenshotCoordinator {
         };
 
         let active_slot = Rc::clone(&self.active_overlay);
+        // 所有权直接移交至视图，宿主通过 frozen_image() 借用上传位图，消除整屏 ~20-30MB 冗余克隆
         let view = Box::new(ScreenshotOverlayView::new(
-            outcome.image.clone(),
+            mode,
+            pin_hotkey,
+            outcome.image,
             monitors,
             window_candidates,
             smart_window_snap,
@@ -109,7 +117,7 @@ impl ScreenshotCoordinator {
             self.logger.clone(),
         ));
 
-        match create_screenshot_overlay_window(&outcome.image, smart_window_snap, view) {
+        match create_screenshot_overlay_window(smart_window_snap, view) {
             Ok(handle) => {
                 *active_slot.borrow_mut() = Some(handle);
             }
@@ -123,7 +131,7 @@ impl ScreenshotCoordinator {
         }
     }
 
-    /// 响应 F3 贴图热键：若当前没有处于截图遮罩态，则直接从剪贴板创建桌面贴图
+    /// 响应贴图热键：若当前没有处于截图遮罩态，则从剪贴板创建桌面贴图（刚截完图自动原位贴图）
     pub fn trigger_pin_from_clipboard(&self) {
         if self.is_session_active() {
             return;
@@ -147,23 +155,9 @@ impl ScreenshotCoordinator {
     }
 }
 
-enum DrawingDraft {
-    Shape {
-        tool: AnnotationTool,
-        start: PhysicalPoint,
-        current: PhysicalPoint,
-    },
-    Stroke {
-        tool: AnnotationTool,
-        points: Vec<PhysicalPoint>,
-    },
-    TextInput {
-        anchor: PhysicalPoint,
-        buffer: String,
-    },
-}
-
 struct ScreenshotOverlayView {
+    mode: CaptureMode,
+    pin_hotkey: HotkeySpec,
     frozen: BgraImage,
     monitors: Vec<MonitorInfo>,
     base_window_candidates: Vec<PhysicalRect>,
@@ -171,13 +165,9 @@ struct ScreenshotOverlayView {
     latest_uia_rect: Option<PhysicalRect>,
     selection: SelectionModel,
     toolbar: AnnotationToolbar,
-    annotations: UndoRedoStack,
-    active_tool: Option<AnnotationTool>,
-    color_index: usize,
-    thickness: StrokeThickness,
-    draft: Option<DrawingDraft>,
+    editor: AnnotationEditor,
     adjusting_selection: bool,
-    cached_mosaic_preview: Option<(PhysicalRect, usize, BgraImage)>,
+    cached_mosaic_preview: Option<(PhysicalRect, u64, BgraImage)>,
     cursor_virtual: PhysicalPoint,
     copied_hex_toast: Option<String>,
     smart_snap: bool,
@@ -187,7 +177,10 @@ struct ScreenshotOverlayView {
 }
 
 impl ScreenshotOverlayView {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        mode: CaptureMode,
+        pin_hotkey: HotkeySpec,
         frozen: BgraImage,
         monitors: Vec<MonitorInfo>,
         base_window_candidates: Vec<PhysicalRect>,
@@ -202,6 +195,8 @@ impl ScreenshotOverlayView {
             vbounds.top + vbounds.height() / 2,
         );
         Self {
+            mode,
+            pin_hotkey,
             frozen,
             monitors,
             base_window_candidates,
@@ -209,11 +204,7 @@ impl ScreenshotOverlayView {
             latest_uia_rect: None,
             selection: SelectionModel::new(vbounds),
             toolbar: AnnotationToolbar::new(),
-            annotations: UndoRedoStack::new(),
-            active_tool: None,
-            color_index: 0,
-            thickness: StrokeThickness::Medium,
-            draft: None,
+            editor: AnnotationEditor::new(),
             adjusting_selection: false,
             cached_mosaic_preview: None,
             cursor_virtual: init_pt,
@@ -223,13 +214,6 @@ impl ScreenshotOverlayView {
             active_slot,
             logger,
         }
-    }
-
-    fn current_color(&self) -> PixelRgb {
-        ANNOTATION_PALETTE
-            .get(self.color_index)
-            .copied()
-            .unwrap_or(ANNOTATION_PALETTE[0])
     }
 
     fn monitor_at(&self, pt: PhysicalPoint) -> Option<&MonitorInfo> {
@@ -264,86 +248,13 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn commit_text_draft_if_any(&mut self) {
-        if let Some(DrawingDraft::TextInput { anchor, buffer }) = self.draft.take() {
-            let trimmed = buffer.trim();
-            if !trimmed.is_empty() {
-                let s = self.scale_at(anchor);
-                self.annotations.push(AnnotationItem::Text {
-                    anchor,
-                    text: trimmed.to_string(),
-                    color: self.current_color(),
-                    font_size_px: self.thickness.font_size_px() * s,
-                });
-            }
-        }
-    }
-
-    fn current_draft_item(&self) -> Option<AnnotationItem> {
-        let color = self.current_color();
-        let s = self.scale_at(self.cursor_virtual);
-        let stroke_px = self.thickness.stroke_px() * s;
-
-        match self.draft.as_ref()? {
-            DrawingDraft::Shape {
-                tool,
-                start,
-                current,
-            } => {
-                let rect = PhysicalRect::new(
-                    start.x.min(current.x),
-                    start.y.min(current.y),
-                    start.x.max(current.x),
-                    start.y.max(current.y),
-                );
-                match tool {
-                    AnnotationTool::Rect => Some(AnnotationItem::Rect {
-                        rect,
-                        color,
-                        stroke_px,
-                    }),
-                    AnnotationTool::Ellipse => Some(AnnotationItem::Ellipse {
-                        rect,
-                        color,
-                        stroke_px,
-                    }),
-                    AnnotationTool::Arrow => Some(AnnotationItem::Arrow {
-                        start: *start,
-                        end: *current,
-                        color,
-                        stroke_px,
-                    }),
-                    _ => None,
-                }
-            }
-            DrawingDraft::Stroke { tool, points } => match tool {
-                AnnotationTool::Freehand => Some(AnnotationItem::Freehand {
-                    points: points.clone(),
-                    color,
-                    stroke_px,
-                }),
-                AnnotationTool::Mosaic => Some(AnnotationItem::Mosaic {
-                    points: points.clone(),
-                    brush_radius_px: (self.thickness.mosaic_radius_px() as f32 * s).round() as i32,
-                    block_px: (10.0 * s).round().max(6.0) as u32,
-                }),
-                _ => None,
-            },
-            DrawingDraft::TextInput { anchor, buffer } => Some(AnnotationItem::Text {
-                anchor: *anchor,
-                text: format!("{buffer}|"),
-                color,
-                font_size_px: self.thickness.font_size_px() * s,
-            }),
-        }
-    }
-
     fn finish_and_copy_clipboard(&mut self) -> OverlayResponse {
-        self.commit_text_draft_if_any();
+        let s = self.scale_at(self.cursor_virtual);
+        self.editor.commit_text_draft(s);
         let Some(sel) = self.selection.locked_selection() else {
             return OverlayResponse::None;
         };
-        match compose_selection_image(&self.frozen, sel, self.annotations.items()) {
+        match compose_selection_image(&self.frozen, sel, self.editor.items()) {
             Ok(img) => {
                 if let Err(e) = write_image_to_clipboard(None, &img) {
                     self.logger.log(
@@ -353,14 +264,22 @@ impl ScreenshotOverlayView {
                     );
                     return OverlayResponse::Repaint;
                 }
+                let seq = clipboard_sequence_number();
+                self.pin_manager
+                    .borrow_mut()
+                    .record_copied_capture(seq, PhysicalPoint::new(sel.left, sel.top));
+                let mode_tag = match self.mode {
+                    CaptureMode::Normal => "normal",
+                    CaptureMode::Quick => "quick",
+                };
                 self.logger.log(
                     LogLevel::Info,
                     LogDomain::Capture,
                     &format!(
-                        "copied_to_clipboard size={}x{} annotations={}",
+                        "copied_to_clipboard mode={mode_tag} size={}x{} annotations={}",
                         img.width,
                         img.height,
-                        self.annotations.items().len()
+                        self.editor.items().len()
                     ),
                 );
                 OverlayResponse::CloseSession
@@ -377,11 +296,12 @@ impl ScreenshotOverlayView {
     }
 
     fn finish_and_pin_selection(&mut self) -> OverlayResponse {
-        self.commit_text_draft_if_any();
+        let s = self.scale_at(self.cursor_virtual);
+        self.editor.commit_text_draft(s);
         let Some(sel) = self.selection.locked_selection() else {
             return OverlayResponse::None;
         };
-        match compose_selection_image(&self.frozen, sel, self.annotations.items()) {
+        match compose_selection_image(&self.frozen, sel, self.editor.items()) {
             Ok(img) => {
                 let origin = PhysicalPoint::new(sel.left, sel.top);
                 if let Err(e) = PinWindowManager::create_pin_at(&self.pin_manager, img, origin) {
@@ -406,11 +326,12 @@ impl ScreenshotOverlayView {
     }
 
     fn finish_and_save_png(&mut self) -> OverlayResponse {
-        self.commit_text_draft_if_any();
+        let s = self.scale_at(self.cursor_virtual);
+        self.editor.commit_text_draft(s);
         let Some(sel) = self.selection.locked_selection() else {
             return OverlayResponse::None;
         };
-        let Ok(img) = compose_selection_image(&self.frozen, sel, self.annotations.items()) else {
+        let Ok(img) = compose_selection_image(&self.frozen, sel, self.editor.items()) else {
             return OverlayResponse::Repaint;
         };
         let stamp = SystemClock::new().local_datetime().format_file_stamp();
@@ -437,32 +358,29 @@ impl ScreenshotOverlayView {
     }
 
     fn execute_toolbar_action(&mut self, action: ToolbarAction) -> OverlayResponse {
-        self.commit_text_draft_if_any();
+        let s = self.scale_at(self.cursor_virtual);
+        self.editor.commit_text_draft(s);
         match action {
             ToolbarAction::SelectTool(tool) => {
-                if self.active_tool == Some(tool) {
-                    self.active_tool = None;
-                } else {
-                    self.active_tool = Some(tool);
-                }
+                self.editor.toggle_tool(tool);
                 OverlayResponse::Repaint
             }
             ToolbarAction::SelectColor(idx) => {
-                self.color_index = idx.min(ANNOTATION_PALETTE.len() - 1);
+                self.editor.set_color_index(idx);
                 OverlayResponse::Repaint
             }
             ToolbarAction::SelectThickness(th) => {
-                self.thickness = th;
+                self.editor.set_thickness(th);
                 OverlayResponse::Repaint
             }
             ToolbarAction::Undo => {
-                if self.annotations.undo() {
+                if self.editor.undo() {
                     self.cached_mosaic_preview = None;
                 }
                 OverlayResponse::Repaint
             }
             ToolbarAction::Redo => {
-                if self.annotations.redo() {
+                if self.editor.redo() {
                     self.cached_mosaic_preview = None;
                 }
                 OverlayResponse::Repaint
@@ -470,7 +388,7 @@ impl ScreenshotOverlayView {
             ToolbarAction::PinSelection => self.finish_and_pin_selection(),
             ToolbarAction::SavePng => self.finish_and_save_png(),
             ToolbarAction::Cancel => OverlayResponse::CloseSession,
-            ToolbarAction::FinishCopy => self.finish_and_copy_clipboard(),
+            ToolbarAction::Finish | ToolbarAction::CopyImage => self.finish_and_copy_clipboard(),
         }
     }
 
@@ -489,7 +407,7 @@ impl ScreenshotOverlayView {
                 ResizeHandle::Left | ResizeHandle::Right => OverlayCursor::SizeWE,
                 ResizeHandle::Top | ResizeHandle::Bottom => OverlayCursor::SizeNS,
             },
-            SelectionHit::InsideBody => match self.active_tool {
+            SelectionHit::InsideBody => match self.editor.active_tool() {
                 None => OverlayCursor::SizeAll,
                 Some(AnnotationTool::Text) => OverlayCursor::IBeam,
                 Some(_) => OverlayCursor::Cross,
@@ -498,60 +416,44 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn ensure_mosaic_preview(&mut self, sel: PhysicalRect, draft: Option<&AnnotationItem>) {
-        let committed_mosaics = self
-            .annotations
-            .items()
-            .iter()
-            .filter(|i| matches!(i, AnnotationItem::Mosaic { .. }))
-            .count();
-        let has_draft_mosaic = matches!(draft, Some(AnnotationItem::Mosaic { .. }));
-        if committed_mosaics == 0 && !has_draft_mosaic {
+    fn ensure_mosaic_preview(&mut self, sel: PhysicalRect, scale: f32) {
+        if !self.editor.has_committed_mosaic() && !self.editor.has_draft_mosaic() {
             self.cached_mosaic_preview = None;
             return;
         }
 
-        if !has_draft_mosaic {
-            if let Some((cached_rect, cached_cnt, _)) = self.cached_mosaic_preview.as_ref() {
-                if *cached_rect == sel && *cached_cnt == committed_mosaics {
+        let rev = if self.editor.has_draft_mosaic() {
+            u64::MAX
+        } else {
+            self.editor.mosaic_revision()
+        };
+        if rev != u64::MAX {
+            if let Some((cached_rect, cached_rev, _)) = self.cached_mosaic_preview.as_ref() {
+                if *cached_rect == sel && *cached_rev == rev {
                     return;
                 }
             }
         }
 
-        if let Some(mut sub) = self.frozen.crop_virtual(sel) {
-            for item in self.annotations.items() {
-                if let AnnotationItem::Mosaic {
-                    points,
-                    brush_radius_px,
-                    block_px,
-                } = item
-                {
-                    sub.apply_mosaic_stroke(points, *brush_radius_px, *block_px);
-                }
-            }
-            if let Some(AnnotationItem::Mosaic {
-                points,
-                brush_radius_px,
-                block_px,
-            }) = draft
-            {
-                sub.apply_mosaic_stroke(points, *brush_radius_px, *block_px);
-            }
-            let cache_cnt = if has_draft_mosaic {
-                usize::MAX
-            } else {
-                committed_mosaics
-            };
-            self.cached_mosaic_preview = Some((sel, cache_cnt, sub));
-        }
+        self.cached_mosaic_preview = self
+            .editor
+            .build_mosaic_image(&self.frozen, sel, scale)
+            .map(|sub| (sel, rev, sub));
+    }
+
+    fn matches_pin_hotkey(&self, vk: u32, mods: KeyModifiers) -> bool {
+        vk == self.pin_hotkey.vk
+            && mods.ctrl == self.pin_hotkey.ctrl
+            && mods.alt == self.pin_hotkey.alt
+            && mods.shift == self.pin_hotkey.shift
+            && mods.win == self.pin_hotkey.win
     }
 
     fn paint_magnifier(&self, canvas: &mut OverlayCanvas<'_>) {
         let pt = self.cursor_virtual;
         let s = self.scale_at(pt);
         let mon_bounds = self.monitor_at(pt).map_or(self.frozen.bounds(), |m| m.bounds);
-        let box_w = (152.0 * s).round() as u32;
+        let box_w = (156.0 * s).round() as u32;
         let box_h = (178.0 * s).round() as u32;
         let rect = compute_magnifier_rect(
             pt,
@@ -561,7 +463,11 @@ impl ScreenshotOverlayView {
         );
 
         let bg = ColorRgba::from_rgb_u8(22, 24, 29, 0.96);
-        let border = ColorRgba::from_rgb_u8(255, 255, 255, 0.18);
+        let border = if self.mode == CaptureMode::Quick {
+            ColorRgba::from_rgb_u8(52, 199, 89, 0.55)
+        } else {
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.18)
+        };
         canvas.fill_rounded_rect(rect, 7.0 * s, bg);
         canvas.stroke_rounded_rect(rect, 7.0 * s, border, 1.0 * s);
 
@@ -574,9 +480,12 @@ impl ScreenshotOverlayView {
             rect.top + pad + zoom_h,
         );
         canvas.draw_magnifier_sample(pt, zoom_rect, 5);
-        canvas.stroke_rect(zoom_rect, ColorRgba::from_rgb_u8(255, 255, 255, 0.25), 1.0 * s);
+        canvas.stroke_rect(
+            zoom_rect,
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.25),
+            1.0 * s,
+        );
 
-        // 中心像素十字准星框
         let cell_w = zoom_rect.width() as f32 / 11.0;
         let cell_h = zoom_rect.height() as f32 / 11.0;
         let cx0 = (zoom_rect.left as f32 + cell_w * 5.0).round() as i32;
@@ -587,12 +496,16 @@ impl ScreenshotOverlayView {
             (cx0 as f32 + cell_w).round() as i32,
             (cy0 as f32 + cell_h).round() as i32,
         );
-        canvas.stroke_rect(center_cell, ColorRgba::from_rgb_u8(76, 194, 255, 0.95), 1.5 * s);
+        let crosshair_col = if self.mode == CaptureMode::Quick {
+            ColorRgba::from_rgb_u8(52, 199, 89, 0.95)
+        } else {
+            ColorRgba::from_rgb_u8(76, 194, 255, 0.95)
+        };
+        canvas.stroke_rect(center_cell, crosshair_col, 1.5 * s);
 
         let rgb = self.frozen.pixel_at_virtual(pt).unwrap_or_default();
         let info_top = zoom_rect.bottom + (5.0 * s).round() as i32;
 
-        // 坐标行
         canvas.draw_text(
             &format!("POS ({}, {})", pt.x, pt.y),
             PhysicalRect::new(
@@ -611,7 +524,6 @@ impl ScreenshotOverlayView {
             },
         );
 
-        // 色块 + HEX 行
         let swatch_top = info_top + (20.0 * s).round() as i32;
         let sw_sz = (14.0 * s).round() as i32;
         let sw_rect = PhysicalRect::new(
@@ -647,10 +559,11 @@ impl ScreenshotOverlayView {
             },
         );
 
-        let tip_text = self
-            .copied_hex_toast
-            .as_deref()
-            .unwrap_or("按 C 复制色值 · 右键/Esc 退出");
+        let default_tip = match self.mode {
+            CaptureMode::Quick => "快速模式：松手即复制 · Esc 退出",
+            CaptureMode::Normal => "按 C 复制色值 · 右键/Esc 退出",
+        };
+        let tip_text = self.copied_hex_toast.as_deref().unwrap_or(default_tip);
         canvas.draw_text(
             tip_text,
             PhysicalRect::new(
@@ -665,7 +578,7 @@ impl ScreenshotOverlayView {
                 align: TextAlign::Leading,
                 vcenter: true,
                 wrap: false,
-                color: if self.copied_hex_toast.is_some() {
+                color: if self.copied_hex_toast.is_some() || self.mode == CaptureMode::Quick {
                     ColorRgba::from_rgb_u8(108, 203, 95, 1.0)
                 } else {
                     ColorRgba::from_rgb_u8(148, 154, 168, 1.0)
@@ -676,6 +589,10 @@ impl ScreenshotOverlayView {
 }
 
 impl OverlayWindowDelegate for ScreenshotOverlayView {
+    fn frozen_image(&self) -> &BgraImage {
+        &self.frozen
+    }
+
     fn on_attached(&mut self, _hwnd_raw: isize, uia_prober: Option<AsyncUiaProber>) {
         self.uia_prober = uia_prober;
     }
@@ -687,9 +604,10 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
 
         let active_rect = self.selection.active_rect();
         if let Some(rect) = active_rect {
-            let draft_item = self.current_draft_item();
+            let s_cur = self.scale_at(self.cursor_virtual);
+            let draft_item = self.editor.current_draft_item(s_cur);
             if self.selection.phase() == SelectionPhase::Locked {
-                self.ensure_mosaic_preview(rect, draft_item.as_ref());
+                self.ensure_mosaic_preview(rect, s_cur);
             }
 
             if let Some((_, _, ref mosaic_img)) = self.cached_mosaic_preview {
@@ -699,14 +617,14 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             }
 
             if self.selection.phase() == SelectionPhase::Locked {
-                canvas.draw_clipped_annotations(
-                    rect,
-                    self.annotations.items(),
-                    draft_item.as_ref(),
-                );
+                canvas.draw_clipped_annotations(rect, self.editor.items(), draft_item.as_ref());
             }
 
-            let accent = ColorRgba::from_rgb_u8(76, 194, 255, 1.0);
+            let accent = if self.mode == CaptureMode::Quick {
+                ColorRgba::from_rgb_u8(52, 199, 89, 1.0)
+            } else {
+                ColorRgba::from_rgb_u8(76, 194, 255, 1.0)
+            };
             let s = self.scale_at(PhysicalPoint::new(rect.left, rect.top));
             let border_w = if self.selection.phase() == SelectionPhase::HoveringCandidate {
                 2.2 * s
@@ -715,8 +633,18 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             };
             canvas.stroke_rect(rect, accent, border_w);
 
-            // 左上角物理像素尺寸胶囊
-            let badge_w = (108.0 * s).round() as i32;
+            // 左上角物理像素尺寸胶囊（快速截图带「快速」标识）
+            let badge_label = if self.mode == CaptureMode::Quick {
+                format!("快速 · {} × {} px", rect.width(), rect.height())
+            } else {
+                format!("{} × {} px", rect.width(), rect.height())
+            };
+            let badge_w = ((if self.mode == CaptureMode::Quick {
+                138.0
+            } else {
+                108.0
+            }) * s)
+                .round() as i32;
             let badge_h = (22.0 * s).round() as i32;
             let by = if rect.top - badge_h - 4 >= vbounds.top {
                 rect.top - badge_h - 4
@@ -730,7 +658,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 ColorRgba::from_rgb_u8(20, 22, 27, 0.90),
             );
             canvas.draw_text(
-                &format!("{} × {} px", rect.width(), rect.height()),
+                &badge_label,
                 size_badge,
                 TextStyle {
                     size_dip: 11.0 * s,
@@ -738,12 +666,16 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                     align: TextAlign::Center,
                     vcenter: true,
                     wrap: false,
-                    color: ColorRgba::from_rgb_u8(245, 247, 250, 1.0),
+                    color: if self.mode == CaptureMode::Quick {
+                        ColorRgba::from_rgb_u8(108, 220, 128, 1.0)
+                    } else {
+                        ColorRgba::from_rgb_u8(245, 247, 250, 1.0)
+                    },
                 },
             );
 
-            // 已锁定选区时绘制 8 控制柄与悬浮标注工具栏
-            if self.selection.phase() == SelectionPhase::Locked {
+            // 普通模式锁定选区后绘制 8 控制柄与共享悬浮标注工具栏
+            if self.mode == CaptureMode::Normal && self.selection.phase() == SelectionPhase::Locked {
                 let hr = (4.2 * s).max(4.0);
                 for (_, center) in SelectionModel::handle_centers(rect) {
                     canvas.fill_circle(center, hr + 1.2, accent);
@@ -754,16 +686,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                     );
                 }
 
-                self.toolbar.paint(
-                    canvas,
-                    rect,
-                    &self.monitors,
-                    self.active_tool,
-                    self.color_index,
-                    self.thickness,
-                    self.annotations.can_undo(),
-                    self.annotations.can_redo(),
-                );
+                self.toolbar.paint(canvas, rect, &self.monitors, &self.editor);
             } else {
                 self.toolbar.clear_layout();
             }
@@ -771,7 +694,6 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             self.toolbar.clear_layout();
         }
 
-        // 未锁定选区或正在拉框时展示 11x11 像素放大镜与坐标/HEX 拾色面板
         if self.selection.phase() != SelectionPhase::Locked {
             self.paint_magnifier(canvas);
         }
@@ -781,26 +703,21 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         self.cursor_virtual = virtual_pt;
         self.copied_hex_toast = None;
 
-        if let Some(ref mut draft) = self.draft {
-            match draft {
-                DrawingDraft::Shape { current, .. } => {
-                    *current = virtual_pt;
-                    return (OverlayResponse::Repaint, OverlayCursor::Cross);
-                }
-                DrawingDraft::Stroke { points, .. } => {
-                    let should_push = points.last().is_none_or(|last| {
-                        (last.x - virtual_pt.x).abs() + (last.y - virtual_pt.y).abs() >= 2
-                    });
-                    if should_push {
-                        points.push(virtual_pt);
-                    }
-                    return (OverlayResponse::Repaint, OverlayCursor::Cross);
-                }
-                DrawingDraft::TextInput { .. } => {}
-            }
+        if self.editor.is_drawing_pointer() {
+            let changed = self.editor.update_pointer(virtual_pt);
+            return (
+                if changed {
+                    OverlayResponse::Repaint
+                } else {
+                    OverlayResponse::None
+                },
+                OverlayCursor::Cross,
+            );
         }
 
-        if self.adjusting_selection || matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. }) {
+        if self.adjusting_selection
+            || matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. })
+        {
             let changed = self.selection.update_pointer_drag(virtual_pt);
             if changed {
                 self.cached_mosaic_preview = None;
@@ -839,7 +756,6 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     fn on_left_down(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse {
         self.cursor_virtual = virtual_pt;
 
-        // 1. 优先响应悬浮工具栏点击（在 on_left_up 触发动作，按下时阻断底层框选穿透）
         if self.toolbar.contains_point(virtual_pt) {
             return OverlayResponse::None;
         }
@@ -850,50 +766,18 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             return OverlayResponse::Repaint;
         }
 
-        // 2. 已锁定选区：8 控制柄永远优先可拖拽调整选区边框
         let hr = self.handle_radius_at(virtual_pt);
         let hit = self.selection.hit_test(virtual_pt, hr);
+        let scale = self.scale_at(virtual_pt);
         if matches!(hit, SelectionHit::Handle(_)) {
-            self.commit_text_draft_if_any();
+            self.editor.commit_text_draft(scale);
             self.adjusting_selection = self.selection.begin_pointer_down(virtual_pt, hr);
             return OverlayResponse::Repaint;
         }
 
-        // 3. 选区内部：若激活了标注工具则绘制图元，否则整体拖动平移选区
         if hit == SelectionHit::InsideBody {
-            if let Some(tool) = self.active_tool {
-                self.commit_text_draft_if_any();
-                match tool {
-                    AnnotationTool::Rect | AnnotationTool::Ellipse | AnnotationTool::Arrow => {
-                        self.draft = Some(DrawingDraft::Shape {
-                            tool,
-                            start: virtual_pt,
-                            current: virtual_pt,
-                        });
-                    }
-                    AnnotationTool::Freehand | AnnotationTool::Mosaic => {
-                        self.draft = Some(DrawingDraft::Stroke {
-                            tool,
-                            points: vec![virtual_pt],
-                        });
-                    }
-                    AnnotationTool::StepBadge => {
-                        let s = self.scale_at(virtual_pt);
-                        let num = self.annotations.next_step_number();
-                        self.annotations.push(AnnotationItem::StepBadge {
-                            center: virtual_pt,
-                            number: num,
-                            color: self.current_color(),
-                            radius_px: 13.0 * s,
-                        });
-                    }
-                    AnnotationTool::Text => {
-                        self.draft = Some(DrawingDraft::TextInput {
-                            anchor: virtual_pt,
-                            buffer: String::new(),
-                        });
-                    }
-                }
+            if self.editor.active_tool().is_some() {
+                self.editor.begin_pointer(virtual_pt, scale);
                 return OverlayResponse::Repaint;
             } else {
                 self.adjusting_selection = self.selection.begin_pointer_down(virtual_pt, hr);
@@ -901,7 +785,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             }
         }
 
-        self.commit_text_draft_if_any();
+        self.editor.commit_text_draft(scale);
         OverlayResponse::Repaint
     }
 
@@ -915,37 +799,27 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             return OverlayResponse::None;
         }
 
-        // 提交形状或自由轨迹草稿至 UndoRedoStack
-        if matches!(
-            self.draft,
-            Some(DrawingDraft::Shape { .. } | DrawingDraft::Stroke { .. })
-        ) {
-            let item_opt = self.current_draft_item();
-            self.draft = None;
-            if let Some(item) = item_opt {
-                let valid = match &item {
-                    AnnotationItem::Rect { rect, .. } | AnnotationItem::Ellipse { rect, .. } => {
-                        rect.width() >= 3 && rect.height() >= 3
-                    }
-                    AnnotationItem::Arrow { start, end, .. } => {
-                        (start.x - end.x).abs() + (start.y - end.y).abs() >= 4
-                    }
-                    AnnotationItem::Freehand { points, .. } => points.len() >= 2,
-                    AnnotationItem::Mosaic { points, .. } => !points.is_empty(),
-                    _ => true,
-                };
-                if valid {
-                    self.annotations.push(item);
-                    self.cached_mosaic_preview = None;
-                }
-            }
+        let scale = self.scale_at(virtual_pt);
+        if self.editor.end_pointer(scale) {
+            self.cached_mosaic_preview = None;
             return OverlayResponse::Repaint;
         }
 
-        if self.adjusting_selection || matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. }) {
+        if self.adjusting_selection
+            || matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. })
+        {
             self.selection.end_pointer_up(virtual_pt);
             self.adjusting_selection = false;
             self.cached_mosaic_preview = None;
+
+            // 快速截图模式：选定区域锁定瞬间直接复制并退出，便于立即按贴图热键原位贴图
+            if self.mode == CaptureMode::Quick
+                && self.selection.phase() == SelectionPhase::Locked
+                && self.selection.locked_selection().is_some()
+            {
+                return self.finish_and_copy_clipboard();
+            }
+
             return OverlayResponse::Repaint;
         }
 
@@ -956,8 +830,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         if self.toolbar.contains_point(virtual_pt) {
             return OverlayResponse::None;
         }
-        // 已确认产品决策：双击选区内部固定执行「复制到剪贴板并退出」（文字编辑输入态下除外）
-        if !matches!(self.draft, Some(DrawingDraft::TextInput { .. }))
+        if !self.editor.is_text_editing()
             && self
                 .selection
                 .locked_selection()
@@ -969,16 +842,17 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     }
 
     fn on_right_up(&mut self, _virtual_pt: PhysicalPoint) -> OverlayResponse {
-        if matches!(self.draft, Some(DrawingDraft::TextInput { .. })) {
-            self.commit_text_draft_if_any();
+        let scale = self.scale_at(self.cursor_virtual);
+        if self.editor.is_text_editing() {
+            self.editor.commit_text_draft(scale);
             return OverlayResponse::Repaint;
         }
-        if self.active_tool.is_some() {
-            self.active_tool = None;
+        if self.editor.active_tool().is_some() {
+            self.editor.set_active_tool(None);
             return OverlayResponse::Repaint;
         }
         if self.selection.phase() == SelectionPhase::Locked {
-            self.annotations.clear();
+            self.editor.clear();
             self.cached_mosaic_preview = None;
             self.selection.reset_to_hover();
             self.refresh_hover_candidates();
@@ -988,23 +862,28 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     }
 
     fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> OverlayResponse {
-        // 文字输入激活期间：Enter 提交当前文本，Esc 放弃当前文本，Backspace 删字
-        if let Some(DrawingDraft::TextInput { ref mut buffer, .. }) = self.draft {
-            match vk {
+        let scale = self.scale_at(self.cursor_virtual);
+        if self.editor.is_text_editing() {
+            return match vk {
                 VK_ESCAPE => {
-                    self.draft = None;
-                    return OverlayResponse::Repaint;
+                    self.editor.cancel_text_draft();
+                    OverlayResponse::Repaint
                 }
                 VK_RETURN => {
-                    self.commit_text_draft_if_any();
-                    return OverlayResponse::Repaint;
+                    self.editor.commit_text_draft(scale);
+                    OverlayResponse::Repaint
                 }
                 VK_BACK => {
-                    buffer.pop();
-                    return OverlayResponse::Repaint;
+                    self.editor.backspace_text();
+                    OverlayResponse::Repaint
                 }
-                _ => return OverlayResponse::None,
-            }
+                _ => OverlayResponse::None,
+            };
+        }
+
+        // 普通截图选区锁定时，按用户配置的自定义贴图热键直接原位贴图
+        if self.selection.phase() == SelectionPhase::Locked && self.matches_pin_hotkey(vk, mods) {
+            return self.finish_and_pin_selection();
         }
 
         match vk {
@@ -1012,17 +891,14 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             VK_RETURN if self.selection.phase() == SelectionPhase::Locked => {
                 self.finish_and_copy_clipboard()
             }
-            VK_F3 if self.selection.phase() == SelectionPhase::Locked => {
-                self.finish_and_pin_selection()
-            }
             VK_Z if mods.ctrl => {
-                if self.annotations.undo() {
+                if self.editor.undo() {
                     self.cached_mosaic_preview = None;
                 }
                 OverlayResponse::Repaint
             }
             VK_Y if mods.ctrl => {
-                if self.annotations.redo() {
+                if self.editor.redo() {
                     self.cached_mosaic_preview = None;
                 }
                 OverlayResponse::Repaint
@@ -1065,13 +941,11 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     }
 
     fn on_char(&mut self, ch: char) -> OverlayResponse {
-        if let Some(DrawingDraft::TextInput { ref mut buffer, .. }) = self.draft {
-            if !ch.is_control() {
-                buffer.push(ch);
-                return OverlayResponse::Repaint;
-            }
+        if self.editor.push_text_char(ch) {
+            OverlayResponse::Repaint
+        } else {
+            OverlayResponse::None
         }
-        OverlayResponse::None
     }
 
     fn on_uia_updated(&mut self) -> OverlayResponse {

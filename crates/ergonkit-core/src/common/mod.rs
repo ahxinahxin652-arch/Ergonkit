@@ -14,7 +14,7 @@ pub mod metrics;
 pub use clock::{Clock, DateTimeParts, FakeClock};
 pub use config::{
     AppConfig, AutostartMode, ClickerConfig, ConfigMigrator, GeneralConfig, GestureConfig,
-    HotkeySpec, LogConfig, MigrationOutcome, ScreenshotConfig, WheelGestureAction,
+    HotkeySlot, HotkeySpec, LogConfig, MigrationOutcome, ScreenshotConfig, WheelGestureAction,
     CLICKER_SAFE_MIN_INTERVAL_MS, CURRENT_SCHEMA_VERSION,
 };
 pub use coords::{

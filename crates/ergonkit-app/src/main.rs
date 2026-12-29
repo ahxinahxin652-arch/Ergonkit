@@ -1,9 +1,9 @@
 //! Ergonkit 主程序入口
 //!
 //! @description 负责 Panic 紧急解钩与崩溃落盘注册、单实例互斥、配置加载迁移、异步日志初始化、
-//!              系统托盘与全局热键宿主装配、按需设置窗调度及纯事件驱动优雅退出（零 unsafe）
+//!              系统托盘与全局热键宿主装配、普通/快速截图与贴图分发、按需设置窗调度及纯事件驱动优雅退出（零 unsafe）
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::thread;
 
 use ergonkit_core::common::{ErgonError, LogDomain, LogLevel};
+use ergonkit_core::screenshot::CaptureMode;
 use ergonkit_features::settings::{
     build_shared_state, open_or_activate_settings_window, AppSharedState,
 };
@@ -36,7 +37,7 @@ fn main() {
     // 1. 优先安装基础 Panic 安全钩子：第一时间卸载全局低级钩子，彻底防止鼠标假死
     install_panic_hook(None);
 
-    // 2. 初始化单线程 COM 单元（供 Shell / Direct2D / UIA 使用）
+    // 2. 初始化单线程 COM 单元（供 Shell / Direct2D / WIC / UIA 使用）
     let _com_guard = ComGuard::init_sta().ok();
 
     // 3. 单实例互斥校验（重复启动时自动唤醒已有实例并直接退出）
@@ -87,6 +88,8 @@ fn main() {
     if let Err(e) = run_tray_host_loop(
         initial_paused,
         move |ctx| {
+            // 注入主线程同步控制句柄，供设置页即时验证/重绑全局热键与刷新托盘菜单文案
+            shared_for_ready.borrow_mut().host_control = Some(ctx.control_handle());
             bind_configured_hotkeys(ctx, &shared_for_ready);
             // 启动与托盘/热键注册完毕后修剪初始化冷页，确保静默托盘态 Working Set 远低于 10 MB
             trim_process_working_set();
@@ -125,12 +128,19 @@ impl HostEventHandler for ErgonkitHostHandler {
     fn on_event(&mut self, ctx: &mut HostRuntimeContext, event: HostEvent) {
         match event {
             HostEvent::BeforeTrayMenuOpen => {
-                let (active_pins, ct_pins) = {
+                let (active_pins, ct_pins, cap_lbl, quick_lbl, pin_lbl) = {
                     let st = self.shared.borrow();
                     let pm = st.screenshot.pin_manager().borrow();
-                    (pm.active_count(), pm.click_through_count())
+                    (
+                        pm.active_count(),
+                        pm.click_through_count(),
+                        st.config.screenshot.capture_hotkey.display_label(),
+                        st.config.screenshot.quick_capture_hotkey.display_label(),
+                        st.config.screenshot.pin_hotkey.display_label(),
+                    )
                 };
                 ctx.set_tray_pin_counts(active_pins, ct_pins);
+                ctx.set_tray_hotkey_labels(cap_lbl, quick_lbl, pin_lbl);
             }
             HostEvent::TrayDoubleClick | HostEvent::ActivateExistingInstance => {
                 open_or_activate_settings_window(&self.shared);
@@ -142,14 +152,26 @@ impl HostEventHandler for ErgonkitHostHandler {
                     ctx.set_tray_paused(next);
                 }
                 TrayMenuCommand::StartScreenshot => {
-                    let (snap, coord) = {
+                    let (snap, pin_hk, coord) = {
                         let st = self.shared.borrow();
                         (
                             st.config.screenshot.smart_window_snap,
+                            st.config.screenshot.pin_hotkey,
                             Rc::clone(&st.screenshot),
                         )
                     };
-                    coord.start_capture(snap);
+                    coord.start_capture(CaptureMode::Normal, snap, pin_hk);
+                }
+                TrayMenuCommand::StartQuickScreenshot => {
+                    let (snap, pin_hk, coord) = {
+                        let st = self.shared.borrow();
+                        (
+                            st.config.screenshot.smart_window_snap,
+                            st.config.screenshot.pin_hotkey,
+                            Rc::clone(&st.screenshot),
+                        )
+                    };
+                    coord.start_capture(CaptureMode::Quick, snap, pin_hk);
                 }
                 TrayMenuCommand::PinFromClipboard => {
                     let coord = Rc::clone(&self.shared.borrow().screenshot);
@@ -183,12 +205,13 @@ impl HostEventHandler for ErgonkitHostHandler {
                 }
             },
             HostEvent::HotkeyTriggered(action) => {
-                let (paused, ss_enabled, smart_snap, coord, logger) = {
+                let (paused, ss_enabled, smart_snap, pin_hk, coord, logger) = {
                     let st = self.shared.borrow();
                     (
                         st.config.general.global_paused,
                         st.config.screenshot.enabled,
                         st.config.screenshot.smart_window_snap,
+                        st.config.screenshot.pin_hotkey,
                         Rc::clone(&st.screenshot),
                         st.logger.clone(),
                     )
@@ -203,7 +226,10 @@ impl HostEventHandler for ErgonkitHostHandler {
                 );
                 match action {
                     HotkeyAction::ScreenshotCapture if ss_enabled => {
-                        coord.start_capture(smart_snap);
+                        coord.start_capture(CaptureMode::Normal, smart_snap, pin_hk);
+                    }
+                    HotkeyAction::ScreenshotQuickCapture if ss_enabled => {
+                        coord.start_capture(CaptureMode::Quick, smart_snap, pin_hk);
                     }
                     HotkeyAction::ScreenshotPin if ss_enabled => {
                         coord.trigger_pin_from_clipboard();
@@ -234,37 +260,28 @@ impl HostEventHandler for ErgonkitHostHandler {
             }
         }
 
-        // 同步设置窗中触发的开关状态与贴图计数至托盘与全局热键
-        let (current_paused, ss_enabled, cap_hk, pin_hk, active_pins, ct_pins) = {
+        // 同步托盘全局暂停与活跃贴图计数（热键变更已在设置页修改瞬间即时生效，此处仅兜底状态一致性）
+        let (current_paused, active_pins, ct_pins) = {
             let st = self.shared.borrow();
             let pm = st.screenshot.pin_manager().borrow();
             (
                 st.config.general.global_paused,
-                st.config.screenshot.enabled,
-                st.config.screenshot.capture_hotkey,
-                st.config.screenshot.pin_hotkey,
                 pm.active_count(),
                 pm.click_through_count(),
             )
         };
         ctx.set_tray_paused(current_paused);
         ctx.set_tray_pin_counts(active_pins, ct_pins);
-        if ss_enabled {
-            let _ = ctx.bind_hotkey(HotkeyAction::ScreenshotCapture, cap_hk);
-            let _ = ctx.bind_hotkey(HotkeyAction::ScreenshotPin, pin_hk);
-        } else {
-            ctx.unbind_hotkey(HotkeyAction::ScreenshotCapture);
-            ctx.unbind_hotkey(HotkeyAction::ScreenshotPin);
-        }
     }
 }
 
 fn bind_configured_hotkeys(ctx: &mut HostRuntimeContext, shared: &Rc<RefCell<AppSharedState>>) {
-    let (cap_enabled, cap_hk, pin_hk, clk_enabled, clk_hk, logger) = {
+    let (cap_enabled, cap_hk, quick_hk, pin_hk, clk_enabled, clk_hk, logger) = {
         let st = shared.borrow();
         (
             st.config.screenshot.enabled,
             st.config.screenshot.capture_hotkey,
+            st.config.screenshot.quick_capture_hotkey,
             st.config.screenshot.pin_hotkey,
             st.config.clicker.enabled,
             st.config.clicker.toggle_hotkey,
@@ -272,8 +289,15 @@ fn bind_configured_hotkeys(ctx: &mut HostRuntimeContext, shared: &Rc<RefCell<App
         )
     };
 
+    ctx.set_tray_hotkey_labels(
+        cap_hk.display_label(),
+        quick_hk.display_label(),
+        pin_hk.display_label(),
+    );
+
     if cap_enabled {
         bind_and_log(ctx, HotkeyAction::ScreenshotCapture, cap_hk, &logger);
+        bind_and_log(ctx, HotkeyAction::ScreenshotQuickCapture, quick_hk, &logger);
         bind_and_log(ctx, HotkeyAction::ScreenshotPin, pin_hk, &logger);
     }
     if clk_enabled {
@@ -291,7 +315,11 @@ fn bind_and_log(
         Ok(()) => logger.log(
             LogLevel::Info,
             LogDomain::App,
-            &format!("hotkey_bound action={} key={}", action.log_key(), spec.display_label()),
+            &format!(
+                "hotkey_bound action={} key={}",
+                action.log_key(),
+                spec.display_label()
+            ),
         ),
         Err(e) => logger.log(
             LogLevel::Warn,

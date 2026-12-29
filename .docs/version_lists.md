@@ -4,6 +4,32 @@
 
 ---
 
+## v1.0.2（2026-12-29）· 小迭代（快速截图模式、贴图共享图像处理工具栏与截图热键自定义捕获）
+### 新增（Added）
+- **普通截图 / 快速截图双模式与原位快速贴图衔接（`ergonkit-core::screenshot::CaptureMode` / `ergonkit-features::screenshot::session` / `pin_manager`）**：
+  - 新增 `CaptureMode::Quick` 快速截图模式（默认热键 `Shift+F1`，托盘与设置页均提供独立入口）：完整保留窗口与异步 UIA 智能吸附及 `11×11` 放大镜拾色（绿色视觉角标区分普通截图），框选松手或单击吸附窗口瞬间直接裁切写入剪贴板（`CF_DIBV5` + `PNG`）并关闭遮罩释放全屏内存；
+  - 结合 `clipboard_sequence_number()` 记录刚复制到剪贴板的选区坐标，紧接着触发「贴图」热键且剪贴板内容未变时优先在原选区位置原位贴图（重复触发递增 `+24 px` 错开），实现 Snipaste 级无缝快速贴图体验。
+- **抽象共享图像处理工具栏与桌面贴图右键「显示工具栏」标注编辑（`ergonkit-core::screenshot::editor` / `toolbar_model` / `ergonkit-ui::widgets::toolbar` / `ergonkit-platform::win32::toolbar_host` / `pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 将 7 类标注绘制状态机、文字输入与单调递增 `mosaic_revision` 抽象为纯领域 `AnnotationEditor`，将双模式（`Screenshot` / `PinEdit`）防出屏布局与命中测试抽象为 `ToolbarLayout`，在 `ergonkit-ui` 实现面向 `Canvas2D` 的共享绘制器 `paint_annotation_toolbar`；
+  - 新增零 D3D11 常驻开销的独立透明分层浮动工具栏宿主 `FloatingToolbarWindow`（软件 WIC 32bppPBGRA + `UpdateLayeredWindow` + `WS_EX_NOACTIVATE`，逐像素抗锯齿圆角、透明缝隙穿透且不抢贴图键盘焦点）；
+  - 重构贴图窗口为 `PinWindowDelegate` 代理架构，右键菜单顶部新增勾选式「显示工具栏」；展开后工具栏出现在贴图下方并随拖拽/缩放/跨屏 DPI 自动跟随与防出屏翻转，支持 7 类非破坏性标注（按原图 1:1 坐标经 Direct2D 缩放矩阵无损渲染，收起工具栏仅销毁浮窗而保留标注，复制与保存自动高清合成）。
+- **截图 / 快速截图 / 贴图三项全局热键自定义捕获与即时生效（`ergonkit-core::common::config` / `ergonkit-platform::win32::hotkey` / `window_host` / `ergonkit-ui::widgets` / `ergonkit-features::settings`）**：
+  - 配置 Schema 无损升级至 `v2`（兼容迁移 `v0`/`v1` 老配置），新增 `quick_capture_hotkey`、扩展虚拟键名映射、`HotkeySpec::validate_binding` 与 `AppConfig::find_hotkey_conflict` 应用内冲突校验；
+  - 设置窗透传 `WM_KEYDOWN` / `WM_SYSKEYDOWN`（支持 `Alt` 组合无蜂鸣）与 `WM_KILLFOCUS`，新增原生 Fluent `draw_hotkey_recorder` 捕获控件；录制期通过 `HotkeyManager::suspend_all()` 临时挂起全局热键防止自触发，捕获后即时校验系统占用（`probe_os_available`）、原子落盘并通过主线程 `HostControlHandle` 立即重绑热键与刷新托盘右键菜单快捷键文案。
+
+### 优化（Changed）
+- **消除截图启动瞬间的全屏位图冗余拷贝与重复字体分配（`ergonkit-platform::win32::overlay_host` / `graphics::d2d` / `ergonkit-features::screenshot::session`）**：
+  - `OverlayWindowDelegate::frozen_image()` 改为只读借用上传全屏底图，消除每次抓屏时额外的整屏 `BgraImage::clone()` 峰值内存占用；
+  - 抽取 `TextFormatCache` 与 `D2dRtCanvas` 供设置窗、截图遮罩与浮动工具栏共享复用，消除每帧重复创建 `IDWriteTextFormat` 开销。
+- **动态匹配普通截图遮罩内的自定义贴图热键（`ergonkit-features::screenshot::session`）**：
+  - 锁定选区时改为匹配用户配置的 `pin_hotkey`（不再硬编码 `VK_F3`），实现全链路快捷键一致。
+
+### 修复（Fixed）
+- **修复马赛克预览缓存在撤销后重画同数量马赛克时可能未失效的隐患（`ergonkit-core::screenshot::editor`）**：
+  - 由单调递增 `mosaic_revision` 精确追踪马赛克变更，彻底避免按数量比对导致的陈旧缓存命中。
+
+---
+
 ## v1.0.1（2026-12-28）· 小迭代（修复截屏首帧黑屏与优化抓屏延迟）
 ### 修复（Fixed）
 - **修复 DXGI Desktop Duplication 首帧空纹理导致截屏黑屏（`ergonkit-platform::graphics::capture_dxgi`）**：

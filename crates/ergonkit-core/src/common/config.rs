@@ -11,7 +11,7 @@ use super::error::{ErgonError, ErgonResult};
 use super::log_model::LogLevel;
 
 /// 当前配置 Schema 最新版本号
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// 连点器默认安全最小间隔（毫秒，100 CPS）
 pub const CLICKER_SAFE_MIN_INTERVAL_MS: u32 = 10;
@@ -63,6 +63,53 @@ impl HotkeySpec {
         }
     }
 
+    /// 构造带自定义修饰键组合的快捷键描述
+    pub const fn with_modifiers(
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        vk: u32,
+    ) -> Self {
+        Self {
+            alt,
+            ctrl,
+            shift,
+            win,
+            vk,
+        }
+    }
+
+    /// 判断虚拟键码是否为纯修饰键（Shift / Ctrl / Alt / Win），不可单独作为快捷键主键
+    pub const fn is_modifier_vk(vk: u32) -> bool {
+        matches!(vk, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
+    }
+
+    /// 判断虚拟键码是否为允许无 Ctrl/Alt/Win 单独绑定的功能键（F1–F24、PrtSc、Pause、ScrollLock）
+    pub const fn is_function_or_special_single_key(vk: u32) -> bool {
+        matches!(vk, 0x70..=0x87 | 0x2C | 0x13 | 0x91)
+    }
+
+    /// 校验该快捷键组合是否可安全绑定为全局热键（拦截 Esc、纯修饰键及易误触的普通单字母/数字输入键）
+    pub fn validate_binding(self) -> Result<(), &'static str> {
+        if self.vk == 0 || Self::is_modifier_vk(self.vk) {
+            return Err("请按下包含有效主键的快捷键组合");
+        }
+        if self.vk == 0x1B {
+            return Err("Esc 键保留用于取消录制，不可设为全局热键");
+        }
+        if !self.ctrl && !self.alt && !self.win {
+            if Self::is_function_or_special_single_key(self.vk) {
+                return Ok(());
+            }
+            if self.shift {
+                return Err("仅 Shift 与常规按键组合会影响日常打字，请配合 Ctrl/Alt/Win 或 F1–F24");
+            }
+            return Err("常规按键需搭配 Ctrl / Alt / Win，或直接使用 F1–F24 功能键");
+        }
+        Ok(())
+    }
+
     /// 格式化为人类可读快捷键文本（如 `Ctrl+Shift+A` 或 `F1`）
     pub fn display_label(self) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(5);
@@ -83,17 +130,79 @@ impl HotkeySpec {
     }
 }
 
-/// 将常见 Win32 虚拟键码转换为显示文本
+/// 将常见 Win32 虚拟键码转换为人类可读显示文本
 pub fn vk_display_name(vk: u32) -> String {
     match vk {
-        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x30..=0x39 => format!("{}", (vk as u8) as char),
         0x41..=0x5A => format!("{}", (vk as u8) as char),
-        0x1B => String::from("Esc"),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => String::from("Num*"),
+        0x6B => String::from("Num+"),
+        0x6D => String::from("Num-"),
+        0x6E => String::from("Num."),
+        0x6F => String::from("Num/"),
+        0x08 => String::from("Backspace"),
+        0x09 => String::from("Tab"),
         0x0D => String::from("Enter"),
+        0x13 => String::from("Pause"),
+        0x1B => String::from("Esc"),
         0x20 => String::from("Space"),
+        0x21 => String::from("PgUp"),
+        0x22 => String::from("PgDn"),
+        0x23 => String::from("End"),
+        0x24 => String::from("Home"),
+        0x25 => String::from("Left"),
+        0x26 => String::from("Up"),
+        0x27 => String::from("Right"),
+        0x28 => String::from("Down"),
         0x2C => String::from("PrtSc"),
+        0x2D => String::from("Ins"),
+        0x2E => String::from("Del"),
+        0x91 => String::from("ScrLk"),
+        0xBA => String::from(";"),
+        0xBB => String::from("="),
+        0xBC => String::from(","),
+        0xBD => String::from("-"),
+        0xBE => String::from("."),
+        0xBF => String::from("/"),
+        0xC0 => String::from("`"),
+        0xDB => String::from("["),
+        0xDC => String::from("\\"),
+        0xDD => String::from("]"),
+        0xDE => String::from("'"),
         other => format!("VK(0x{other:02X})"),
+    }
+}
+
+/// 应用内可配置全局热键槽位标识（用于应用内热键冲突校验）
+///
+/// @description 统一索引截图、快速截图、桌面贴图与连点器全部热键配置项
+/// @author Ahxin
+/// @date 2026-12-29
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeySlot {
+    ScreenshotCapture,
+    ScreenshotQuickCapture,
+    ScreenshotPin,
+    ClickerToggle,
+}
+
+impl HotkeySlot {
+    pub const ALL: [Self; 4] = [
+        Self::ScreenshotCapture,
+        Self::ScreenshotQuickCapture,
+        Self::ScreenshotPin,
+        Self::ClickerToggle,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ScreenshotCapture => "普通截图",
+            Self::ScreenshotQuickCapture => "快速截图",
+            Self::ScreenshotPin => "桌面贴图",
+            Self::ClickerToggle => "连点器启停",
+        }
     }
 }
 
@@ -121,16 +230,18 @@ impl Default for GeneralConfig {
 
 /// 截图与桌面贴图配置域
 ///
-/// @description 遵循已确认产品决策：双击选区与 Enter 固定复制到剪贴板并退出，不提供直接贴图或自动保存副本改配项
+/// @description 支持普通截图、快速截图（松手即复制）与桌面贴图三项独立可自定义全局热键，以及窗口与 UI 控件智能吸附开关
 /// @author Ahxin
-/// @date 2026-12-28
+/// @date 2026-12-29
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreenshotConfig {
     /// 截图模块总开关
     pub enabled: bool,
-    /// 截图触发热键（默认 F1 = 0x70）
+    /// 普通截图触发热键（默认 F1 = 0x70）
     pub capture_hotkey: HotkeySpec,
+    /// 快速截图触发热键（选定区域后直接复制退出，默认 Shift+F1）
+    pub quick_capture_hotkey: HotkeySpec,
     /// 剪贴板贴图热键（默认 F3 = 0x72）
     pub pin_hotkey: HotkeySpec,
     /// 是否开启窗口与 UI 控件边界智能吸附
@@ -142,6 +253,7 @@ impl Default for ScreenshotConfig {
         Self {
             enabled: true,
             capture_hotkey: HotkeySpec::key_only(0x70),
+            quick_capture_hotkey: HotkeySpec::with_modifiers(false, false, true, false, 0x70),
             pin_hotkey: HotkeySpec::key_only(0x72),
             smart_window_snap: true,
         }
@@ -292,6 +404,37 @@ impl AppConfig {
         self.logging.max_rotations = self.logging.max_rotations.clamp(1, 20);
     }
 
+    /// 读取指定槽位当前配置的快捷键
+    pub fn hotkey_for(&self, slot: HotkeySlot) -> HotkeySpec {
+        match slot {
+            HotkeySlot::ScreenshotCapture => self.screenshot.capture_hotkey,
+            HotkeySlot::ScreenshotQuickCapture => self.screenshot.quick_capture_hotkey,
+            HotkeySlot::ScreenshotPin => self.screenshot.pin_hotkey,
+            HotkeySlot::ClickerToggle => self.clicker.toggle_hotkey,
+        }
+    }
+
+    /// 更新指定槽位的快捷键配置
+    pub fn set_hotkey(&mut self, slot: HotkeySlot, spec: HotkeySpec) {
+        match slot {
+            HotkeySlot::ScreenshotCapture => self.screenshot.capture_hotkey = spec,
+            HotkeySlot::ScreenshotQuickCapture => self.screenshot.quick_capture_hotkey = spec,
+            HotkeySlot::ScreenshotPin => self.screenshot.pin_hotkey = spec,
+            HotkeySlot::ClickerToggle => self.clicker.toggle_hotkey = spec,
+        }
+    }
+
+    /// 检查候选快捷键是否与本应用其他热键槽位冲突
+    pub fn find_hotkey_conflict(
+        &self,
+        target: HotkeySlot,
+        candidate: HotkeySpec,
+    ) -> Option<HotkeySlot> {
+        HotkeySlot::ALL
+            .into_iter()
+            .find(|&slot| slot != target && self.hotkey_for(slot) == candidate)
+    }
+
     /// 序列化为带缩进的美观 JSON 文本
     pub fn to_pretty_json(&self) -> ErgonResult<String> {
         serde_json::to_string_pretty(self)
@@ -406,5 +549,71 @@ mod tests {
         assert_eq!(hk.display_label(), "Ctrl+Alt+A");
         assert_eq!(HotkeySpec::key_only(0x70).display_label(), "F1");
         assert_eq!(HotkeySpec::key_only(0x77).display_label(), "F8");
+        assert_eq!(
+            HotkeySpec::with_modifiers(false, false, true, false, 0x70).display_label(),
+            "Shift+F1"
+        );
+        assert_eq!(HotkeySpec::key_only(0x7C).display_label(), "F13");
+        assert_eq!(HotkeySpec::key_only(0x65).display_label(), "Num5");
+    }
+
+    #[test]
+    fn v1_config_migrates_losslessly_to_v2_with_default_quick_capture_hotkey() {
+        let v1 = r#"{
+            "schema_version": 1,
+            "screenshot": {
+                "enabled": true,
+                "capture_hotkey": { "alt": true, "ctrl": false, "shift": false, "win": false, "vk": 65 },
+                "pin_hotkey": { "alt": false, "ctrl": false, "shift": false, "win": false, "vk": 114 },
+                "smart_window_snap": false
+            }
+        }"#;
+        let outcome = ConfigMigrator::parse_and_migrate(v1).unwrap();
+        assert!(outcome.needs_save);
+        assert_eq!(outcome.original_schema_version, 1);
+        assert_eq!(outcome.config.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            outcome.config.screenshot.capture_hotkey.display_label(),
+            "Alt+A"
+        );
+        assert_eq!(
+            outcome.config.screenshot.quick_capture_hotkey.display_label(),
+            "Shift+F1"
+        );
+        assert!(!outcome.config.screenshot.smart_window_snap);
+    }
+
+    #[test]
+    fn hotkey_validation_and_internal_conflict_detection_work() {
+        assert!(HotkeySpec::key_only(0x70).validate_binding().is_ok()); // F1
+        assert!(HotkeySpec::with_modifiers(false, false, true, false, 0x70)
+            .validate_binding()
+            .is_ok()); // Shift+F1
+        assert!(HotkeySpec::with_modifiers(true, true, false, false, 0x41)
+            .validate_binding()
+            .is_ok()); // Ctrl+Alt+A
+
+        assert!(HotkeySpec::key_only(0x41).validate_binding().is_err()); // 单按 A 禁止
+        assert!(HotkeySpec::with_modifiers(false, false, true, false, 0x41)
+            .validate_binding()
+            .is_err()); // 仅 Shift+A 禁止
+        assert!(HotkeySpec::key_only(0x1B).validate_binding().is_err()); // Esc 保留取消
+        assert!(HotkeySpec::key_only(0x11).validate_binding().is_err()); // 纯 Ctrl 禁止
+
+        let cfg = AppConfig::default();
+        assert_eq!(
+            cfg.find_hotkey_conflict(
+                HotkeySlot::ScreenshotQuickCapture,
+                cfg.screenshot.capture_hotkey
+            ),
+            Some(HotkeySlot::ScreenshotCapture)
+        );
+        assert_eq!(
+            cfg.find_hotkey_conflict(
+                HotkeySlot::ScreenshotQuickCapture,
+                cfg.screenshot.quick_capture_hotkey
+            ),
+            None
+        );
     }
 }

@@ -249,15 +249,37 @@ pub fn draw_annotation_item_on_rt(
     }
 }
 
+/// 将单张 `BgraImage` 与全部马赛克/矢量/文字标注离屏 1:1 合成为最终导出 `BgraImage`
+///
+/// @description 同时服务于截图选区导出与桌面贴图带标注导出；无任何标注时零 WIC/Direct2D 开销直接返回克隆
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn compose_annotated_image(
+    base: &BgraImage,
+    items: &[AnnotationItem],
+) -> ErgonResult<BgraImage> {
+    compose_annotated_in_place(base.clone(), items)
+}
+
 /// 将冻结虚拟桌面选区与全部马赛克/矢量/文字标注离屏 1:1 合成为最终导出 `BgraImage`
 pub fn compose_selection_image(
     frozen_desktop: &BgraImage,
     selection: PhysicalRect,
     items: &[AnnotationItem],
 ) -> ErgonResult<BgraImage> {
-    let mut cropped = frozen_desktop
+    let cropped = frozen_desktop
         .crop_virtual(selection)
         .ok_or_else(|| ErgonError::Graphics(String::from("选区超出冻结桌面范围")))?;
+    compose_annotated_in_place(cropped, items)
+}
+
+fn compose_annotated_in_place(
+    mut cropped: BgraImage,
+    items: &[AnnotationItem],
+) -> ErgonResult<BgraImage> {
+    if items.is_empty() {
+        return Ok(cropped);
+    }
 
     // 1. 先按时间顺序施加所有马赛克笔画
     for item in items {

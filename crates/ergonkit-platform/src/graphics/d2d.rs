@@ -1,9 +1,9 @@
-//! Direct2D 1.0 / DirectWrite 轻量软件渲染抽象（设置窗专用低内存管线）
+//! Direct2D 1.0 / DirectWrite 轻量软件渲染抽象与共享 Canvas2D 适配层
 //!
 //! @description 采用 ID2D1HwndRenderTarget(D2D1_RENDER_TARGET_TYPE_SOFTWARE) 与画刷/字体格式缓存，
-//!              彻底避免打开轻量设置窗时加载几十 MB 的 D3D11 硬件显卡驱动 DLL，实现 < 20 ms 打开与极低工作集占用
+//!              并为设置窗、截图遮罩与贴图悬浮工具栏提供统一的零 unsafe Canvas2D 矢量绘制接口
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
 
 use std::collections::HashMap;
 
@@ -13,12 +13,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
 };
-use windows_numerics::Vector2;
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -27,6 +26,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows_numerics::Vector2;
 
 use crate::win32::raii::{as_pcwstr, to_wide_null};
 
@@ -124,6 +124,78 @@ impl TextFormatKey {
     }
 }
 
+/// 跨渲染目标复用的 DirectWrite 字体格式缓存表（消除每帧重复 COM 分配）
+///
+/// @description 统一服务于设置窗、截图遮罩与贴图悬浮工具栏，销毁窗口时一并释放
+/// @author Ahxin
+/// @date 2026-12-29
+pub(crate) struct TextFormatCache {
+    entries: HashMap<TextFormatKey, IDWriteTextFormat>,
+}
+
+impl TextFormatCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(16),
+        }
+    }
+
+    pub(crate) fn get_or_create(
+        &mut self,
+        dwrite: &IDWriteFactory,
+        style: TextStyle,
+    ) -> Option<IDWriteTextFormat> {
+        let key = TextFormatKey::from_style(style);
+        if let Some(cached) = self.entries.get(&key) {
+            return Some(cached.clone());
+        }
+
+        let family = to_wide_null("Segoe UI Variable Text");
+        let locale = to_wide_null("zh-CN");
+        let weight = match style.weight {
+            FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+            FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+        };
+
+        // SAFETY: 按需创建并缓存 IDWriteTextFormat，后续帧直接复用零重复分配
+        let format = unsafe {
+            let fmt = dwrite
+                .CreateTextFormat(
+                    as_pcwstr(&family),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    f32::from(key.size_tenths) / 10.0,
+                    as_pcwstr(&locale),
+                )
+                .ok()?;
+
+            let h_align = match style.align {
+                TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            };
+            let _ = fmt.SetTextAlignment(h_align);
+            let _ = fmt.SetParagraphAlignment(if style.vcenter {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            });
+            let _ = fmt.SetWordWrapping(if style.wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+            fmt
+        };
+
+        self.entries.insert(key, format.clone());
+        Some(format)
+    }
+}
+
 /// 安全 2D 矢量与文字画布抽象（隔离 Direct2D / DirectWrite 底层细节）
 ///
 /// @description ergonkit-ui 仅面向本接口编程，实现零 unsafe 与零 Win32 直接耦合
@@ -139,6 +211,132 @@ pub trait Canvas2D {
     fn draw_text(&mut self, text: &str, rect: DipRect, style: TextStyle);
 }
 
+/// 面向任意 `ID2D1RenderTarget` 的共享 `Canvas2D` 实现（支持坐标系平移偏移）
+///
+/// @description 让设置窗、截图遮罩浮层与独立分层工具栏共用同一套 Direct2D 绘制与字体缓存路径
+/// @author Ahxin
+/// @date 2026-12-29
+pub(crate) struct D2dRtCanvas<'a> {
+    pub(crate) rt: &'a ID2D1RenderTarget,
+    pub(crate) brush: &'a ID2D1SolidColorBrush,
+    pub(crate) dwrite: &'a IDWriteFactory,
+    pub(crate) text_formats: &'a mut TextFormatCache,
+    pub(crate) offset_x: f32,
+    pub(crate) offset_y: f32,
+}
+
+impl D2dRtCanvas<'_> {
+    fn set_brush_color(&self, color: ColorRgba) {
+        let d2d = color.to_d2d();
+        // SAFETY: 复用单支 ID2D1SolidColorBrush 原地修改颜色，零堆分配
+        unsafe {
+            self.brush.SetColor(&d2d);
+        }
+    }
+
+    fn shift_rect(&self, r: DipRect) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: r.left + self.offset_x,
+            top: r.top + self.offset_y,
+            right: r.right + self.offset_x,
+            bottom: r.bottom + self.offset_y,
+        }
+    }
+}
+
+impl Canvas2D for D2dRtCanvas<'_> {
+    fn clear(&mut self, color: ColorRgba) {
+        let d2d = color.to_d2d();
+        // SAFETY: 处于 BeginDraw / EndDraw 之间调用 Clear
+        unsafe {
+            self.rt.Clear(Some(&d2d));
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, rect: DipRect, radius: f32, color: ColorRgba) {
+        self.set_brush_color(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: self.shift_rect(rect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: 使用预分配复用画刷填充抗锯齿圆角矩形
+        unsafe {
+            self.rt.FillRoundedRectangle(&rr, self.brush);
+        }
+    }
+
+    fn stroke_rounded_rect(&mut self, rect: DipRect, radius: f32, color: ColorRgba, width: f32) {
+        self.set_brush_color(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: self.shift_rect(rect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: 使用预分配复用画刷描边圆角矩形
+        unsafe {
+            self.rt.DrawRoundedRectangle(&rr, self.brush, width, None);
+        }
+    }
+
+    fn stroke_ellipse(&mut self, rect: DipRect, color: ColorRgba, width: f32) {
+        self.set_brush_color(color);
+        let cx = (rect.left + rect.right) * 0.5 + self.offset_x;
+        let cy = (rect.top + rect.bottom) * 0.5 + self.offset_y;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2::new(cx, cy),
+            radiusX: rect.width() * 0.5,
+            radiusY: rect.height() * 0.5,
+        };
+        // SAFETY: 使用预分配复用画刷描边抗锯齿椭圆
+        unsafe {
+            self.rt.DrawEllipse(&ellipse, self.brush, width, None);
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: ColorRgba) {
+        let rect = DipRect::new(cx - radius, cy - radius, cx + radius, cy + radius);
+        self.fill_rounded_rect(rect, radius, color);
+    }
+
+    fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: ColorRgba, width: f32) {
+        self.set_brush_color(color);
+        // SAFETY: 使用复用画刷绘制抗锯齿直线
+        unsafe {
+            self.rt.DrawLine(
+                Vector2::new(x1 + self.offset_x, y1 + self.offset_y),
+                Vector2::new(x2 + self.offset_x, y2 + self.offset_y),
+                self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    fn draw_text(&mut self, text: &str, rect: DipRect, style: TextStyle) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(format) = self.text_formats.get_or_create(self.dwrite, style) else {
+            return;
+        };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        self.set_brush_color(style.color);
+        let d2d_rect = self.shift_rect(rect);
+        // SAFETY: format 来自缓存且 brush 为复用纯色画刷，在 BeginDraw / EndDraw 之间绘制抗锯齿文本
+        unsafe {
+            self.rt.DrawText(
+                &utf16,
+                &format,
+                &d2d_rect,
+                self.brush,
+                Default::default(),
+                Default::default(),
+            );
+        }
+    }
+}
+
 /// 轻量纯软件 Direct2D 窗口渲染表面（零 D3D11 硬件驱动映射、零每帧 COM 重复分配）
 ///
 /// @description 内部复用单支 ID2D1SolidColorBrush 与有限 IDWriteTextFormat 缓存表，Drop 时一次性释放所有渲染资源
@@ -149,7 +347,7 @@ pub struct D2dWindowSurface {
     render_target: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     dwrite_factory: IDWriteFactory,
-    text_formats: HashMap<TextFormatKey, IDWriteTextFormat>,
+    text_formats: TextFormatCache,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -208,7 +406,7 @@ impl D2dWindowSurface {
             render_target,
             brush,
             dwrite_factory,
-            text_formats: HashMap::with_capacity(16),
+            text_formats: TextFormatCache::new(),
             width_px: w,
             height_px: h,
             dpi: dpi_f,
@@ -249,11 +447,13 @@ impl D2dWindowSurface {
             self.render_target.BeginDraw();
         }
         {
-            let mut frame = D2dFrameCanvas {
+            let mut frame = D2dRtCanvas {
                 rt: &self.render_target,
                 brush: &self.brush,
                 dwrite: &self.dwrite_factory,
                 text_formats: &mut self.text_formats,
+                offset_x: 0.0,
+                offset_y: 0.0,
             };
             draw_fn(&mut frame);
         }
@@ -264,176 +464,5 @@ impl D2dWindowSurface {
                 .map_err(|e| ErgonError::Graphics(format!("Direct2D EndDraw 失败: {e}")))?;
         }
         Ok(())
-    }
-}
-
-struct D2dFrameCanvas<'a> {
-    rt: &'a ID2D1HwndRenderTarget,
-    brush: &'a ID2D1SolidColorBrush,
-    dwrite: &'a IDWriteFactory,
-    text_formats: &'a mut HashMap<TextFormatKey, IDWriteTextFormat>,
-}
-
-impl D2dFrameCanvas<'_> {
-    fn set_brush_color(&self, color: ColorRgba) {
-        let d2d = color.to_d2d();
-        // SAFETY: 复用单支 ID2D1SolidColorBrush 原地修改颜色，零堆分配
-        unsafe {
-            self.brush.SetColor(&d2d);
-        }
-    }
-
-    fn get_or_create_format(&mut self, style: TextStyle) -> Option<IDWriteTextFormat> {
-        let key = TextFormatKey::from_style(style);
-        if let Some(cached) = self.text_formats.get(&key) {
-            return Some(cached.clone());
-        }
-
-        let family = to_wide_null("Segoe UI Variable Text");
-        let locale = to_wide_null("zh-CN");
-        let weight = match style.weight {
-            FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
-            FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
-        };
-
-        // SAFETY: 按需创建并缓存 IDWriteTextFormat，后续帧直接复用零重复分配
-        let format = unsafe {
-            let fmt = self
-                .dwrite
-                .CreateTextFormat(
-                    as_pcwstr(&family),
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    f32::from(key.size_tenths) / 10.0,
-                    as_pcwstr(&locale),
-                )
-                .ok()?;
-
-            let h_align = match style.align {
-                TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            };
-            let _ = fmt.SetTextAlignment(h_align);
-            let _ = fmt.SetParagraphAlignment(if style.vcenter {
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            } else {
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-            });
-            let _ = fmt.SetWordWrapping(if style.wrap {
-                DWRITE_WORD_WRAPPING_WRAP
-            } else {
-                DWRITE_WORD_WRAPPING_NO_WRAP
-            });
-            fmt
-        };
-
-        self.text_formats.insert(key, format.clone());
-        Some(format)
-    }
-}
-
-impl Canvas2D for D2dFrameCanvas<'_> {
-    fn clear(&mut self, color: ColorRgba) {
-        let d2d = color.to_d2d();
-        // SAFETY: 处于 BeginDraw / EndDraw 之间调用 Clear
-        unsafe {
-            self.rt.Clear(Some(&d2d));
-        }
-    }
-
-    fn fill_rounded_rect(&mut self, rect: DipRect, radius: f32, color: ColorRgba) {
-        self.set_brush_color(color);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(rect),
-            radiusX: radius,
-            radiusY: radius,
-        };
-        // SAFETY: 使用已预分配的复用画刷填充抗锯齿圆角矩形
-        unsafe {
-            self.rt.FillRoundedRectangle(&rr, self.brush);
-        }
-    }
-
-    fn stroke_rounded_rect(&mut self, rect: DipRect, radius: f32, color: ColorRgba, width: f32) {
-        self.set_brush_color(color);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(rect),
-            radiusX: radius,
-            radiusY: radius,
-        };
-        // SAFETY: 使用已预分配的复用画刷描边圆角矩形
-        unsafe {
-            self.rt.DrawRoundedRectangle(&rr, self.brush, width, None);
-        }
-    }
-
-    fn stroke_ellipse(&mut self, rect: DipRect, color: ColorRgba, width: f32) {
-        self.set_brush_color(color);
-        let cx = (rect.left + rect.right) * 0.5;
-        let cy = (rect.top + rect.bottom) * 0.5;
-        let ellipse = D2D1_ELLIPSE {
-            point: Vector2::new(cx, cy),
-            radiusX: rect.width() * 0.5,
-            radiusY: rect.height() * 0.5,
-        };
-        // SAFETY: 使用已预分配的复用画刷描边抗锯齿椭圆
-        unsafe {
-            self.rt.DrawEllipse(&ellipse, self.brush, width, None);
-        }
-    }
-
-    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: ColorRgba) {
-        let rect = DipRect::new(cx - radius, cy - radius, cx + radius, cy + radius);
-        self.fill_rounded_rect(rect, radius, color);
-    }
-
-    fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: ColorRgba, width: f32) {
-        self.set_brush_color(color);
-        // SAFETY: 使用复用画刷绘制任意角度抗锯齿直线
-        unsafe {
-            self.rt.DrawLine(
-                Vector2::new(x1, y1),
-                Vector2::new(x2, y2),
-                self.brush,
-                width,
-                None,
-            );
-        }
-    }
-
-    fn draw_text(&mut self, text: &str, rect: DipRect, style: TextStyle) {
-        if text.is_empty() {
-            return;
-        }
-        let Some(format) = self.get_or_create_format(style) else {
-            return;
-        };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        self.set_brush_color(style.color);
-        let d2d_rect = to_d2d_rect(rect);
-        // SAFETY: format 来自缓存且 brush 为复用纯色画刷，在 BeginDraw / EndDraw 之间绘制抗锯齿文本
-        unsafe {
-            self.rt.DrawText(
-                &utf16,
-                &format,
-                &d2d_rect,
-                self.brush,
-                Default::default(),
-                Default::default(),
-            );
-        }
-    }
-}
-
-fn to_d2d_rect(r: DipRect) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
     }
 }

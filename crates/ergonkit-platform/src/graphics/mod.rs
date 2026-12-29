@@ -14,9 +14,9 @@ pub mod window_probe;
 pub use capture_dxgi::{capture_virtual_desktop, CaptureOutcome};
 pub use capture_gdi::capture_virtual_desktop_gdi;
 pub use clipboard_io::{
-    encode_png_bytes, prompt_and_save_png, read_image_from_clipboard, write_image_to_clipboard,
-    write_text_to_clipboard,
+    clipboard_sequence_number, encode_png_bytes, prompt_and_save_png, read_image_from_clipboard,
+    write_image_to_clipboard, write_text_to_clipboard,
 };
-pub use composer::{compose_selection_image, draw_annotation_item_on_rt};
+pub use composer::{compose_annotated_image, compose_selection_image, draw_annotation_item_on_rt};
 pub use d2d::{Canvas2D, ColorRgba, D2dWindowSurface, FontWeight, TextAlign, TextStyle};
 pub use window_probe::{snapshot_visible_window_bounds, AsyncUiaProber};

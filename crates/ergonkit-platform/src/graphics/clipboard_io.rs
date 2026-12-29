@@ -26,8 +26,8 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -63,6 +63,12 @@ impl Drop for ClipboardGuard {
             let _ = CloseClipboard();
         }
     }
+}
+
+/// 查询系统剪贴板当前全局序列号（每次剪贴板内容变更严格递增，供快速截图后判断是否原位贴图）
+pub fn clipboard_sequence_number() -> u32 {
+    // SAFETY: GetClipboardSequenceNumber 为无锁只读系统查询
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// 获取系统注册的 `"PNG"` 剪贴板格式 ID

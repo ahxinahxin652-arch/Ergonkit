@@ -9,22 +9,25 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ergonkit_core::common::{
-    AppConfig, AutostartMode, DipPoint, DipRect, HandleLeakDetector, LatencyHistogram, LogDomain,
-    LogLevel, ResourceHealthSnapshot, WheelGestureAction,
+    AppConfig, AutostartMode, DipPoint, DipRect, HandleLeakDetector, HotkeySlot, HotkeySpec,
+    LatencyHistogram, LogDomain, LogLevel, ResourceHealthSnapshot, WheelGestureAction,
 };
+use ergonkit_core::screenshot::CaptureMode;
 use ergonkit_platform::diagnostics::{
     export_diagnostics_snapshot, sample_resource_health, AsyncLogger, DiagnosticsExportContext,
 };
 use ergonkit_platform::graphics::{Canvas2D, FontWeight, TextAlign, TextStyle};
 use ergonkit_platform::win32::{
     create_fluent_window, is_current_process_elevated, open_in_explorer, query_windows_version,
-    save_config, AppPaths, FluentWindowDelegate, FluentWindowHandle, SystemClock,
+    save_config, AppPaths, FluentWindowDelegate, FluentWindowHandle, HostControlHandle,
+    HotkeyAction, KeyModifiers, SystemClock,
 };
 use ergonkit_ui::theme::FluentTheme;
 use crate::screenshot::{PinWindowManager, ScreenshotCoordinator};
 use ergonkit_ui::widgets::{
-    draw_badge, draw_button, draw_metric_card, draw_nav_item, draw_page_header, draw_setting_card,
-    draw_setting_card_with_reserve, draw_toggle_switch, hit_test, HitRegion,
+    draw_badge, draw_button, draw_hotkey_recorder, draw_metric_card, draw_nav_item,
+    draw_page_header, draw_setting_card, draw_setting_card_with_reserve, draw_toggle_switch,
+    hit_test, HitRegion,
 };
 
 /// 设置页左侧 5 栏导航枚举
@@ -73,11 +76,152 @@ pub struct AppSharedState {
     pub hook_histogram: LatencyHistogram,
     pub leak_detector: HandleLeakDetector,
     pub screenshot: Rc<ScreenshotCoordinator>,
+    pub host_control: Option<HostControlHandle>,
     pub open_window: Option<FluentWindowHandle>,
     pub on_pause_changed: Option<Box<dyn FnMut(bool)>>,
 }
 
+fn slot_to_action(slot: HotkeySlot) -> HotkeyAction {
+    match slot {
+        HotkeySlot::ScreenshotCapture => HotkeyAction::ScreenshotCapture,
+        HotkeySlot::ScreenshotQuickCapture => HotkeyAction::ScreenshotQuickCapture,
+        HotkeySlot::ScreenshotPin => HotkeyAction::ScreenshotPin,
+        HotkeySlot::ClickerToggle => HotkeyAction::ClickerToggle,
+    }
+}
+
 impl AppSharedState {
+    /// 将当前配置的全局热键与托盘快捷键文案即时同步至宿主窗口
+    pub fn sync_hotkeys_and_tray(&self) {
+        let Some(ref host) = self.host_control else {
+            return;
+        };
+        host.set_tray_hotkey_labels(
+            self.config.screenshot.capture_hotkey.display_label(),
+            self.config.screenshot.quick_capture_hotkey.display_label(),
+            self.config.screenshot.pin_hotkey.display_label(),
+        );
+        if self.config.screenshot.enabled {
+            self.bind_and_log(
+                host,
+                HotkeyAction::ScreenshotCapture,
+                self.config.screenshot.capture_hotkey,
+            );
+            self.bind_and_log(
+                host,
+                HotkeyAction::ScreenshotQuickCapture,
+                self.config.screenshot.quick_capture_hotkey,
+            );
+            self.bind_and_log(
+                host,
+                HotkeyAction::ScreenshotPin,
+                self.config.screenshot.pin_hotkey,
+            );
+        } else {
+            host.unbind_hotkey(HotkeyAction::ScreenshotCapture);
+            host.unbind_hotkey(HotkeyAction::ScreenshotQuickCapture);
+            host.unbind_hotkey(HotkeyAction::ScreenshotPin);
+        }
+        if self.config.clicker.enabled {
+            self.bind_and_log(
+                host,
+                HotkeyAction::ClickerToggle,
+                self.config.clicker.toggle_hotkey,
+            );
+        } else {
+            host.unbind_hotkey(HotkeyAction::ClickerToggle);
+        }
+    }
+
+    fn bind_and_log(&self, host: &HostControlHandle, action: HotkeyAction, spec: HotkeySpec) {
+        if let Err(e) = host.bind_hotkey(action, spec) {
+            self.logger.log(
+                LogLevel::Warn,
+                LogDomain::App,
+                &format!("hotkey_bind_failed action={} err={e}", action.log_key()),
+            );
+        }
+    }
+
+    /// 挂起全局热键（进入快捷键捕获录制态，防止录制已绑定热键时自触发）
+    pub fn suspend_global_hotkeys(&self) {
+        if let Some(ref host) = self.host_control {
+            host.suspend_hotkeys();
+        }
+    }
+
+    /// 恢复此前挂起的全局热键
+    pub fn resume_global_hotkeys(&self) {
+        if let Some(ref host) = self.host_control {
+            for (action, err) in host.resume_hotkeys() {
+                self.logger.log(
+                    LogLevel::Warn,
+                    LogDomain::App,
+                    &format!("hotkey_resume_failed action={} err={err}", action.log_key()),
+                );
+            }
+        }
+    }
+
+    /// 校验并原子保存指定槽位的新全局快捷键（含合法性校验、应用内冲突、系统占用探测与托盘同步）
+    pub fn update_hotkey_slot(
+        &mut self,
+        slot: HotkeySlot,
+        candidate: HotkeySpec,
+    ) -> Result<String, String> {
+        if let Err(msg) = candidate.validate_binding() {
+            return Err(msg.to_string());
+        }
+        if let Some(other) = self.config.find_hotkey_conflict(slot, candidate) {
+            return Err(format!(
+                "快捷键 {} 与「{}」冲突，请更换其他组合",
+                candidate.display_label(),
+                other.label()
+            ));
+        }
+
+        let action = slot_to_action(slot);
+        let should_register = match slot {
+            HotkeySlot::ScreenshotCapture
+            | HotkeySlot::ScreenshotQuickCapture
+            | HotkeySlot::ScreenshotPin => self.config.screenshot.enabled,
+            HotkeySlot::ClickerToggle => self.config.clicker.enabled,
+        };
+
+        if should_register {
+            if let Some(ref host) = self.host_control {
+                if let Err(e) = host.probe_hotkey_available(action, candidate) {
+                    return Err(format!(
+                        "快捷键 {} 已被系统或其他程序占用，请更换组合 ({e})",
+                        candidate.display_label()
+                    ));
+                }
+            }
+        }
+
+        self.config.set_hotkey(slot, candidate);
+        self.persist_config();
+
+        if let Some(ref host) = self.host_control {
+            if should_register {
+                let _ = host.bind_hotkey(action, candidate);
+            }
+            let _ = host.resume_hotkeys();
+            host.set_tray_hotkey_labels(
+                self.config.screenshot.capture_hotkey.display_label(),
+                self.config.screenshot.quick_capture_hotkey.display_label(),
+                self.config.screenshot.pin_hotkey.display_label(),
+            );
+        }
+
+        let label = candidate.display_label();
+        self.logger.log(
+            LogLevel::Info,
+            LogDomain::Config,
+            &format!("hotkey_updated action={} key={label}", action.log_key()),
+        );
+        Ok(format!("已保存「{}」快捷键：{label}", slot.label()))
+    }
     /// 切换全局暂停状态并同步落盘、写日志与回调托盘刷新
     pub fn set_global_paused(&mut self, paused: bool) {
         if self.config.general.global_paused == paused {
@@ -195,7 +339,9 @@ enum ControlId {
     OpenDataDir,
     ToggleScreenshotEnabled,
     ToggleSmartSnap,
+    RecordHotkey(HotkeySlot),
     TriggerCaptureNow,
+    TriggerQuickCaptureNow,
     TriggerPinClipboard,
     ToggleGestureEnabled,
     ToggleGestureTrail,
@@ -217,6 +363,7 @@ struct SettingsWindowView {
     cached_health: ResourceHealthSnapshot,
     before_open_health: ResourceHealthSnapshot,
     status_banner: Option<String>,
+    recording_hotkey: Option<HotkeySlot>,
     scroll_y: f32,
 }
 
@@ -226,19 +373,35 @@ impl SettingsWindowView {
             shared,
             active_tab: SettingsTab::General,
             hovered: None,
-            hits: Vec::with_capacity(24),
+            hits: Vec::with_capacity(32),
             cached_health: sample_resource_health(),
             before_open_health,
             status_banner: None,
+            recording_hotkey: None,
             scroll_y: 0.0,
         }
     }
 
+    fn cancel_hotkey_recording(&mut self) -> bool {
+        if self.recording_hotkey.take().is_some() {
+            self.shared.borrow().resume_global_hotkeys();
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_click(&mut self, id: ControlId) {
+        // 点击任何非当前录制框控件时先结束录制并恢复全局热键
+        if !matches!(id, ControlId::RecordHotkey(_)) {
+            self.cancel_hotkey_recording();
+        }
+
         match id {
             ControlId::Tab(tab) => {
                 self.active_tab = tab;
                 self.scroll_y = 0.0;
+                self.status_banner = None;
                 if tab == SettingsTab::Diagnostics {
                     self.cached_health = sample_resource_health();
                 }
@@ -266,21 +429,47 @@ impl SettingsWindowView {
                 let mut st = self.shared.borrow_mut();
                 st.config.screenshot.enabled = !st.config.screenshot.enabled;
                 st.persist_config();
+                st.sync_hotkeys_and_tray();
             }
             ControlId::ToggleSmartSnap => {
                 let mut st = self.shared.borrow_mut();
                 st.config.screenshot.smart_window_snap = !st.config.screenshot.smart_window_snap;
                 st.persist_config();
             }
+            ControlId::RecordHotkey(slot) => {
+                if self.recording_hotkey == Some(slot) {
+                    self.cancel_hotkey_recording();
+                    self.status_banner = Some(String::from("已取消快捷键录制"));
+                } else {
+                    self.recording_hotkey = Some(slot);
+                    self.shared.borrow().suspend_global_hotkeys();
+                    self.status_banner = Some(format!(
+                        "正在录制「{}」快捷键，请直接按下目标按键或组合键（Esc 取消）",
+                        slot.label()
+                    ));
+                }
+            }
             ControlId::TriggerCaptureNow => {
-                let (snap, coord) = {
+                let (snap, pin_hk, coord) = {
                     let st = self.shared.borrow();
                     (
                         st.config.screenshot.smart_window_snap,
+                        st.config.screenshot.pin_hotkey,
                         Rc::clone(&st.screenshot),
                     )
                 };
-                coord.start_capture(snap);
+                coord.start_capture(CaptureMode::Normal, snap, pin_hk);
+            }
+            ControlId::TriggerQuickCaptureNow => {
+                let (snap, pin_hk, coord) = {
+                    let st = self.shared.borrow();
+                    (
+                        st.config.screenshot.smart_window_snap,
+                        st.config.screenshot.pin_hotkey,
+                        Rc::clone(&st.screenshot),
+                    )
+                };
+                coord.start_capture(CaptureMode::Quick, snap, pin_hk);
             }
             ControlId::TriggerPinClipboard => {
                 let coord = Rc::clone(&self.shared.borrow().screenshot);
@@ -551,31 +740,32 @@ impl SettingsWindowView {
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
             "截图与桌面贴图",
-            "DXGI 极速抓屏（含 HDR 色调映射与 GDI 降级）、7 类轻量标注与无边框置顶桌面贴图",
+            "支持普通截图（标注/保存/贴图）、快速截图（松手即复制）与桌面贴图右键呼出工具栏",
         );
 
-        let (enabled, smart_snap, cap_hk, pin_hk, active_pins) = {
+        let (enabled, smart_snap, cap_hk, quick_hk, pin_hk, active_pins) = {
             let st = self.shared.borrow();
             let pins = st.screenshot.pin_manager().borrow().active_count();
             (
                 st.config.screenshot.enabled,
                 st.config.screenshot.smart_window_snap,
                 st.config.screenshot.capture_hotkey.display_label(),
+                st.config.screenshot.quick_capture_hotkey.display_label(),
                 st.config.screenshot.pin_hotkey.display_label(),
                 pins,
             )
         };
 
-        let mut cy = y + 72.0;
-        let c1 = DipRect::from_xywh(x, cy, w, 68.0);
+        let mut cy = y + 66.0;
+        let c1 = DipRect::from_xywh(x, cy, w, 64.0);
         draw_setting_card(
             canvas,
             theme,
             c1,
             "启用极速截图与贴图模块",
-            "默认 F1 冻结全虚拟桌面（兼容副屏负坐标与 HDR→SDR 色调映射）",
+            "开启后注册普通截图、快速截图与桌面贴图全局热键（兼容负坐标副屏与 HDR 色调映射）",
         );
-        let sw1 = DipRect::from_xywh(c1.right - 58.0, c1.top + 23.0, 42.0, 22.0);
+        let sw1 = DipRect::from_xywh(c1.right - 58.0, c1.top + 21.0, 42.0, 22.0);
         draw_toggle_switch(
             canvas,
             theme,
@@ -585,17 +775,17 @@ impl SettingsWindowView {
         );
         self.hits
             .push(HitRegion::new(ControlId::ToggleScreenshotEnabled, sw1));
-        cy += 80.0;
+        cy += 74.0;
 
-        let c2 = DipRect::from_xywh(x, cy, w, 68.0);
+        let c2 = DipRect::from_xywh(x, cy, w, 64.0);
         draw_setting_card(
             canvas,
             theme,
             c2,
             "窗口与控件边界智能吸附",
-            "悬停实时吸附窗口矩形与异步 UI Automation 子控件边界",
+            "悬停实时吸附窗口矩形与异步 UI Automation 子控件边界，支持普通与快速截图",
         );
-        let sw2 = DipRect::from_xywh(c2.right - 58.0, c2.top + 23.0, 42.0, 22.0);
+        let sw2 = DipRect::from_xywh(c2.right - 58.0, c2.top + 21.0, 42.0, 22.0);
         draw_toggle_switch(
             canvas,
             theme,
@@ -604,51 +794,117 @@ impl SettingsWindowView {
             self.hovered == Some(ControlId::ToggleSmartSnap),
         );
         self.hits.push(HitRegion::new(ControlId::ToggleSmartSnap, sw2));
-        cy += 80.0;
+        cy += 74.0;
 
-        let c3 = DipRect::from_xywh(x, cy, w, 72.0);
-        draw_setting_card_with_reserve(
-            canvas,
-            theme,
-            c3,
-            "默认全局快捷键",
-            "双击选区与 Enter 固定执行「复制到剪贴板并退出」；贴图通过工具栏或贴图热键触发",
-            172.0,
-        );
-        draw_badge(
-            canvas,
-            theme,
-            DipRect::from_xywh(c3.right - 156.0, c3.top + 21.0, 68.0, 26.0),
-            &format!("截图 {cap_hk}"),
-            true,
-        );
-        draw_badge(
-            canvas,
-            theme,
-            DipRect::from_xywh(c3.right - 82.0, c3.top + 21.0, 68.0, 26.0),
-            &format!("贴图 {pin_hk}"),
-            false,
-        );
-        cy += 84.0;
+        // 3. 可自定义快捷键分组卡片（普通截图 / 快速截图 / 贴图）
+        let hk_card_h = 158.0;
+        let c3 = DipRect::from_xywh(x, cy, w, hk_card_h);
+        canvas.fill_rounded_rect(c3, 8.0, theme.card_bg);
+        canvas.stroke_rounded_rect(c3, 8.0, theme.card_border, 1.0);
 
-        let c4 = DipRect::from_xywh(x, cy, w, 72.0);
+        let hk_rows: [(HotkeySlot, &str, &str, &str); 3] = [
+            (
+                HotkeySlot::ScreenshotCapture,
+                "普通截图快捷键",
+                "框选后显示图像处理工具栏，支持标注、保存与原位贴图",
+                &cap_hk,
+            ),
+            (
+                HotkeySlot::ScreenshotQuickCapture,
+                "快速截图快捷键",
+                "选定区域松手即复制到剪贴板，便于紧接着快速原位贴图",
+                &quick_hk,
+            ),
+            (
+                HotkeySlot::ScreenshotPin,
+                "桌面贴图快捷键",
+                "将剪贴板图像钉在桌面上方（贴图右键可呼出工具栏继续标注）",
+                &pin_hk,
+            ),
+        ];
+
+        let recorder_w = 166.0;
+        let row_h = 46.0;
+        for (idx, (slot, title, desc, label)) in hk_rows.iter().enumerate() {
+            let ry = c3.top + 10.0 + (idx as f32) * row_h;
+            if idx > 0 {
+                canvas.draw_line(
+                    c3.left + 16.0,
+                    ry - 2.0,
+                    c3.right - 16.0,
+                    ry - 2.0,
+                    theme.divider,
+                    1.0,
+                );
+            }
+            let text_right = (c3.right - recorder_w - 28.0).max(c3.left + 120.0);
+            canvas.draw_text(
+                title,
+                DipRect::new(c3.left + 16.0, ry + 2.0, text_right, ry + 21.0),
+                TextStyle {
+                    size_dip: 13.5,
+                    weight: FontWeight::SemiBold,
+                    align: TextAlign::Leading,
+                    vcenter: true,
+                    wrap: false,
+                    color: theme.text_primary,
+                },
+            );
+            canvas.draw_text(
+                desc,
+                DipRect::new(c3.left + 16.0, ry + 22.0, text_right, ry + 40.0),
+                TextStyle {
+                    size_dip: 11.5,
+                    weight: FontWeight::Regular,
+                    align: TextAlign::Leading,
+                    vcenter: true,
+                    wrap: false,
+                    color: theme.text_secondary,
+                },
+            );
+
+            let rec_rect = DipRect::from_xywh(c3.right - recorder_w - 16.0, ry + 8.0, recorder_w, 28.0);
+            let cid = ControlId::RecordHotkey(*slot);
+            draw_hotkey_recorder(
+                canvas,
+                theme,
+                rec_rect,
+                label,
+                self.recording_hotkey == Some(*slot),
+                self.hovered == Some(cid),
+            );
+            self.hits.push(HitRegion::new(cid, rec_rect));
+        }
+        cy += hk_card_h + 10.0;
+
+        // 4. 快捷操作与活跃贴图状态卡片
+        let c4 = DipRect::from_xywh(x, cy, w, 68.0);
         draw_setting_card_with_reserve(
             canvas,
             theme,
             c4,
-            "快捷操作与桌面贴图状态",
-            &format!("当前活跃桌面贴图：{active_pins} 张（贴图支持滚轮缩放、Ctrl+滚轮透明度与右键穿透）"),
-            252.0,
+            "快捷操作与桌面贴图",
+            &format!("活跃贴图 {active_pins} 张 · 贴图右键「显示工具栏」可继续标注"),
+            306.0,
         );
-        let btn_cap = DipRect::from_xywh(c4.right - 236.0, c4.top + 21.0, 108.0, 30.0);
-        let btn_pin = DipRect::from_xywh(c4.right - 120.0, c4.top + 21.0, 104.0, 30.0);
+        let btn_cap = DipRect::from_xywh(c4.right - 294.0, c4.top + 19.0, 88.0, 30.0);
+        let btn_quick = DipRect::from_xywh(c4.right - 198.0, c4.top + 19.0, 88.0, 30.0);
+        let btn_pin = DipRect::from_xywh(c4.right - 102.0, c4.top + 19.0, 86.0, 30.0);
         draw_button(
             canvas,
             theme,
             btn_cap,
-            "立即截图",
+            "普通截图",
             true,
             self.hovered == Some(ControlId::TriggerCaptureNow),
+        );
+        draw_button(
+            canvas,
+            theme,
+            btn_quick,
+            "快速截图",
+            false,
+            self.hovered == Some(ControlId::TriggerQuickCaptureNow),
         );
         draw_button(
             canvas,
@@ -661,7 +917,27 @@ impl SettingsWindowView {
         self.hits
             .push(HitRegion::new(ControlId::TriggerCaptureNow, btn_cap));
         self.hits
+            .push(HitRegion::new(ControlId::TriggerQuickCaptureNow, btn_quick));
+        self.hits
             .push(HitRegion::new(ControlId::TriggerPinClipboard, btn_pin));
+        cy += 78.0;
+
+        if let Some(banner) = self.status_banner.as_deref() {
+            let banner_rect = DipRect::from_xywh(x, cy, w, 30.0);
+            canvas.fill_rounded_rect(banner_rect, 6.0, theme.badge_bg);
+            canvas.draw_text(
+                banner,
+                banner_rect.inset(12.0, 0.0),
+                TextStyle {
+                    size_dip: 12.0,
+                    weight: FontWeight::Regular,
+                    align: TextAlign::Leading,
+                    vcenter: true,
+                    wrap: false,
+                    color: theme.text_primary,
+                },
+            );
+        }
     }
 
     fn paint_gesture_tab(
@@ -1119,13 +1395,53 @@ impl FluentWindowDelegate for SettingsWindowView {
             self.handle_click(id);
             return true;
         }
+        // 点击空白处退出快捷键录制态并恢复已注册热键
+        if self.cancel_hotkey_recording() {
+            self.status_banner = Some(String::from("已取消快捷键录制"));
+            return true;
+        }
         false
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) -> bool {
-        let next = (self.scroll_y - f32::from(delta) * 0.25).clamp(0.0, 220.0);
+        let next = (self.scroll_y - f32::from(delta) * 0.25).clamp(0.0, 260.0);
         if (next - self.scroll_y).abs() > 0.5 {
             self.scroll_y = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> bool {
+        let Some(slot) = self.recording_hotkey else {
+            return false;
+        };
+        if vk == 0x1B {
+            self.cancel_hotkey_recording();
+            self.status_banner = Some(String::from("已取消快捷键录制"));
+            return true;
+        }
+        if HotkeySpec::is_modifier_vk(vk) {
+            // 仅按下修饰键时保持等待主键，消费按键避免系统蜂鸣
+            return true;
+        }
+        let candidate = HotkeySpec::with_modifiers(mods.ctrl, mods.alt, mods.shift, mods.win, vk);
+        match self.shared.borrow_mut().update_hotkey_slot(slot, candidate) {
+            Ok(msg) => {
+                self.recording_hotkey = None;
+                self.status_banner = Some(msg);
+            }
+            Err(err_msg) => {
+                self.status_banner = Some(err_msg);
+            }
+        }
+        true
+    }
+
+    fn on_focus_lost(&mut self) -> bool {
+        if self.cancel_hotkey_recording() {
+            self.status_banner = Some(String::from("窗口失焦，已自动退出快捷键录制"));
             true
         } else {
             false
@@ -1149,6 +1465,7 @@ impl FluentWindowDelegate for SettingsWindowView {
     }
 
     fn on_closed(&mut self) {
+        self.cancel_hotkey_recording();
         let after = sample_resource_health();
         let mut st = self.shared.borrow_mut();
         st.open_window = None;
@@ -1196,6 +1513,7 @@ pub fn build_shared_state(
         hook_histogram: LatencyHistogram::new(),
         leak_detector: HandleLeakDetector::new(),
         screenshot,
+        host_control: None,
         open_window: None,
         on_pause_changed: None,
     }))
