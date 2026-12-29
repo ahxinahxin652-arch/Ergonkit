@@ -33,8 +33,8 @@ pub use annotation::{
 pub use editor::{AnnotationDraft, AnnotationEditor};
 pub use image_buffer::{f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb};
 pub use pin_state::{
-    HudTickOutput, PinTransformState, PinZoomOutcome, ZoomHudState, PIN_HUD_FADE_MS,
-    PIN_HUD_HOLD_MS, PIN_HW_MAX_EDGE_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT,
+    compute_pin_viewport, HudTickOutput, PinTransformState, PinZoomOutcome, ZoomHudState,
+    PIN_HUD_FADE_MS, PIN_HUD_HOLD_MS, PIN_HW_MAX_EDGE_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT,
     PIN_MIN_OPACITY_PCT, PIN_MIN_SCALE_PCT, PIN_MIN_VISIBLE_PX, PIN_ZOOM_STEP_PCT,
 };
 pub use selection::{

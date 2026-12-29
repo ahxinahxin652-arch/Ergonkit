@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use ergonkit_core::common::{
-    ErgonError, ErgonResult, LocaleCatalog, PhysicalPoint, PhysicalSize, TextKey,
+    ErgonError, ErgonResult, LocaleCatalog, PhysicalPoint, PhysicalRect, PhysicalSize, TextKey,
 };
 use ergonkit_core::screenshot::{AnnotationItem, BgraImage};
 use windows::core::PCWSTR;
@@ -139,9 +139,13 @@ pub struct PinRenderContext<'a> {
 }
 
 impl PinRenderContext<'_> {
-    /// 绘制贴图底图（全程 LINEAR 硬件平滑采样，杜绝 ClearType 像素高亮网格）、无损矢量标注、可选轮廓边框及左上角纯百分比缩放 HUD
+    /// 绘制视口裁剪后的贴图底图（全程 LINEAR 硬件平滑采样 + 亚像素 UV 裁剪，彻底根治 500% 放大内存飙升与拖入加载撕裂）、
+    /// 无损矢量标注、真实边界轮廓线及可视区左上角纯百分比缩放 HUD
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(
         &mut self,
+        logical_rect: PhysicalRect,
+        viewport_rect: PhysicalRect,
         show_border: bool,
         toolbar_visible: bool,
         zoom_hud: Option<(u32, f32)>,
@@ -189,6 +193,20 @@ impl PinRenderContext<'_> {
             .as_ref()
             .map_or(self.base_bitmap, |(_, b)| b);
 
+        let logical_w = (logical_rect.width().max(1)) as f32;
+        let logical_h = (logical_rect.height().max(1)) as f32;
+        let off_x = (viewport_rect.left - logical_rect.left) as f32;
+        let off_y = (viewport_rect.top - logical_rect.top) as f32;
+        let base_w = self.base_w.max(1) as f32;
+        let base_h = self.base_h.max(1) as f32;
+
+        // 视口 UV 亚像素精准裁切：无论逻辑放大到 500% 多大，仅对当前屏幕可见区域执行一次硬件 LINEAR 采样
+        let src = D2D_RECT_F {
+            left: (off_x * base_w / logical_w).clamp(0.0, base_w),
+            top: (off_y * base_h / logical_h).clamp(0.0, base_h),
+            right: ((off_x + self.client_w) * base_w / logical_w).clamp(0.0, base_w),
+            bottom: ((off_y + self.client_h) * base_h / logical_h).clamp(0.0, base_h),
+        };
         let dst = D2D_RECT_F {
             left: 0.0,
             top: 0.0,
@@ -196,28 +214,27 @@ impl PinRenderContext<'_> {
             bottom: self.client_h,
         };
 
-        // SAFETY: 处于 BeginDraw / EndDraw 之间执行贴图平滑采样、标注叠加、轮廓与 HUD 绘制
+        // SAFETY: 处于 BeginDraw / EndDraw 之间执行视口裁剪采样、标注叠加、真实轮廓与 HUD 绘制
         unsafe {
-            // 全程统一采用 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR，彻底消除整数倍率切换最近邻导致的 ClearType 像素高亮块与闪烁
             self.rt.DrawBitmap(
                 active_bmp,
                 Some(&dst),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
+                Some(&src),
             );
 
-            // 2. 通过 2D 缩放矩阵将原图 1:1 像素空间下的所有标注图元无损叠加至当前显示尺寸
+            // 2. 通过 2D 缩放 + 视口平移矩阵将原图 1:1 像素空间下的标注图元精确叠加至视口
             if !items.is_empty() || draft.is_some() {
-                let sx = self.client_w / (self.base_w.max(1) as f32);
-                let sy = self.client_h / (self.base_h.max(1) as f32);
+                let sx = logical_w / base_w;
+                let sy = logical_h / base_h;
                 let scale_mat = Matrix3x2 {
                     m11: sx,
                     m12: 0.0,
                     m21: 0.0,
                     m22: sy,
-                    m31: 0.0,
-                    m32: 0.0,
+                    m31: -off_x,
+                    m32: -off_y,
                 };
                 self.rt.SetTransform(&scale_mat);
                 let origin = PhysicalPoint::new(0, 0);
@@ -252,8 +269,12 @@ impl PinRenderContext<'_> {
                 self.rt.SetTransform(&identity);
             }
 
-            // 3. 可选双层细轮廓线（右键「轮廓」可随时一键开关）
+            // 3. 可选双层细轮廓线（按真实逻辑边界偏移绘制，离屏边自动硬件裁切，绝不在屏幕边缘画出伪边框）
             if show_border {
+                let bx0 = -off_x;
+                let by0 = -off_y;
+                let bx1 = bx0 + logical_w;
+                let by1 = by0 + logical_h;
                 self.brush.SetColor(&D2D1_COLOR_F {
                     r: 0.08,
                     g: 0.09,
@@ -262,10 +283,10 @@ impl PinRenderContext<'_> {
                 });
                 self.rt.DrawRectangle(
                     &D2D_RECT_F {
-                        left: 0.5,
-                        top: 0.5,
-                        right: (self.client_w - 0.5).max(0.5),
-                        bottom: (self.client_h - 0.5).max(0.5),
+                        left: bx0 + 0.5,
+                        top: by0 + 0.5,
+                        right: (bx1 - 0.5).max(bx0 + 0.5),
+                        bottom: (by1 - 0.5).max(by0 + 0.5),
                     },
                     self.brush,
                     1.0,
@@ -280,10 +301,10 @@ impl PinRenderContext<'_> {
                 });
                 self.rt.DrawRectangle(
                     &D2D_RECT_F {
-                        left: 1.5,
-                        top: 1.5,
-                        right: (self.client_w - 1.5).max(1.5),
-                        bottom: (self.client_h - 1.5).max(1.5),
+                        left: bx0 + 1.5,
+                        top: by0 + 1.5,
+                        right: (bx1 - 1.5).max(bx0 + 1.5),
+                        bottom: (by1 - 1.5).max(by0 + 1.5),
                     },
                     self.brush,
                     1.0,
@@ -291,7 +312,7 @@ impl PinRenderContext<'_> {
                 );
             }
 
-            // 4. 左上角缩放比例纯百分比 HUD（仅屏幕叠加，不写入复制/保存导出图）
+            // 4. 可视区左上角缩放比例纯百分比 HUD（放大超屏时亦始终清晰可见，不写入复制/保存导出图）
             if let Some((pct, alpha)) = zoom_hud {
                 if alpha > 0.01 && self.client_w >= 36.0 && self.client_h >= 22.0 {
                     let compact = self.client_w < 78.0 || self.client_h < 40.0;
@@ -347,10 +368,10 @@ impl PinRenderContext<'_> {
                         color: ColorRgba::from_rgb_u8(245, 247, 250, alpha),
                     };
                     if let Some(fmt) = self.text_formats.get_or_create(self.dwrite, style) {
-                        let utf16: Vec<u16> = label.encode_utf16().collect();
                         self.brush.SetColor(&style.color.to_d2d());
+                        let utf16 = self.text_formats.encode_utf16(&label);
                         self.rt.DrawText(
-                            &utf16,
+                            utf16,
                             &fmt,
                             &pill_rect,
                             self.brush,
@@ -534,6 +555,19 @@ impl PinWindowHandle {
         }
     }
 
+    /// 同步零延迟立刻重绘贴图视口（用于视口尺寸未变时的 500% 缩放/丝滑平移，零 SetWindowPos 与零表面重分配）
+    pub fn repaint_now(self) {
+        // SAFETY: 同步刷新当前客户区，配合视口 UV 平移实现 < 0.5ms 零撕裂平移与缩放
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+            );
+        }
+    }
+
     /// 将合成图像以 `CF_DIBV5` + `PNG` 双格式写入系统剪贴板
     pub fn copy_image_to_clipboard(self, image: &BgraImage) -> ErgonResult<()> {
         write_image_to_clipboard(Some(self.hwnd), image)
@@ -559,6 +593,7 @@ impl PinWindowHandle {
 
 struct PinWindowInner {
     base_size: (u32, u32),
+    rt_size: (u32, u32),
     d2d_factory: Option<ID2D1Factory>,
     dwrite: Option<IDWriteFactory>,
     rt: Option<ID2D1HwndRenderTarget>,
@@ -648,6 +683,7 @@ impl PinWindowInner {
             let bmp =
                 bmp_res.ok_or_else(|| ErgonError::Graphics(String::from("Pin 底图未提供")))??;
 
+            self.rt_size = (pixel_w.max(1), pixel_h.max(1));
             self.d2d_factory = Some(factory);
             self.dwrite = Some(dwrite);
             self.rt = Some(rt);
@@ -694,6 +730,7 @@ pub fn create_pin_window(
 
     let inner = Box::new(PinWindowInner {
         base_size,
+        rt_size: (sz.width.max(1), sz.height.max(1)),
         d2d_factory: None,
         dwrite: None,
         rt: None,
@@ -801,7 +838,7 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 停止动画定时器、解绑指针、彻底释放 Direct2D 渲染表面与位图，再通知代理收尾
+        // SAFETY: 停止动画定时器、解绑指针、彻底释放 Direct2D 渲染表面与位图、修剪冷工作集页再通知代理收尾
         unsafe {
             let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -812,6 +849,7 @@ unsafe extern "system" fn pin_wnd_proc(
             boxed.rt = None;
             boxed.dwrite = None;
             boxed.d2d_factory = None;
+            crate::diagnostics::trim_process_working_set();
             boxed.delegate.on_destroyed();
         }
         return LRESULT(0);
@@ -834,13 +872,20 @@ unsafe extern "system" fn pin_wnd_proc(
         WM_SIZE => {
             let w = ((lparam.0 & 0xFFFF) as u32).max(1);
             let h = (((lparam.0 >> 16) & 0xFFFF) as u32).max(1);
-            if let Some(rt) = state.rt.as_ref() {
-                // SAFETY: 同步调整硬件 Direct2D 渲染缓冲尺寸
-                unsafe {
-                    let _ = rt.Resize(&D2D_SIZE_U {
-                        width: w,
-                        height: h,
-                    });
+            if state.rt_size != (w, h) {
+                if let Some(rt) = state.rt.as_ref() {
+                    // SAFETY: 仅在视口像素尺寸真实变化时调整 Direct2D 表面（视口严格封顶屏幕尺寸，零巨型表面分配）
+                    unsafe {
+                        if rt
+                            .Resize(&D2D_SIZE_U {
+                                width: w,
+                                height: h,
+                            })
+                            .is_ok()
+                        {
+                            state.rt_size = (w, h);
+                        }
+                    }
                 }
             }
             LRESULT(0)

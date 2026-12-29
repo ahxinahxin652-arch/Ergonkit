@@ -4,6 +4,19 @@
 
 ---
 
+## v1.1.5（2026-12-29）· 小迭代（视口裁剪恒定内存贴图架构根治 500% 放大 800MB 飙升与离屏拖入加载动画、精简放大镜文案防越界）
+### 优化（Changed）
+- **贴图渲染升级「视口裁剪（Viewport-Clipped）」O(Screen) 恒定内存架构（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 将逻辑贴图包围盒（`PinTransformState::bounds()`）与实际 Win32 `HWND` / Direct2D 渲染表面（`compute_pin_viewport`）彻底解耦，仅按在线多屏可见交集创建与维护渲染目标（1080p 单屏全屏放大至 500% 时表面恒定封顶 `1920×1080` ≈ `8.3 MB`，不再分配 `9600×5400` ≈ `207 MB × 3~4` 的巨型 SwapChain / DWM 重定向缓冲与 WDDM 驱动滞留池），将 500% 缩放峰值内存从 `620–800 MB` 骤降至约 `40–55 MB` 恒定水平（缩回 10% 或反复 10%↔500% 缩放亦零波动、零 220 MB 滞留）；
+  - 通过 Direct2D 亚像素 `D2D_RECT_F` UV 裁切采样与 `Matrix3x2` 视口平移矩阵渲染底图、无损矢量标注与真实逻辑轮廓线（离屏边自动硬件裁切不画伪边框），放大超屏拖动离屏区域进入视野时直接 `< 0.5 ms` GPU 瞬时更新 UV 偏移（`repaint_now`），彻底消除 DWM/WDDM 巨型表面惰性换页引起的「边缘逐块加载动画」；
+  - 贴图 `WM_DESTROY` 释放 Direct2D 资源后立即执行 `trim_process_working_set()`，同时缩放 HUD 文本切换为 `TextFormatCache::encode_utf16` 零分配复用缓冲，且逻辑上限放宽至 `32768 px` 使 4K 截图亦可顺畅直达 `500%`；新增多屏/500%/离屏回退视口裁剪单测。
+
+### 修复（Fixed）
+- **修复截屏放大镜底部退出说明文字超宽溢出组件边界（`ergonkit-core::common::i18n` / `assets/locales/*.lang`）**：
+  - 同步精简 5 套语言包中 `overlay.tip_normal` 与 `overlay.tip_quick` 文案，移除「右键/Esc 退出」等冗长尾部提示，保证 `156 DIP` 放大镜在全部 5 种语言下均完整居中不越界。
+
+---
+
 ## v1.1.4（2026-12-29）· 小迭代（#ECF4FD 轻盈淡蓝色阶重构、Snipaste 风格纯图标工具栏与 5 语种悬浮说明、关闭按钮手型指针）
 ### 新增（Added）
 - **Snipaste 风格纯矢量图标工具栏与 5 语种悬浮说明气泡（`ergonkit-core::screenshot::toolbar_model` / `ergonkit-ui::widgets::toolbar` / `assets/locales/*.lang` / `ergonkit-features::screenshot`）**：

@@ -18,8 +18,8 @@ pub const PIN_ZOOM_STEP_PCT: i32 = 10;
 pub const PIN_MIN_OPACITY_PCT: u8 = 20;
 /// 最大不透明度百分比（100%）
 pub const PIN_MAX_OPACITY_PCT: u8 = 100;
-/// Direct2D 硬件纹理与 Win32 安全单边硬上限（低于 D3D11 16384，同时保证常规至 2K 截图均可达到完整 500%）
-pub const PIN_HW_MAX_EDGE_PX: u32 = 12_288;
+/// 逻辑贴图尺寸安全单边上限（实际渲染 HWND 与 Direct2D 表面已按屏幕视口裁剪，故逻辑画布可安全支持 4K 达 500%）
+pub const PIN_HW_MAX_EDGE_PX: u32 = 32_768;
 /// 缩小时判定贴图即将脱离屏幕的最小可见露边阈值（物理像素）
 pub const PIN_MIN_VISIBLE_PX: i32 = 32;
 /// 缩放后左上角纯百分比 HUD 清晰停留时长（毫秒）
@@ -132,9 +132,14 @@ impl PinTransformState {
         PhysicalSize::new(w, h)
     }
 
-    /// 当前贴图屏幕物理矩形
+    /// 当前贴图逻辑屏幕物理矩形（完整逻辑范围，可能超出物理显示器边界）
     pub fn bounds(self) -> PhysicalRect {
         PhysicalRect::from_origin_size(self.origin, self.current_size())
+    }
+
+    /// 计算与当前在线多屏交集裁剪后的可视视口窗口矩形（严格封顶在屏幕可视面积内，彻底杜绝 500% 放大显存/内存爆炸）
+    pub fn viewport_bounds(self, monitors: &[MonitorInfo]) -> PhysicalRect {
+        compute_pin_viewport(self.bounds(), monitors)
     }
 
     /// 切换是否显示外围双层细轮廓线
@@ -175,6 +180,45 @@ impl PinTransformState {
     /// 换算为 Win32 SetLayeredWindowAttributes 所需的 0..=255 Alpha 字节
     pub fn layered_alpha_u8(self) -> u8 {
         ((u32::from(self.opacity_percent) * 255 + 50) / 100).clamp(51, 255) as u8
+    }
+}
+
+/// 计算逻辑贴图矩形在全部在线显示器上的可视视口包围盒（视口裁剪核心算法）
+///
+/// @description 仅对与 `logical_rect` 实际相交的显示器求裁剪并集：
+///              1) 单屏放大 500% 时（如 9600×5400），视口严格封顶于该屏分辨率（1920×1080 ≈ 8.3 MB），零无用离屏像素分配；
+///              2) 跨双屏拖拽时自动平滑覆盖两屏可见交集，零接缝截断；
+///              3) 拖拽暂时完全离屏时退回最小 16×16 占位矩形保障 Win32 HWND 有效且持续捕获拖拽消息
+/// @author Ahxin
+/// @date 2026-12-29
+pub fn compute_pin_viewport(
+    logical_rect: PhysicalRect,
+    monitors: &[MonitorInfo],
+) -> PhysicalRect {
+    if monitors.is_empty() {
+        return logical_rect;
+    }
+
+    let mut visible: Option<PhysicalRect> = None;
+    for m in monitors {
+        let ov = rect_intersection(logical_rect, m.bounds);
+        if !ov.is_empty() {
+            visible = Some(match visible {
+                Some(acc) => acc.union(ov),
+                None => ov,
+            });
+        }
+    }
+
+    match visible {
+        Some(vp) if vp.width() >= 1 && vp.height() >= 1 => vp,
+        _ => PhysicalRect::from_origin_size(
+            PhysicalPoint::new(logical_rect.left, logical_rect.top),
+            PhysicalSize::new(
+                (logical_rect.width().clamp(1, 16)) as u32,
+                (logical_rect.height().clamp(1, 16)) as u32,
+            ),
+        ),
     }
 }
 
@@ -491,5 +535,29 @@ mod tests {
         let done = hud.tick(1800);
         assert_eq!(done.alpha, 0.0);
         assert_eq!(done.next_timer_ms, None);
+    }
+
+    #[test]
+    fn viewport_clamps_500_percent_fullscreen_to_single_monitor_and_supports_dual_seam() {
+        let mons = dual_monitors();
+        // 1920×1080 全屏图放大至 500% -> 逻辑尺寸 9600×5400，但视口严格裁剪在主屏 1920×1080（零离屏 207MB 分配）
+        let mut pin = PinTransformState::new(PhysicalPoint::new(0, 0), PhysicalSize::new(1920, 1080));
+        pin.set_scale_percent_top_left(500, &mons);
+        assert_eq!(pin.bounds(), PhysicalRect::new(0, 0, 9600, 5400));
+        assert_eq!(pin.viewport_bounds(&mons), PhysicalRect::new(0, 0, 1920, 1080));
+
+        // 向左拖过双屏接缝（x = -500）时视口平滑延展覆盖双屏可见区（2420×1080），绝不越过右屏边界
+        pin.origin = PhysicalPoint::new(-500, -200);
+        assert_eq!(pin.viewport_bounds(&mons), PhysicalRect::new(-500, 0, 1920, 1080));
+
+        // 普通小图完全在屏内时视口等于逻辑矩形
+        let small = PinTransformState::new(PhysicalPoint::new(100, 100), PhysicalSize::new(400, 300));
+        assert_eq!(small.viewport_bounds(&mons), small.bounds());
+
+        // 拖拽完全移出全部显示器时退回合法非空最小占位矩形，绝不触发 0x0 窗口异常
+        let offscreen = PhysicalRect::new(5000, 5000, 9000, 8000);
+        let fb = compute_pin_viewport(offscreen, &mons);
+        assert_eq!(fb.width(), 16);
+        assert_eq!(fb.height(), 16);
     }
 }

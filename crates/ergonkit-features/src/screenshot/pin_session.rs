@@ -9,12 +9,12 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use ergonkit_core::common::{
-    Clock, DipPoint, ErgonResult, LocaleCatalog, LogDomain, LogLevel, PhysicalPoint, PhysicalRect,
-    PhysicalSize,
+    Clock, DipPoint, ErgonResult, LocaleCatalog, LogDomain, LogLevel, MonitorInfo, PhysicalPoint,
+    PhysicalRect, PhysicalSize,
 };
 use ergonkit_core::screenshot::{
-    AnnotationEditor, AnnotationTool, BgraImage, PinTransformState, PinZoomOutcome, ToolbarAction,
-    ToolbarLayout, ToolbarMode, ZoomHudState,
+    compute_pin_viewport, AnnotationEditor, AnnotationTool, BgraImage, PinTransformState,
+    PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode, ZoomHudState,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -40,6 +40,10 @@ struct PinSessionState {
     pin_id: u64,
     base_image: BgraImage,
     transform: PinTransformState,
+    /// 最近一次采样的在线显示器拓扑（拖拽起手与缩放时刷新，避免每帧 WM_MOUSEMOVE 系统调用）
+    monitors: Vec<MonitorInfo>,
+    /// 与多屏交集裁剪后的当前可视视口窗口矩形（HWND 实际位置与尺寸，严格封顶屏幕面积）
+    viewport: PhysicalRect,
     zoom_hud: ZoomHudState,
     clock: SystemClock,
     boot_qpc: i64,
@@ -66,12 +70,16 @@ impl PinSessionState {
         locale: Rc<RefCell<LocaleCatalog>>,
     ) -> Self {
         image.origin = PhysicalPoint::new(0, 0);
+        let monitors = enumerate_monitors();
+        let viewport = transform.viewport_bounds(&monitors);
         let clock = SystemClock::new();
         let boot_qpc = clock.qpc_now();
         Self {
             pin_id,
             base_image: image,
             transform,
+            monitors,
+            viewport,
             zoom_hud: ZoomHudState::new(),
             clock,
             boot_qpc,
@@ -92,13 +100,16 @@ impl PinSessionState {
         self.clock.elapsed_us(self.boot_qpc, self.clock.qpc_now()) / 1000
     }
 
+    /// 将视口客户区物理坐标精确换算回 1:1 原始底图像素坐标（完整兼容 500% 放大与离屏裁切）
     fn client_to_image(&self, client_pt: PhysicalPoint) -> PhysicalPoint {
-        let cur = self.transform.current_size();
-        let ix = ((client_pt.x as f64) * f64::from(self.base_image.width)
-            / f64::from(cur.width.max(1)))
+        let logical = self.transform.bounds();
+        let logical_x = client_pt.x + (self.viewport.left - logical.left);
+        let logical_y = client_pt.y + (self.viewport.top - logical.top);
+        let ix = ((logical_x as f64) * f64::from(self.base_image.width)
+            / f64::from(logical.width().max(1)))
         .round() as i32;
-        let iy = ((client_pt.y as f64) * f64::from(self.base_image.height)
-            / f64::from(cur.height.max(1)))
+        let iy = ((logical_y as f64) * f64::from(self.base_image.height)
+            / f64::from(logical.height().max(1)))
         .round() as i32;
         PhysicalPoint::new(
             ix.clamp(0, self.base_image.width as i32),
@@ -116,11 +127,10 @@ impl PinSessionState {
                 l.scale,
             )
         });
-        let monitors = enumerate_monitors();
         let layout = ToolbarLayout::compute(
             ToolbarMode::PinEdit,
-            self.transform.bounds(),
-            &monitors,
+            self.viewport,
+            &self.monitors,
             self.editor.active_tool(),
             self.editor.color_index(),
             self.editor.thickness(),
@@ -242,30 +252,45 @@ struct PinWindowController {
 }
 
 impl PinWindowController {
-    /// 即时应用 Snipaste 风格缩放结果（0ms 零拖影响应、固定左上角锚点、多屏防消失自动归位与低开销纯百分比 HUD）
-    fn apply_zoom_and_hud(&self, outcome: PinZoomOutcome) -> PinResponse {
-        let (pin_opt, new_origin, new_size, hold_ms) = {
+    /// 即时应用视口裁剪缩放结果（0ms 零拖影响应、全屏放大 100%→500% 零表面重分配、固定左上角锚点与多屏防消失自动归位）
+    fn apply_zoom_and_hud(
+        &self,
+        outcome: PinZoomOutcome,
+        monitors: Vec<MonitorInfo>,
+    ) -> PinResponse {
+        let (pin_opt, old_vp, new_vp, hold_ms) = {
             let mut s = self.state.borrow_mut();
+            s.monitors = monitors;
+            let old_vp = s.viewport;
+            let new_vp = s.transform.viewport_bounds(&s.monitors);
+            s.viewport = new_vp;
             let now = s.now_ms();
             let hold_ms = s.zoom_hud.trigger(now);
-            (
-                s.pin_handle,
-                s.transform.origin,
-                s.transform.current_size(),
-                hold_ms,
-            )
+            (s.pin_handle, old_vp, new_vp, hold_ms)
         };
 
         if let Some(pin_h) = pin_opt {
             pin_h.set_hud_timer(Some(hold_ms));
-            if outcome.origin_reset {
-                pin_h.set_geometry_atomic(new_origin, new_size);
-                self.sync_toolbar_after_geometry_change();
-                return PinResponse::None;
-            }
-            if outcome.scale_changed {
-                pin_h.set_size_top_left_atomic(new_size);
-                self.sync_toolbar_after_geometry_change();
+            if outcome.origin_reset || outcome.scale_changed {
+                let pos_changed = new_vp.left != old_vp.left || new_vp.top != old_vp.top;
+                let size_changed =
+                    new_vp.width() != old_vp.width() || new_vp.height() != old_vp.height();
+                let new_origin = PhysicalPoint::new(new_vp.left, new_vp.top);
+                let new_size = PhysicalSize::new(
+                    new_vp.width().max(1) as u32,
+                    new_vp.height().max(1) as u32,
+                );
+
+                if !pos_changed && !size_changed {
+                    // 视口已被屏幕封顶（如全屏图 100%→500%）：零 SetWindowPos、零 rt.Resize()、零新增显存分配！
+                    pin_h.repaint_now();
+                } else if !pos_changed {
+                    pin_h.set_size_top_left_atomic(new_size);
+                    self.sync_toolbar_after_geometry_change();
+                } else {
+                    pin_h.set_geometry_atomic(new_origin, new_size);
+                    self.sync_toolbar_after_geometry_change();
+                }
                 return PinResponse::None;
             }
             // 已到 10% / 500% 边界时仍亮起纯百分比 HUD 反馈极限状态
@@ -281,7 +306,7 @@ impl PinWindowController {
             .borrow_mut()
             .transform
             .step_zoom_top_left(wheel_steps, &monitors);
-        self.apply_zoom_and_hud(outcome)
+        self.apply_zoom_and_hud(outcome, monitors)
     }
 
     fn zoom_to_percent(&self, pct: u32) -> PinResponse {
@@ -291,7 +316,7 @@ impl PinWindowController {
             .borrow_mut()
             .transform
             .set_scale_percent_top_left(pct, &monitors);
-        self.apply_zoom_and_hud(outcome)
+        self.apply_zoom_and_hud(outcome, monitors)
     }
 
     fn open_or_close_toolbar(&mut self) -> PinResponse {
@@ -321,6 +346,8 @@ impl PinWindowController {
             let Some(pin_h) = s.pin_handle else {
                 return PinResponse::None;
             };
+            s.monitors = enumerate_monitors();
+            s.viewport = s.transform.viewport_bounds(&s.monitors);
             let bounds = s
                 .recompute_toolbar_layout()
                 .map(|(b, _)| b)
@@ -515,8 +542,11 @@ impl PinWindowDelegate for PinWindowController {
     fn initial_geometry(&self) -> (PhysicalPoint, PhysicalSize, u8) {
         let s = self.state.borrow();
         (
-            s.transform.origin,
-            s.transform.current_size(),
+            PhysicalPoint::new(s.viewport.left, s.viewport.top),
+            PhysicalSize::new(
+                s.viewport.width().max(1) as u32,
+                s.viewport.height().max(1) as u32,
+            ),
             s.transform.opacity_percent,
         )
     }
@@ -529,6 +559,8 @@ impl PinWindowDelegate for PinWindowController {
         let mut s = self.state.borrow_mut();
         s.refresh_mosaic_cache();
         let draft = s.editor.current_draft_item(1.0);
+        let logical_rect = s.transform.bounds();
+        let viewport_rect = s.viewport;
         let show_border = s.transform.show_border;
         let toolbar_visible = s.toolbar_handle.is_some();
         let hud_alpha = s.zoom_hud.alpha();
@@ -539,6 +571,8 @@ impl PinWindowDelegate for PinWindowController {
         };
         let mosaic_opt = s.cached_mosaic.as_ref().map(|(rev, img)| (*rev, img));
         ctx.draw_frame(
+            logical_rect,
+            viewport_rect,
             show_border,
             toolbar_visible,
             zoom_hud,
@@ -577,9 +611,19 @@ impl PinWindowDelegate for PinWindowController {
     ) -> (PinResponse, OverlayCursor) {
         enum MoveAction {
             Redraw(OverlayCursor),
-            DragPin {
+            DragMoveOnly {
                 handle: PinWindowHandle,
-                new_origin: PhysicalPoint,
+                new_vp_origin: PhysicalPoint,
+                toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
+            },
+            DragPanViewport {
+                handle: PinWindowHandle,
+                toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
+            },
+            DragGeometryAtomic {
+                handle: PinWindowHandle,
+                new_vp_origin: PhysicalPoint,
+                new_vp_size: PhysicalSize,
                 toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
             },
             Idle(OverlayCursor),
@@ -596,20 +640,49 @@ impl PinWindowDelegate for PinWindowController {
                     MoveAction::Idle(OverlayCursor::Cross)
                 }
             } else if let Some((start_cur, start_origin)) = s.dragging_window {
+                let old_logical = s.transform.bounds();
+                let old_vp = s.viewport;
                 let nx = start_origin.x + (screen_pt.x - start_cur.x);
                 let ny = start_origin.y + (screen_pt.y - start_cur.y);
-                let new_origin = PhysicalPoint::new(nx, ny);
-                s.transform.origin = new_origin;
+                s.transform.origin = PhysicalPoint::new(nx, ny);
+                let new_logical = s.transform.bounds();
+                let new_vp = compute_pin_viewport(new_logical, &s.monitors);
+                s.viewport = new_vp;
+
+                let old_offset = (old_vp.left - old_logical.left, old_vp.top - old_logical.top);
+                let new_offset = (new_vp.left - new_logical.left, new_vp.top - new_logical.top);
+                let vp_pos_changed = new_vp.left != old_vp.left || new_vp.top != old_vp.top;
+                let vp_size_changed =
+                    new_vp.width() != old_vp.width() || new_vp.height() != old_vp.height();
+                let content_offset_changed = new_offset != old_offset;
+
                 let toolbar = if let Some(tb) = s.toolbar_handle {
                     s.recompute_toolbar_layout().map(|(b, ch)| (tb, b, ch))
                 } else {
                     None
                 };
                 if let Some(handle) = s.pin_handle {
-                    MoveAction::DragPin {
-                        handle,
-                        new_origin,
-                        toolbar,
+                    if !vp_size_changed && !content_offset_changed {
+                        // 普通屏内小图拖拽：纯位置位移，零 WM_PAINT 重绘
+                        MoveAction::DragMoveOnly {
+                            handle,
+                            new_vp_origin: PhysicalPoint::new(new_vp.left, new_vp.top),
+                            toolbar,
+                        }
+                    } else if !vp_pos_changed && !vp_size_changed {
+                        // 超屏放大图拖入视野：视口窗口纹丝不动，仅 GPU 瞬时更新 UV 偏移（< 0.5ms，彻底消除边缘加载动画）
+                        MoveAction::DragPanViewport { handle, toolbar }
+                    } else {
+                        // 跨越屏幕边缘时单帧原子同步视口位置、尺寸与重绘
+                        MoveAction::DragGeometryAtomic {
+                            handle,
+                            new_vp_origin: PhysicalPoint::new(new_vp.left, new_vp.top),
+                            new_vp_size: PhysicalSize::new(
+                                new_vp.width().max(1) as u32,
+                                new_vp.height().max(1) as u32,
+                            ),
+                            toolbar,
+                        }
                     }
                 } else {
                     MoveAction::Idle(OverlayCursor::SizeAll)
@@ -621,12 +694,37 @@ impl PinWindowDelegate for PinWindowController {
 
         match action {
             MoveAction::Redraw(cur) => (PinResponse::Repaint, cur),
-            MoveAction::DragPin {
+            MoveAction::DragMoveOnly {
                 handle,
-                new_origin,
+                new_vp_origin,
                 toolbar,
             } => {
-                handle.set_position(new_origin);
+                handle.set_position(new_vp_origin);
+                if let Some((tb, bounds, shape_changed)) = toolbar {
+                    tb.set_bounds(bounds);
+                    if shape_changed {
+                        tb.request_repaint();
+                    }
+                }
+                (PinResponse::None, OverlayCursor::SizeAll)
+            }
+            MoveAction::DragPanViewport { handle, toolbar } => {
+                handle.repaint_now();
+                if let Some((tb, bounds, shape_changed)) = toolbar {
+                    tb.set_bounds(bounds);
+                    if shape_changed {
+                        tb.request_repaint();
+                    }
+                }
+                (PinResponse::None, OverlayCursor::SizeAll)
+            }
+            MoveAction::DragGeometryAtomic {
+                handle,
+                new_vp_origin,
+                new_vp_size,
+                toolbar,
+            } => {
+                handle.set_geometry_atomic(new_vp_origin, new_vp_size);
                 if let Some((tb, bounds, shape_changed)) = toolbar {
                     tb.set_bounds(bounds);
                     if shape_changed {
@@ -652,6 +750,8 @@ impl PinWindowDelegate for PinWindowController {
                 }
                 PinResponse::Repaint
             } else {
+                // 起手拖拽前刷新一次多屏拓扑缓存，后续高频 WM_MOUSEMOVE 零系统调用
+                s.monitors = enumerate_monitors();
                 s.dragging_window = Some((screen_pt, s.transform.origin));
                 PinResponse::None
             }

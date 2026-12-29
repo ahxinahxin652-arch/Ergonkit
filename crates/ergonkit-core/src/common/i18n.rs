@@ -265,8 +265,8 @@ define_text_keys! {
     ToolCancel => ("tool.cancel", "Cancel (Esc)"),
     ToolFinish => ("tool.finish", "Copy & Done (Enter)"),
     ToolFinishPin => ("tool.finish_pin", "Done"),
-    OverlayTipQuick => ("overlay.tip_quick", "Quick: release to copy · Esc cancel"),
-    OverlayTipNormal => ("overlay.tip_normal", "C copy HEX · Right-click / Esc cancel"),
+    OverlayTipQuick => ("overlay.tip_quick", "Quick: release to copy"),
+    OverlayTipNormal => ("overlay.tip_normal", "Press C to copy HEX"),
     OverlayCopiedHex => ("overlay.copied_hex", "Copied {0}"),
 }
 
