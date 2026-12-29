@@ -110,5 +110,6 @@ tool.cancel = 取消 (Esc)
 tool.finish = 完成並複製 (Enter)
 tool.finish_pin = 完成編輯
 overlay.tip_quick = 快速模式：放開即複製
-overlay.tip_normal = 按 C 複製色值
+overlay.tip_normal = C 複製 · Shift 切格式
+overlay.hint_locked = 雙擊複製 · {0} 貼圖 · 右鍵重選
 overlay.copied_hex = 已複製 {0}

@@ -17,11 +17,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_ROUNDED_RECT,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
@@ -38,9 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS,
     GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::Vector2;
 
@@ -114,6 +114,7 @@ pub struct OverlayCanvas<'a> {
     dwrite: &'a IDWriteFactory,
     rt: &'a ID2D1HwndRenderTarget,
     brush: &'a ID2D1SolidColorBrush,
+    dashed_stroke: Option<&'a ID2D1StrokeStyle>,
     desktop_bmp: &'a ID2D1Bitmap,
     desktop_size: (u32, u32),
     text_formats: &'a mut TextFormatCache,
@@ -311,6 +312,17 @@ impl OverlayCanvas<'_> {
         }
     }
 
+    /// 绘制缓存虚线描边物理矩形（供快速截屏虚线剪影轮廓零分配复用）
+    pub fn stroke_dashed_rect(&mut self, vrect: PhysicalRect, color: ColorRgba, width: f32) {
+        self.set_color(color);
+        let r = self.to_local_rect(vrect);
+        // SAFETY: 复用会话期缓存的 ID2D1StrokeStyle 绘制虚线矩形，零每帧堆分配
+        unsafe {
+            self.rt
+                .DrawRectangle(&r, self.brush, width, self.dashed_stroke);
+        }
+    }
+
     pub fn fill_rounded_rect(&mut self, vrect: PhysicalRect, radius: f32, color: ColorRgba) {
         self.set_color(color);
         let rr = D2D1_ROUNDED_RECT {
@@ -340,6 +352,27 @@ impl OverlayCanvas<'_> {
         // SAFETY: 描边圆角矩形
         unsafe {
             self.rt.DrawRoundedRectangle(&rr, self.brush, width, None);
+        }
+    }
+
+    /// 绘制缓存虚线圆角矩形（供快速截屏尺寸胶囊等精致虚线描边使用）
+    pub fn stroke_dashed_rounded_rect(
+        &mut self,
+        vrect: PhysicalRect,
+        radius: f32,
+        color: ColorRgba,
+        width: f32,
+    ) {
+        self.set_color(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: self.to_local_rect(vrect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: 复用会话期缓存的 ID2D1StrokeStyle 绘制虚线圆角矩形
+        unsafe {
+            self.rt
+                .DrawRoundedRectangle(&rr, self.brush, width, self.dashed_stroke);
         }
     }
 
@@ -380,13 +413,13 @@ impl OverlayCanvas<'_> {
         let Some(fmt) = self.text_formats.get_or_create(self.dwrite, style) else {
             return;
         };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
         let d2d_rect = self.to_local_rect(vrect);
         self.set_color(style.color);
-        // SAFETY: 使用缓存的 DirectWrite TextFormat 绘制清晰 UI 文本
+        let utf16 = self.text_formats.encode_utf16(text);
+        // SAFETY: 使用缓存的 DirectWrite TextFormat 与复用 UTF-16 缓冲绘制清晰 UI 文本
         unsafe {
             self.rt.DrawText(
-                &utf16,
+                utf16,
                 &fmt,
                 &d2d_rect,
                 self.brush,
@@ -426,6 +459,9 @@ pub trait OverlayWindowDelegate {
     fn on_left_double_click(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse;
     fn on_right_up(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse;
     fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> OverlayResponse;
+    fn on_key_up(&mut self, _vk: u32, _mods: KeyModifiers) -> OverlayResponse {
+        OverlayResponse::None
+    }
     fn on_char(&mut self, ch: char) -> OverlayResponse;
     fn on_uia_updated(&mut self) -> OverlayResponse;
     fn on_closed(&mut self);
@@ -457,6 +493,7 @@ struct OverlayWindowInner {
     dwrite: Option<IDWriteFactory>,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
+    dashed_stroke: Option<ID2D1StrokeStyle>,
     desktop_bmp: Option<ID2D1Bitmap>,
     text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
@@ -501,6 +538,7 @@ pub fn create_screenshot_overlay_window(
         dwrite: None,
         rt: None,
         brush: None,
+        dashed_stroke: None,
         desktop_bmp: None,
         text_formats: TextFormatCache::new(),
         current_cursor: OverlayCursor::Cross,
@@ -612,10 +650,23 @@ pub fn create_screenshot_overlay_window(
                 .map_err(|e| ErgonError::Graphics(format!("上传冻结桌面位图失败: {e}")))?
             };
 
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_FLAT,
+                endCap: D2D1_CAP_STYLE_FLAT,
+                dashCap: D2D1_CAP_STYLE_FLAT,
+                dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                ..Default::default()
+            };
+            let dashes: [f32; 2] = [4.0, 2.5];
+            let dashed_stroke = factory
+                .CreateStrokeStyle(&stroke_props, Some(&dashes))
+                .ok();
+
             state.d2d_factory = Some(factory);
             state.dwrite = Some(dwrite);
             state.rt = Some(rt);
             state.brush = Some(brush);
+            state.dashed_stroke = dashed_stroke;
             state.desktop_bmp = Some(bmp);
 
             let prober = if enable_async_uia {
@@ -677,6 +728,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
             boxed.desktop_bmp = None;
+            boxed.dashed_stroke = None;
             boxed.brush = None;
             boxed.rt = None;
             boxed.dwrite = None;
@@ -755,6 +807,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             apply_overlay_response(hwnd, resp);
             LRESULT(0)
         }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = (wparam.0 & 0xFFFF) as u32;
+            let mods = read_current_key_modifiers();
+            let resp = state.delegate.on_key_up(vk, mods);
+            apply_overlay_response(hwnd, resp);
+            LRESULT(0)
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 let resp = state.delegate.on_char(ch);
@@ -793,6 +852,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             dwrite,
                             rt,
                             brush,
+                            dashed_stroke: state.dashed_stroke.as_ref(),
                             desktop_bmp,
                             desktop_size: state.desktop_size,
                             text_formats: &mut state.text_formats,

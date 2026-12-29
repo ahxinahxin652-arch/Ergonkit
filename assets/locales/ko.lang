@@ -110,5 +110,6 @@ tool.cancel = 취소 (Esc)
 tool.finish = 복사 후 완료 (Enter)
 tool.finish_pin = 편집 완료
 overlay.tip_quick = 빠른 캡처: 놓으면 복사
-overlay.tip_normal = C 색상 복사
+overlay.tip_normal = C 복사 · Shift 전환
+overlay.hint_locked = 더블클릭 복사 · {0} 핀 고정 · 우클릭 재선택
 overlay.copied_hex = {0} 복사됨

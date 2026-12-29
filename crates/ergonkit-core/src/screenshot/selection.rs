@@ -88,6 +88,38 @@ impl SelectionModel {
         self.selection
     }
 
+    /// 判断当前是否正在拖拽选区控制柄或四边执行尺寸缩放（供遮罩按需联动像素放大镜）
+    pub const fn is_resizing(&self) -> bool {
+        matches!(self.adjustment, Some(ActiveAdjustment::Resize { .. }))
+    }
+
+    /// 框选拖拽新选区期间按住 `Space` 平移整个选区（同步平移起点锚点，保持宽高与多屏边界钳位）
+    pub fn pan_dragging_new(&mut self, dx: i32, dy: i32, prev_cursor: PhysicalPoint) -> bool {
+        let SelectionPhase::DraggingNew { anchor } = self.phase else {
+            return false;
+        };
+        let cur_rect = self
+            .selection
+            .unwrap_or_else(|| normalize_rect(anchor, clamp_point(prev_cursor, self.virtual_bounds)));
+        let translated = translate_clamped(cur_rect, dx, dy, self.virtual_bounds);
+        let actual_dx = translated.left - cur_rect.left;
+        let actual_dy = translated.top - cur_rect.top;
+        if actual_dx == 0 && actual_dy == 0 {
+            return false;
+        }
+        let next_anchor = clamp_point(
+            PhysicalPoint::new(anchor.x + actual_dx, anchor.y + actual_dy),
+            self.virtual_bounds,
+        );
+        self.phase = SelectionPhase::DraggingNew {
+            anchor: next_anchor,
+        };
+        if translated.width() >= 2 && translated.height() >= 2 {
+            self.selection = Some(translated);
+        }
+        true
+    }
+
     /// 获取当前应当高亮展示的选区矩形（锁定选区优先，其次为悬停吸附候选框）
     pub fn active_rect(&self) -> Option<PhysicalRect> {
         self.selection.or(self.hovered_candidate)
@@ -257,16 +289,43 @@ impl SelectionModel {
         ]
     }
 
-    /// 对当前已锁定选区执行 8 控制柄与选区体命中测试
+    /// 对当前已锁定选区执行四角控制柄、四条整边缩放带与选区体命中测试（四角优先于四边）
     pub fn hit_test(&self, cursor: PhysicalPoint, handle_radius_px: i32) -> SelectionHit {
         let Some(rect) = self.selection else {
             return SelectionHit::Outside;
         };
-        let r = handle_radius_px.max(4);
-        for (handle, center) in Self::handle_centers(rect) {
+        let r = handle_radius_px.max(5);
+        // 1. 优先命中四角控制柄，确保小选区角部拉伸不被四边抢占
+        for (handle, center) in [
+            (ResizeHandle::TopLeft, PhysicalPoint::new(rect.left, rect.top)),
+            (ResizeHandle::TopRight, PhysicalPoint::new(rect.right, rect.top)),
+            (
+                ResizeHandle::BottomRight,
+                PhysicalPoint::new(rect.right, rect.bottom),
+            ),
+            (
+                ResizeHandle::BottomLeft,
+                PhysicalPoint::new(rect.left, rect.bottom),
+            ),
+        ] {
             if (cursor.x - center.x).abs() <= r && (cursor.y - center.y).abs() <= r {
                 return SelectionHit::Handle(handle);
             }
+        }
+        // 2. 支持四条整边直接拖拽缩放（无需费力瞄准边中点）
+        let in_x_span = cursor.x >= rect.left - r && cursor.x <= rect.right + r;
+        let in_y_span = cursor.y >= rect.top - r && cursor.y <= rect.bottom + r;
+        if in_x_span && (cursor.y - rect.top).abs() <= r {
+            return SelectionHit::Handle(ResizeHandle::Top);
+        }
+        if in_x_span && (cursor.y - rect.bottom).abs() <= r {
+            return SelectionHit::Handle(ResizeHandle::Bottom);
+        }
+        if in_y_span && (cursor.x - rect.left).abs() <= r {
+            return SelectionHit::Handle(ResizeHandle::Left);
+        }
+        if in_y_span && (cursor.x - rect.right).abs() <= r {
+            return SelectionHit::Handle(ResizeHandle::Right);
         }
         if rect.contains(cursor) {
             SelectionHit::InsideBody
@@ -479,5 +538,66 @@ mod tests {
         let placed_inside = compute_toolbar_rect(fullscreen, mon, tb_size, 8);
         assert!(mon.contains(PhysicalPoint::new(placed_inside.left, placed_inside.top)));
         assert!(placed_inside.bottom <= mon.bottom - 8);
+    }
+
+    #[test]
+    fn full_edge_hit_test_and_resizing_flag_work() {
+        let bounds = PhysicalRect::new(0, 0, 1920, 1080);
+        let mut model = SelectionModel::new(bounds);
+        model.begin_pointer_down(PhysicalPoint::new(200, 200), 6);
+        model.update_pointer_drag(PhysicalPoint::new(600, 500));
+        model.end_pointer_up(PhysicalPoint::new(600, 500));
+        assert_eq!(model.phase(), SelectionPhase::Locked);
+
+        // 远离边中点仍可命中整条边线
+        assert_eq!(
+            model.hit_test(PhysicalPoint::new(260, 202), 6),
+            SelectionHit::Handle(ResizeHandle::Top)
+        );
+        assert_eq!(
+            model.hit_test(PhysicalPoint::new(598, 250), 6),
+            SelectionHit::Handle(ResizeHandle::Right)
+        );
+        // 角部优先于边线
+        assert_eq!(
+            model.hit_test(PhysicalPoint::new(202, 202), 6),
+            SelectionHit::Handle(ResizeHandle::TopLeft)
+        );
+
+        assert!(model.begin_pointer_down(PhysicalPoint::new(260, 202), 6));
+        assert!(model.is_resizing());
+        model.update_pointer_drag(PhysicalPoint::new(260, 150));
+        model.end_pointer_up(PhysicalPoint::new(260, 150));
+        assert!(!model.is_resizing());
+        assert_eq!(
+            model.locked_selection(),
+            Some(PhysicalRect::new(200, 150, 600, 500))
+        );
+    }
+
+    #[test]
+    fn space_pan_during_new_selection_drag_preserves_size_and_clamps_bounds() {
+        let bounds = PhysicalRect::new(-1920, 0, 1920, 1080);
+        let mut model = SelectionModel::new(bounds);
+        model.begin_pointer_down(PhysicalPoint::new(100, 100), 6);
+        model.update_pointer_drag(PhysicalPoint::new(300, 250));
+        assert_eq!(
+            model.locked_selection(),
+            Some(PhysicalRect::new(100, 100, 300, 250))
+        );
+
+        // 按住 Space 向左上方平移 (-150, -50)，跨入副屏负坐标且保持 200x150 宽高不变
+        assert!(model.pan_dragging_new(-150, -50, PhysicalPoint::new(300, 250)));
+        assert_eq!(
+            model.locked_selection(),
+            Some(PhysicalRect::new(-50, 50, 150, 200))
+        );
+
+        // 尝试越过顶部边界 (0) 应被安全钳位且不压缩高度
+        assert!(model.pan_dragging_new(0, -200, PhysicalPoint::new(150, 200)));
+        assert_eq!(
+            model.locked_selection(),
+            Some(PhysicalRect::new(-50, 0, 150, 150))
+        );
     }
 }

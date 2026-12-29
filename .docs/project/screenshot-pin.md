@@ -9,7 +9,7 @@
 
 - **纯逻辑层（`crates/ergonkit-core/src/screenshot/`）**：
   - `mod.rs`：`CaptureMode`（`Normal` 普通截图 / `Quick` 快速截图）
-  - `selection.rs`：`SelectionModel`（选区拖拽、8 方向句柄缩放、键盘微调 1px、窗口候选框吸附算法、多屏边界钳位）
+  - `selection.rs`：`SelectionModel`（选区拖拽、四角优先 + 四边整边拖拽缩放、`is_resizing` 拖柄联动放大镜标志、`Space` 框选平移、键盘微调 1px、窗口候选框吸附算法、多屏边界钳位）
   - `annotation.rs`：`AnnotationTool`、`AnnotationItem`（`Rect` / `Ellipse` / `Arrow` / `Freehand` / `Mosaic` / `StepBadge` / `Text`）与 `UndoRedoStack`
   - `editor.rs`：`AnnotationEditor`（截图遮罩与桌面贴图共享的标注状态机、文字输入与单调递增 `mosaic_revision` 缓存版本号）
   - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction`（含 5 语种悬浮提示 `tooltip_key`）与 `ToolbarLayout`（Snipaste 风格紧凑 `30×28 DIP` 图标分组排布、防出屏翻转、零裁切透明悬浮提示带 `tooltip_band_local` 与悬停/点击分离命中测试）
@@ -19,8 +19,8 @@
   - `window_probe.rs`：`snapshot_visible_window_bounds` + `AsyncUiaProber`（同步快扫窗口 + 独立短生命周期线程异步补齐 UIA 控件树）
   - `composer.rs`：`draw_annotation_item_on_rt`、`compose_annotated_image` 与 `compose_selection_image`（WIC + 软件 Direct2D 离屏 1:1 像素合成）
   - `clipboard_io.rs`：`write_image_to_clipboard`（`CF_DIBV5` + `PNG`）、`read_image_from_clipboard`、`clipboard_sequence_number` 与 `prompt_and_save_png`
-  - `overlay_host.rs`：`OverlayWindow`（全虚拟桌面 96 DPI 软件 Direct2D 遮罩，零克隆借用上传底图与 `Canvas2D` 偏移适配）
-  - `pin_host.rs`：`PinWindowDelegate` 代理驱动的视口裁剪贴图窗口宿主（硬件优先 `D2D1_RENDER_TARGET_TYPE_DEFAULT` + `IMMEDIATELY`、全程 `LINEAR` 亚像素 UV 视口裁剪采样、动态按需 `WS_EX_LAYERED`、视口尺寸不变时 `repaint_now` 零表面重分配平移/缩放、跨屏边时单帧原子 `set_geometry_atomic`、可视区左上角纯百分比 HUD、关窗即修剪工作集、设备丢失自动重建与四分区二级 `MF_POPUP` 右键菜单）
+  - `overlay_host.rs`：`OverlayWindow`（全虚拟桌面 96 DPI 软件 Direct2D 遮罩，零克隆借用上传底图、会话期缓存虚线 `ID2D1StrokeStyle`、`WM_KEYUP` 转发与 `Canvas2D` 偏移适配）
+  - `pin_host.rs`：`PinWindowDelegate` 代理驱动的视口裁剪贴图窗口宿主（硬件优先 `D2D1_RENDER_TARGET_TYPE_DEFAULT` + `IMMEDIATELY`、全程 `LINEAR` 亚像素 UV 视口裁剪采样、Snipaste 玻璃逆光双阶边缘、Win10/11 原生 DWM 四周柔和阴影 + `DWMWCP_DONOTROUND` + `DWMWA_COLOR_NONE` 零进程内存增量、标准箭头指针、鼠标中键重置 100% 缩放、动态按需 `WS_EX_LAYERED`、视口尺寸不变时 `repaint_now` 零表面重分配平移/缩放、跨屏边时单帧原子 `set_geometry_atomic`、可视区左上角纯百分比 HUD、关窗即修剪工作集、设备丢失自动重建与四分区二级 `MF_POPUP` 右键菜单）
   - `toolbar_host.rs`：`FloatingToolbarWindow`（`WS_EX_LAYERED | WS_EX_NOACTIVATE` + 软件 WIC 32bppPBGRA + `UpdateLayeredWindow`，逐像素抗锯齿透明缝隙穿透且不抢贴图焦点）
 - **共享 UI 与业务编排层（`crates/ergonkit-ui/src/widgets/toolbar.rs` & `crates/ergonkit-features/src/screenshot/`）**：
   - `ergonkit-ui::widgets::toolbar`：`paint_annotation_toolbar`（面向 `Canvas2D` 绘制 Snipaste 风格 14 类纯矢量图标与多语言悬浮说明气泡，零位图占用，截图遮罩与贴图悬浮工具栏 100% 共享复用）
@@ -31,8 +31,8 @@
 ## 核心状态流转与跨组件链路
 
 1. **普通截图 / 快速截图与原位快速贴图链路**：
-   - 普通截图（默认 `F1`）：锁定选区后显示 8 控制柄与共享标注工具栏，支持 7 类标注、复制、保存与自定义贴图热键原位贴图；
-   - 快速截图（默认 `Shift+F1`）：选定区域松手或单击吸附窗口瞬间直接写入剪贴板（`CF_DIBV5` + `PNG`）并释放全屏内存，同时登记剪贴板序列号与原选区坐标供紧随其后的贴图热键原位贴图。
+   - 普通截图（默认 `F1`）：采用 Fluent 取景器美学（50% 聚焦暗罩、未锁定时 18% 全屏弱十字参考线、锁定后 L 型精密取景器角标 + 四边短胶囊与整边拖拽缩放、拖柄联动 11×11 十字轴线放大镜、`Shift` 切换 `HEX/RGB`、`Space` 框选平移、自适应尺寸胶囊与初态底缘轻提示条），支持 7 类标注、复制、保存与自定义贴图热键原位贴图；
+   - 快速截图（默认 `Shift+F1`）：统一普通截屏天蓝色系、去除闪电图标，通过「暗底衬 + 天蓝虚线剪影轮廓与虚线尺寸胶囊」清晰区分；选定区域松手或单击吸附窗口瞬间直接写入剪贴板（`CF_DIBV5` + `PNG`）并释放全屏内存，同时登记剪贴板序列号与原选区坐标供紧随其后的贴图热键原位贴图。
 2. **视口裁剪 O(Screen) 恒定内存缩放与零离屏加载拖拽链路**：
    - 将「逻辑贴图范围（`logical_rect`，最高可达 500% 如 `9600×5400`）」与「实际 Win32 `HWND` / Direct2D 渲染视口（`viewport_rect = ⋃(logical_rect ∩ monitor.bounds)`）」彻底解耦：无论贴图放大至 500% 多大，实际渲染表面始终严格封顶在屏幕可见面积（如单屏 1080p ≤ `1920×1080` ≈ `8.3 MB`），彻底消除全屏 500% 缩放时 `ID2D1HwndRenderTarget::Resize(9600, 5400)` 产生的 `207 MB × 3~4 = 620~800 MB` WDDM/DWM 巨型后备缓冲与驱动池滞留；
    - 通过 Direct2D 亚像素浮点 `src_rect` UV 裁切与 `Matrix3x2` 视口平移矩阵实时从常驻底图（`8.3 MB`）硬件 `LINEAR` 采样渲染；全屏放大 100%→500% 与超屏拖入视野期间视口 `HWND` 尺寸零变化、零 `rt.Resize()` 分配、`< 0.5 ms` GPU 瞬时刷新，彻底消除“拖入屏幕边缘时逐块加载动画”现象；

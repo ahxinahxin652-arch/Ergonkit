@@ -110,5 +110,6 @@ tool.cancel = キャンセル (Esc)
 tool.finish = コピーして完了 (Enter)
 tool.finish_pin = 編集完了
 overlay.tip_quick = クイック：離すとコピー
-overlay.tip_normal = C で色コピー
+overlay.tip_normal = C コピー · Shift 切替
+overlay.hint_locked = ダブルクリックでコピー · {0} ピン留め · 右クリックで再選択
 overlay.copied_hex = {0} をコピー

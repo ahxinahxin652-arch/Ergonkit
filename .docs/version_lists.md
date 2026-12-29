@@ -4,6 +4,23 @@
 
 ---
 
+## v1.1.7（2026-12-29）· 小迭代（快速截屏虚线剪影重设计、贴图 Snipaste 逆光边缘与零内存 DWM 阴影、Fluent 取景器截屏交互全面升级）
+### 新增（Added）
+- **截屏界面升级「Fluent 取景器美学流（方案 B）」与多项高阶效率交互（`ergonkit-core::screenshot::selection` / `ergonkit-platform::win32::overlay_host` / `ergonkit-ui::widgets::toolbar` / `ergonkit-features::screenshot::session`）**：
+  - 选区锁定态采用 **L 型精密取景器角标 + 四边精致短胶囊** 与双层外暗内亮高对比边框，未锁定态叠加当前屏内 18% 透明度全屏十字对齐参考线，并升级工具栏与放大镜为双层外暗内亮立体浮层描边；
+  - 新增**四边整边拖拽缩放**（无需瞄准边中点，四角优先命中）、**拖柄/拖边联动 11×11 精修放大镜**（新增中心十字轴线与 `X, Y` + `W × H` 双行清晰排版）、按 **`Shift` 一键切换 `HEX / RGB`**（防按键连发抖动，按 `C` 同步按当前格式复制）、**框选拖拽期间按住 `Space` 平移选区**（Photoshop/Figma 同款体验，多屏负坐标边界安全钳位）、自适应宽度尺寸胶囊、工具栏贴图按钮动态附加用户自定义热键提示与选区锁定初态底缘 5 语种轻提示条（动笔或微调自动隐藏）；全部视觉与交互均基于现有 Direct2D 画布，严格 `+0 KB` 额外内存。
+- **贴图交互新增鼠标中键一键重置 100% 缩放（`ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 捕获 `WM_MBUTTONDOWN` 直连 `zoom_to_percent(100)`，单击鼠标中键即刻复位 100% 并弹出左上角百分比 HUD 与多屏防出屏保护；同时将贴图默认与拖拽态鼠标指针由四向十字改为标准箭头 `IDC_ARROW`（仅编辑态标注工具按需切为 `Cross` / `IBeam`）。
+
+### 优化（Changed）
+- **快速截屏模式视觉重设计（`ergonkit-platform::win32::overlay_host` / `ergonkit-features::screenshot::session`）**：
+  - 移除快速截屏的 `⚡` 闪电图标与绿色系，全面统一为与普通截屏一致的天蓝主题色 `#4CC2FF`；在遮罩宿主中缓存复用单枚 `ID2D1StrokeStyle` 虚线画笔，以「暗底对比衬线 + 天蓝虚线剪影轮廓」及虚线微边自适应尺寸胶囊优雅区分快速截屏态，零每帧堆分配。
+- **贴图边缘升级 Snipaste 风格逆光玻璃边缘 + Win10/11 原生 DWM 四周柔和阴影（`ergonkit-platform::win32::pin_host`）**：
+  - 替换原先生硬的实心青蓝双框，改用外 `1px` 低透明暗底（白底防融边）+ 内 `1px` 顶/左微亮底/右柔和的双阶玻璃逆光边缘（开启标注工具栏编辑态自动切为天蓝提示），完全复用单画刷零内存增量；
+  - 采用 `WS_THICKFRAME` + `WM_NCCALCSIZE(0)` + `WM_NCHITTEST(HTCLIENT)` + `DwmExtendFrameIntoClientArea` 激活系统原生 DWM 四周柔和阴影，并在 Win11 上附加 `DWMWCP_DONOTROUND`（防裁切贴图四角像素）与 `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`（屏蔽系统默认彩边），由 `dwm.exe` 统一 GPU 合成，严格不启用冗余 `WS_EX_LAYERED` 外扩表面，保持进程工作集零增量。
+
+---
+
 ## v1.1.6（2026-12-29）· 小迭代（彻底修复 Windows HDR 显示器截屏过曝发白问题）
 ### 修复（Fixed）
 - **升级 `IDXGIOutput5::DuplicateOutput1` 捕获原生 16-bit 浮点 HDR 桌面并按每屏真实 `SDRWhiteLevel` 归一化（`ergonkit-platform::graphics::capture_dxgi` / `ergonkit-core::screenshot::image_buffer`）**：

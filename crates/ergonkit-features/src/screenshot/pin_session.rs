@@ -176,12 +176,12 @@ impl PinSessionState {
     fn resolve_cursor(&self) -> OverlayCursor {
         if self.toolbar_handle.is_some() {
             match self.editor.active_tool() {
-                None => OverlayCursor::SizeAll,
+                None => OverlayCursor::Arrow,
                 Some(AnnotationTool::Text) => OverlayCursor::IBeam,
                 Some(_) => OverlayCursor::Cross,
             }
         } else {
-            OverlayCursor::SizeAll
+            OverlayCursor::Arrow
         }
     }
 
@@ -685,7 +685,7 @@ impl PinWindowDelegate for PinWindowController {
                         }
                     }
                 } else {
-                    MoveAction::Idle(OverlayCursor::SizeAll)
+                    MoveAction::Idle(OverlayCursor::Arrow)
                 }
             } else {
                 MoveAction::Idle(s.resolve_cursor())
@@ -706,7 +706,7 @@ impl PinWindowDelegate for PinWindowController {
                         tb.request_repaint();
                     }
                 }
-                (PinResponse::None, OverlayCursor::SizeAll)
+                (PinResponse::None, OverlayCursor::Arrow)
             }
             MoveAction::DragPanViewport { handle, toolbar } => {
                 handle.repaint_now();
@@ -716,7 +716,7 @@ impl PinWindowDelegate for PinWindowController {
                         tb.request_repaint();
                     }
                 }
-                (PinResponse::None, OverlayCursor::SizeAll)
+                (PinResponse::None, OverlayCursor::Arrow)
             }
             MoveAction::DragGeometryAtomic {
                 handle,
@@ -731,7 +731,7 @@ impl PinWindowDelegate for PinWindowController {
                         tb.request_repaint();
                     }
                 }
-                (PinResponse::None, OverlayCursor::SizeAll)
+                (PinResponse::None, OverlayCursor::Arrow)
             }
             MoveAction::Idle(cur) => (PinResponse::None, cur),
         }
@@ -786,6 +786,11 @@ impl PinWindowDelegate for PinWindowController {
             // 双击贴图等同右键「关闭」：隐藏并释放渲染表面，可从托盘恢复
             self.close_to_stash()
         }
+    }
+
+    fn on_middle_down(&mut self) -> PinResponse {
+        // 鼠标中键一键重置缩放率至 100% 并弹出百分比 HUD
+        self.zoom_to_percent(100)
     }
 
     fn on_right_up(&mut self) -> (PinResponse, Option<PinMenuState>) {

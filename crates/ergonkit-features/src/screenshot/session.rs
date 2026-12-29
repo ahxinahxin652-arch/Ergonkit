@@ -35,7 +35,9 @@ use super::toolbar::AnnotationToolbar;
 
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
+const VK_SHIFT: u32 = 0x10;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_SPACE: u32 = 0x20;
 const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
@@ -167,6 +169,10 @@ struct ScreenshotOverlayView {
     toolbar: AnnotationToolbar,
     editor: AnnotationEditor,
     adjusting_selection: bool,
+    space_panning: bool,
+    shift_held: bool,
+    color_format_rgb: bool,
+    show_locked_hint: bool,
     cached_mosaic_preview: Option<(PhysicalRect, u64, BgraImage)>,
     cursor_virtual: PhysicalPoint,
     copied_hex_toast: Option<String>,
@@ -206,6 +212,10 @@ impl ScreenshotOverlayView {
             toolbar: AnnotationToolbar::new(),
             editor: AnnotationEditor::new(),
             adjusting_selection: false,
+            space_panning: false,
+            shift_held: false,
+            color_format_rgb: false,
+            show_locked_hint: true,
             cached_mosaic_preview: None,
             cursor_virtual: init_pt,
             copied_hex_toast: None,
@@ -360,6 +370,7 @@ impl ScreenshotOverlayView {
     fn execute_toolbar_action(&mut self, action: ToolbarAction) -> OverlayResponse {
         let s = self.scale_at(self.cursor_virtual);
         self.editor.commit_text_draft(s);
+        self.show_locked_hint = false;
         match action {
             ToolbarAction::SelectTool(tool) => {
                 self.editor.toggle_tool(tool);
@@ -457,8 +468,8 @@ impl ScreenshotOverlayView {
         let pt = self.cursor_virtual;
         let s = self.scale_at(pt);
         let mon_bounds = self.monitor_at(pt).map_or(self.frozen.bounds(), |m| m.bounds);
-        let box_w = (156.0 * s).round() as u32;
-        let box_h = (178.0 * s).round() as u32;
+        let box_w = (168.0 * s).round() as u32;
+        let box_h = (184.0 * s).round() as u32;
         let rect = compute_magnifier_rect(
             pt,
             mon_bounds,
@@ -466,14 +477,27 @@ impl ScreenshotOverlayView {
             (18.0 * s).round() as i32,
         );
 
-        let bg = ColorRgba::from_rgb_u8(22, 24, 29, 0.96);
-        let border = if self.mode == CaptureMode::Quick {
-            ColorRgba::from_rgb_u8(52, 199, 89, 0.55)
-        } else {
-            ColorRgba::from_rgb_u8(255, 255, 255, 0.18)
-        };
-        canvas.fill_rounded_rect(rect, 7.0 * s, bg);
-        canvas.stroke_rounded_rect(rect, 7.0 * s, border, 1.0 * s);
+        // 方案 B 双层立体浮层描边（外暗边防白底融边 + 内微亮边 + 顶部高光，普通/快速模式统一克制风格）
+        let outer_shadow = PhysicalRect::new(rect.left - 1, rect.top - 1, rect.right + 1, rect.bottom + 1);
+        canvas.stroke_rounded_rect(
+            outer_shadow,
+            7.6 * s,
+            ColorRgba::from_rgb_u8(0, 0, 0, 0.52),
+            1.0 * s,
+        );
+        canvas.fill_rounded_rect(rect, 7.0 * s, ColorRgba::from_rgb_u8(20, 22, 28, 0.96));
+        canvas.stroke_rounded_rect(
+            rect,
+            7.0 * s,
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.18),
+            1.0 * s,
+        );
+        canvas.draw_line(
+            PhysicalPoint::new(rect.left + (7.0 * s).round() as i32, rect.top + 1),
+            PhysicalPoint::new(rect.right - (7.0 * s).round() as i32, rect.top + 1),
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.24),
+            1.0 * s,
+        );
 
         let pad = (6.0 * s).round() as i32;
         let zoom_h = (106.0 * s).round() as i32;
@@ -486,72 +510,120 @@ impl ScreenshotOverlayView {
         canvas.draw_magnifier_sample(pt, zoom_rect, 5);
         canvas.stroke_rect(
             zoom_rect,
-            ColorRgba::from_rgb_u8(255, 255, 255, 0.25),
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.24),
             1.0 * s,
         );
 
+        // 11x11 采样区叠加中心十字轴线与双层对比中心像素方框（1px 边界精准对齐）
         let cell_w = zoom_rect.width() as f32 / 11.0;
         let cell_h = zoom_rect.height() as f32 / 11.0;
         let cx0 = (zoom_rect.left as f32 + cell_w * 5.0).round() as i32;
         let cy0 = (zoom_rect.top as f32 + cell_h * 5.0).round() as i32;
-        let center_cell = PhysicalRect::new(
-            cx0,
-            cy0,
-            (cx0 as f32 + cell_w).round() as i32,
-            (cy0 as f32 + cell_h).round() as i32,
+        let cx1 = (cx0 as f32 + cell_w).round() as i32;
+        let cy1 = (cy0 as f32 + cell_h).round() as i32;
+        let mid_x = (cx0 + cx1) / 2;
+        let mid_y = (cy0 + cy1) / 2;
+        let axis_col = ColorRgba::from_rgb_u8(76, 194, 255, 0.46);
+        canvas.draw_line(
+            PhysicalPoint::new(zoom_rect.left + 1, mid_y),
+            PhysicalPoint::new(cx0, mid_y),
+            axis_col,
+            1.0 * s,
         );
-        let crosshair_col = if self.mode == CaptureMode::Quick {
-            ColorRgba::from_rgb_u8(52, 199, 89, 0.95)
-        } else {
-            ColorRgba::from_rgb_u8(76, 194, 255, 0.95)
-        };
-        canvas.stroke_rect(center_cell, crosshair_col, 1.5 * s);
+        canvas.draw_line(
+            PhysicalPoint::new(cx1, mid_y),
+            PhysicalPoint::new(zoom_rect.right - 1, mid_y),
+            axis_col,
+            1.0 * s,
+        );
+        canvas.draw_line(
+            PhysicalPoint::new(mid_x, zoom_rect.top + 1),
+            PhysicalPoint::new(mid_x, cy0),
+            axis_col,
+            1.0 * s,
+        );
+        canvas.draw_line(
+            PhysicalPoint::new(mid_x, cy1),
+            PhysicalPoint::new(mid_x, zoom_rect.bottom - 1),
+            axis_col,
+            1.0 * s,
+        );
+
+        let center_cell = PhysicalRect::new(cx0, cy0, cx1, cy1);
+        canvas.stroke_rect(
+            PhysicalRect::new(cx0 - 1, cy0 - 1, cx1 + 1, cy1 + 1),
+            ColorRgba::from_rgb_u8(0, 0, 0, 0.55),
+            1.0 * s,
+        );
+        canvas.stroke_rect(
+            center_cell,
+            ColorRgba::from_rgb_u8(76, 194, 255, 0.98),
+            1.5 * s,
+        );
 
         let rgb = self.frozen.pixel_at_virtual(pt).unwrap_or_default();
         let info_top = zoom_rect.bottom + (5.0 * s).round() as i32;
+        let row_h = (18.0 * s).round() as i32;
 
+        // 上行：左坐标 (X, Y)，右实时选区尺寸 (W × H)
+        let pos_label = format!("{}, {}", pt.x, pt.y);
         canvas.draw_text(
-            &format!("POS ({}, {})", pt.x, pt.y),
-            PhysicalRect::new(
-                rect.left + pad,
-                info_top,
-                rect.right - pad,
-                info_top + (18.0 * s).round() as i32,
-            ),
+            &pos_label,
+            PhysicalRect::new(rect.left + pad, info_top, rect.right - pad, info_top + row_h),
             TextStyle {
-                size_dip: 11.0 * s,
+                size_dip: 10.8 * s,
                 weight: FontWeight::Regular,
                 align: TextAlign::Leading,
                 vcenter: true,
                 wrap: false,
-                color: ColorRgba::from_rgb_u8(190, 196, 208, 1.0),
+                color: ColorRgba::from_rgb_u8(196, 203, 214, 1.0),
             },
         );
+        if let Some(sel) = self.selection.active_rect() {
+            let dim_label = format!("{} × {}", sel.width(), sel.height());
+            canvas.draw_text(
+                &dim_label,
+                PhysicalRect::new(rect.left + pad, info_top, rect.right - pad, info_top + row_h),
+                TextStyle {
+                    size_dip: 10.5 * s,
+                    weight: FontWeight::Regular,
+                    align: TextAlign::Trailing,
+                    vcenter: true,
+                    wrap: false,
+                    color: ColorRgba::from_rgb_u8(142, 152, 168, 1.0),
+                },
+            );
+        }
 
+        // 中行：取色块 + HEX/RGB 切换值（按 Shift 一键切换，告别拥挤截断）
         let swatch_top = info_top + (20.0 * s).round() as i32;
-        let sw_sz = (14.0 * s).round() as i32;
+        let sw_sz = (13.0 * s).round() as i32;
         let sw_rect = PhysicalRect::new(
             rect.left + pad,
-            swatch_top + 2,
+            swatch_top + (2.0 * s).round() as i32,
             rect.left + pad + sw_sz,
-            swatch_top + 2 + sw_sz,
+            swatch_top + (2.0 * s).round() as i32 + sw_sz,
         );
         canvas.fill_rounded_rect(sw_rect, 3.0 * s, pixel_to_rgba(rgb, 1.0));
         canvas.stroke_rounded_rect(
             sw_rect,
             3.0 * s,
-            ColorRgba::from_rgb_u8(255, 255, 255, 0.6),
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.58),
             1.0,
         );
 
-        let hex_line = format!("{}  ({})", rgb.to_hex(), rgb.to_rgb_label());
+        let color_val = if self.color_format_rgb {
+            rgb.to_rgb_label()
+        } else {
+            rgb.to_hex()
+        };
         canvas.draw_text(
-            &hex_line,
+            &color_val,
             PhysicalRect::new(
                 sw_rect.right + (6.0 * s).round() as i32,
                 swatch_top,
-                rect.right - pad,
-                swatch_top + (18.0 * s).round() as i32,
+                rect.right - pad - (28.0 * s).round() as i32,
+                swatch_top + row_h,
             ),
             TextStyle {
                 size_dip: 11.0 * s,
@@ -562,7 +634,25 @@ impl ScreenshotOverlayView {
                 color: ColorRgba::from_rgb_u8(245, 247, 250, 1.0),
             },
         );
+        canvas.draw_text(
+            if self.color_format_rgb { "RGB" } else { "HEX" },
+            PhysicalRect::new(
+                rect.right - pad - (30.0 * s).round() as i32,
+                swatch_top,
+                rect.right - pad,
+                swatch_top + row_h,
+            ),
+            TextStyle {
+                size_dip: 9.8 * s,
+                weight: FontWeight::Regular,
+                align: TextAlign::Trailing,
+                vcenter: true,
+                wrap: false,
+                color: ColorRgba::from_rgb_u8(136, 148, 166, 0.92),
+            },
+        );
 
+        // 下行：轻量操作提示（仅成功复制色值瞬间使用绿色 Toast 反馈）
         let locale_rc = self.pin_manager.borrow().locale();
         let loc = locale_rc.borrow();
         let default_tip = match self.mode {
@@ -584,7 +674,7 @@ impl ScreenshotOverlayView {
                 align: TextAlign::Leading,
                 vcenter: true,
                 wrap: false,
-                color: if self.copied_hex_toast.is_some() || self.mode == CaptureMode::Quick {
+                color: if self.copied_hex_toast.is_some() {
                     ColorRgba::from_rgb_u8(108, 203, 95, 1.0)
                 } else {
                     ColorRgba::from_rgb_u8(148, 154, 168, 1.0)
@@ -592,6 +682,141 @@ impl ScreenshotOverlayView {
             },
         );
     }
+
+    /// 方案 B：在锁定选区四角绘制精密 L 型取景器角标，四边中点绘制精致短胶囊
+    fn paint_viewfinder_handles(canvas: &mut OverlayCanvas<'_>, rect: PhysicalRect, s: f32) {
+        let max_arm = (rect.width().min(rect.height()) / 3).max(4);
+        let arm = ((11.0 * s).round() as i32).clamp(4, max_arm);
+        let back_col = ColorRgba::from_rgb_u8(26, 118, 218, 0.92);
+        let fore_col = ColorRgba::from_rgb_u8(255, 255, 255, 1.0);
+        let back_w = (4.0 * s).max(3.5);
+        let fore_w = (2.4 * s).max(2.0);
+
+        let corners: [(PhysicalPoint, PhysicalPoint, PhysicalPoint); 4] = [
+            // Top-Left
+            (
+                PhysicalPoint::new(rect.left, rect.top + arm),
+                PhysicalPoint::new(rect.left, rect.top),
+                PhysicalPoint::new(rect.left + arm, rect.top),
+            ),
+            // Top-Right
+            (
+                PhysicalPoint::new(rect.right - arm, rect.top),
+                PhysicalPoint::new(rect.right, rect.top),
+                PhysicalPoint::new(rect.right, rect.top + arm),
+            ),
+            // Bottom-Right
+            (
+                PhysicalPoint::new(rect.right, rect.bottom - arm),
+                PhysicalPoint::new(rect.right, rect.bottom),
+                PhysicalPoint::new(rect.right - arm, rect.bottom),
+            ),
+            // Bottom-Left
+            (
+                PhysicalPoint::new(rect.left + arm, rect.bottom),
+                PhysicalPoint::new(rect.left, rect.bottom),
+                PhysicalPoint::new(rect.left, rect.bottom - arm),
+            ),
+        ];
+
+        for (p0, corner, p1) in corners {
+            canvas.draw_line(p0, corner, back_col, back_w);
+            canvas.draw_line(corner, p1, back_col, back_w);
+            canvas.draw_line(p0, corner, fore_col, fore_w);
+            canvas.draw_line(corner, p1, fore_col, fore_w);
+        }
+
+        // 四边中点精致短胶囊（选区够宽/高时显示，避免与四角角标挤压）
+        let min_span = (40.0 * s).round() as i32;
+        let half_len = (7.0 * s).round().max(5.0) as i32;
+        let half_th = (2.0 * s).round().max(2.0) as i32;
+        let capsule_rim = ColorRgba::from_rgb_u8(76, 194, 255, 0.96);
+
+        if rect.width() >= min_span {
+            let mx = rect.left + rect.width() / 2;
+            for y in [rect.top, rect.bottom] {
+                let pill = PhysicalRect::new(mx - half_len, y - half_th, mx + half_len, y + half_th);
+                canvas.fill_rounded_rect(pill, half_th as f32, fore_col);
+                canvas.stroke_rounded_rect(pill, half_th as f32, capsule_rim, 1.0 * s);
+            }
+        }
+        if rect.height() >= min_span {
+            let my = rect.top + rect.height() / 2;
+            for x in [rect.left, rect.right] {
+                let pill = PhysicalRect::new(x - half_th, my - half_len, x + half_th, my + half_len);
+                canvas.fill_rounded_rect(pill, half_th as f32, fore_col);
+                canvas.stroke_rounded_rect(pill, half_th as f32, capsule_rim, 1.0 * s);
+            }
+        }
+    }
+
+    /// 方案 B：选区锁定初态在屏幕底缘居中呈现极轻操作微提示条（动笔或微调后自动消失，自动避让工具栏）
+    fn paint_locked_bottom_hint(&self, canvas: &mut OverlayCanvas<'_>, sel: PhysicalRect) {
+        let sel_center = PhysicalPoint::new(sel.left + sel.width() / 2, sel.top + sel.height() / 2);
+        let mon_bounds = self
+            .monitor_at(sel_center)
+            .map_or(self.frozen.bounds(), |m| m.bounds);
+        let s = self.scale_at(sel_center);
+
+        let locale_rc = self.pin_manager.borrow().locale();
+        let loc = locale_rc.borrow();
+        let text = loc.fmt1(TextKey::OverlayHintLocked, &self.pin_hotkey.display_label());
+        let text_w = estimate_overlay_text_width(&text, s);
+        let pill_w = ((text_w + 26.0 * s).round() as i32).min(mon_bounds.width() - 24);
+        let pill_h = (26.0 * s).round() as i32;
+        let left = mon_bounds.left + (mon_bounds.width() - pill_w) / 2;
+        let bottom = mon_bounds.bottom - (18.0 * s).round() as i32;
+        let pill_rect = PhysicalRect::new(left, bottom - pill_h, left + pill_w, bottom);
+
+        // 若与悬浮工具栏或选区底部发生重叠则自动隐藏，绝不抢占交互空间
+        if let Some(tb) = self.toolbar.bounds_virtual() {
+            let overlaps_tb = pill_rect.left < tb.right + 8
+                && pill_rect.right > tb.left - 8
+                && pill_rect.top < tb.bottom + 8
+                && pill_rect.bottom > tb.top - 8;
+            if overlaps_tb {
+                return;
+            }
+        }
+
+        let radius = (pill_h as f32) * 0.5;
+        canvas.fill_rounded_rect(pill_rect, radius, ColorRgba::from_rgb_u8(16, 18, 24, 0.76));
+        canvas.stroke_rounded_rect(
+            pill_rect,
+            radius,
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.16),
+            1.0 * s,
+        );
+        canvas.draw_text(
+            &text,
+            pill_rect,
+            TextStyle {
+                size_dip: 11.0 * s,
+                weight: FontWeight::Regular,
+                align: TextAlign::Center,
+                vcenter: true,
+                wrap: false,
+                color: ColorRgba::from_rgb_u8(230, 236, 245, 0.92),
+            },
+        );
+    }
+}
+
+/// 估算多语言提示文案像素宽度（供尺寸胶囊与底部提示条自适应宽度，零额外 DirectWrite 测量分配）
+fn estimate_overlay_text_width(text: &str, scale: f32) -> f32 {
+    let mut width = 0.0f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            width += if matches!(ch, ' ' | '.' | ',' | ':' | 'i' | 'l' | 'I') {
+                4.2
+            } else {
+                6.8
+            };
+        } else {
+            width += 11.2;
+        }
+    }
+    width * scale
 }
 
 impl OverlayWindowDelegate for ScreenshotOverlayView {
@@ -606,7 +831,28 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     fn on_paint(&mut self, canvas: &mut OverlayCanvas<'_>) {
         let vbounds = self.frozen.bounds();
         canvas.draw_full_frozen_desktop();
-        canvas.fill_rect(vbounds, ColorRgba::from_rgb_u8(0, 0, 0, 0.46));
+        // 方案 B 沉浸聚焦暗罩（50% 不透明度突出选区主体）
+        canvas.fill_rect(vbounds, ColorRgba::from_rgb_u8(0, 0, 0, 0.50));
+
+        // 未锁定选区时绘制当前显示器内的极淡全屏十字对齐参考线（18% 不透明度）
+        if self.selection.phase() != SelectionPhase::Locked {
+            let mon_bounds = self
+                .monitor_at(self.cursor_virtual)
+                .map_or(vbounds, |m| m.bounds);
+            let guide_col = ColorRgba::from_rgb_u8(255, 255, 255, 0.18);
+            canvas.draw_line(
+                PhysicalPoint::new(mon_bounds.left, self.cursor_virtual.y),
+                PhysicalPoint::new(mon_bounds.right, self.cursor_virtual.y),
+                guide_col,
+                1.0,
+            );
+            canvas.draw_line(
+                PhysicalPoint::new(self.cursor_virtual.x, mon_bounds.top),
+                PhysicalPoint::new(self.cursor_virtual.x, mon_bounds.bottom),
+                guide_col,
+                1.0,
+            );
+        }
 
         let active_rect = self.selection.active_rect();
         if let Some(rect) = active_rect {
@@ -626,43 +872,61 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 canvas.draw_clipped_annotations(rect, self.editor.items(), draft_item.as_ref());
             }
 
-            let accent = if self.mode == CaptureMode::Quick {
-                ColorRgba::from_rgb_u8(52, 199, 89, 1.0)
-            } else {
-                ColorRgba::from_rgb_u8(76, 194, 255, 1.0)
-            };
+            // 普通与快速截屏统一天蓝主题色；快速截屏采用双层对比虚线剪影轮廓进行区分
+            let accent = ColorRgba::from_rgb_u8(76, 194, 255, 1.0);
             let s = self.scale_at(PhysicalPoint::new(rect.left, rect.top));
-            let border_w = if self.selection.phase() == SelectionPhase::HoveringCandidate {
-                2.2 * s
+            if self.mode == CaptureMode::Quick {
+                let backing_w = (2.4 * s).max(2.0);
+                let dash_w = if self.selection.phase() == SelectionPhase::HoveringCandidate {
+                    2.0 * s
+                } else {
+                    1.8 * s
+                };
+                canvas.stroke_rect(rect, ColorRgba::from_rgb_u8(0, 0, 0, 0.56), backing_w);
+                canvas.stroke_dashed_rect(rect, accent, dash_w);
             } else {
-                1.6 * s
-            };
-            canvas.stroke_rect(rect, accent, border_w);
+                let outer_contrast =
+                    PhysicalRect::new(rect.left - 1, rect.top - 1, rect.right + 1, rect.bottom + 1);
+                canvas.stroke_rect(outer_contrast, ColorRgba::from_rgb_u8(0, 0, 0, 0.52), 1.0 * s);
+                let border_w = if self.selection.phase() == SelectionPhase::HoveringCandidate {
+                    2.0 * s
+                } else {
+                    1.5 * s
+                };
+                canvas.stroke_rect(rect, accent, border_w);
+            }
 
-            // 左上角物理像素尺寸胶囊（快速截图带绿色高对比标识）
-            let badge_label = if self.mode == CaptureMode::Quick {
-                format!("⚡ {} × {} px", rect.width(), rect.height())
-            } else {
-                format!("{} × {} px", rect.width(), rect.height())
-            };
-            let badge_w = ((if self.mode == CaptureMode::Quick {
-                122.0
-            } else {
-                108.0
-            }) * s)
-                .round() as i32;
+            // 左上角自适应物理像素尺寸胶囊（去除闪电与冗余 px，快速模式使用虚线微边呼应）
+            let badge_label = format!("{} × {}", rect.width(), rect.height());
+            let badge_w = ((estimate_overlay_text_width(&badge_label, s) + 18.0 * s).round() as i32)
+                .clamp((60.0 * s).round() as i32, (148.0 * s).round() as i32);
             let badge_h = (22.0 * s).round() as i32;
-            let by = if rect.top - badge_h - 4 >= vbounds.top {
-                rect.top - badge_h - 4
+            let by = if rect.top - badge_h - 6 >= vbounds.top {
+                rect.top - badge_h - 6
             } else {
-                rect.top + 4
+                rect.top + 6
             };
             let size_badge = PhysicalRect::new(rect.left, by, rect.left + badge_w, by + badge_h);
             canvas.fill_rounded_rect(
                 size_badge,
-                4.0 * s,
-                ColorRgba::from_rgb_u8(20, 22, 27, 0.90),
+                4.5 * s,
+                ColorRgba::from_rgb_u8(20, 22, 27, 0.92),
             );
+            if self.mode == CaptureMode::Quick {
+                canvas.stroke_dashed_rounded_rect(
+                    size_badge,
+                    4.5 * s,
+                    ColorRgba::from_rgb_u8(76, 194, 255, 0.78),
+                    1.0 * s,
+                );
+            } else {
+                canvas.stroke_rounded_rect(
+                    size_badge,
+                    4.5 * s,
+                    ColorRgba::from_rgb_u8(255, 255, 255, 0.18),
+                    1.0 * s,
+                );
+            }
             canvas.draw_text(
                 &badge_label,
                 size_badge,
@@ -672,30 +936,27 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                     align: TextAlign::Center,
                     vcenter: true,
                     wrap: false,
-                    color: if self.mode == CaptureMode::Quick {
-                        ColorRgba::from_rgb_u8(108, 220, 128, 1.0)
-                    } else {
-                        ColorRgba::from_rgb_u8(245, 247, 250, 1.0)
-                    },
+                    color: ColorRgba::from_rgb_u8(245, 247, 250, 1.0),
                 },
             );
 
-            // 普通模式锁定选区后绘制 8 控制柄与共享悬浮标注工具栏
+            // 普通模式锁定选区后绘制方案 B L 型取景器角标、胶囊中点、共享悬浮工具栏与初态轻提示条
             if self.mode == CaptureMode::Normal && self.selection.phase() == SelectionPhase::Locked {
-                let hr = (4.2 * s).max(4.0);
-                for (_, center) in SelectionModel::handle_centers(rect) {
-                    canvas.fill_circle(center, hr + 1.2, accent);
-                    canvas.fill_circle(
-                        center,
-                        hr - 0.5,
-                        ColorRgba::from_rgb_u8(255, 255, 255, 1.0),
-                    );
-                }
+                Self::paint_viewfinder_handles(canvas, rect, s);
 
                 let loc_rc = self.pin_manager.borrow().locale();
                 let loc = loc_rc.borrow();
-                self.toolbar
-                    .paint(canvas, rect, &self.monitors, &self.editor, &loc);
+                self.toolbar.paint(
+                    canvas,
+                    rect,
+                    &self.monitors,
+                    &self.editor,
+                    &loc,
+                    self.pin_hotkey,
+                );
+                if self.show_locked_hint {
+                    self.paint_locked_bottom_hint(canvas, rect);
+                }
             } else {
                 self.toolbar.clear_layout();
             }
@@ -703,12 +964,14 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             self.toolbar.clear_layout();
         }
 
-        if self.selection.phase() != SelectionPhase::Locked {
+        // 未锁定选区，或锁定后拖拽控制柄/四边精调时自动联动显示像素放大镜
+        if self.selection.phase() != SelectionPhase::Locked || self.selection.is_resizing() {
             self.paint_magnifier(canvas);
         }
     }
 
     fn on_mouse_move(&mut self, virtual_pt: PhysicalPoint) -> (OverlayResponse, OverlayCursor) {
+        let prev_pt = self.cursor_virtual;
         self.cursor_virtual = virtual_pt;
         self.copied_hex_toast = None;
 
@@ -721,6 +984,22 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                     OverlayResponse::None
                 },
                 OverlayCursor::Cross,
+            );
+        }
+
+        // 框选拖拽新选区期间按住 Space 平移整个选区（Photoshop/Figma 同款体验）
+        if self.space_panning && matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. })
+        {
+            let dx = virtual_pt.x - prev_pt.x;
+            let dy = virtual_pt.y - prev_pt.y;
+            let changed = self.selection.pan_dragging_new(dx, dy, prev_pt);
+            return (
+                if changed {
+                    OverlayResponse::Repaint
+                } else {
+                    OverlayResponse::None
+                },
+                OverlayCursor::SizeAll,
             );
         }
 
@@ -780,11 +1059,13 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         let scale = self.scale_at(virtual_pt);
         if matches!(hit, SelectionHit::Handle(_)) {
             self.editor.commit_text_draft(scale);
+            self.show_locked_hint = false;
             self.adjusting_selection = self.selection.begin_pointer_down(virtual_pt, hr);
             return OverlayResponse::Repaint;
         }
 
         if hit == SelectionHit::InsideBody {
+            self.show_locked_hint = false;
             if self.editor.active_tool().is_some() {
                 self.editor.begin_pointer(virtual_pt, scale);
                 return OverlayResponse::Repaint;
@@ -800,6 +1081,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
 
     fn on_left_up(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse {
         self.cursor_virtual = virtual_pt;
+        self.space_panning = false;
 
         if self.toolbar.contains_point(virtual_pt) {
             if let Some(act) = self.toolbar.hit_test(virtual_pt) {
@@ -817,9 +1099,14 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         if self.adjusting_selection
             || matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. })
         {
+            let was_dragging_new = matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. });
             self.selection.end_pointer_up(virtual_pt);
             self.adjusting_selection = false;
             self.cached_mosaic_preview = None;
+
+            if was_dragging_new && self.selection.phase() == SelectionPhase::Locked {
+                self.show_locked_hint = true;
+            }
 
             // 快速截图模式：选定区域锁定瞬间直接复制并退出，便于立即按贴图热键原位贴图
             if self.mode == CaptureMode::Quick
@@ -863,6 +1150,8 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         if self.selection.phase() == SelectionPhase::Locked {
             self.editor.clear();
             self.cached_mosaic_preview = None;
+            self.space_panning = false;
+            self.show_locked_hint = true;
             self.selection.reset_to_hover();
             self.refresh_hover_candidates();
             return OverlayResponse::Repaint;
@@ -915,13 +1204,39 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             VK_S if mods.ctrl && self.selection.phase() == SelectionPhase::Locked => {
                 self.finish_and_save_png()
             }
-            VK_C if !mods.ctrl && self.selection.phase() != SelectionPhase::Locked => {
+            VK_SPACE if matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. }) => {
+                if !self.space_panning {
+                    self.space_panning = true;
+                    return OverlayResponse::Repaint;
+                }
+                OverlayResponse::None
+            }
+            VK_SHIFT
+                if self.selection.phase() != SelectionPhase::Locked
+                    || self.selection.is_resizing() =>
+            {
+                if !self.shift_held {
+                    self.shift_held = true;
+                    self.color_format_rgb = !self.color_format_rgb;
+                    self.copied_hex_toast = None;
+                    return OverlayResponse::Repaint;
+                }
+                OverlayResponse::None
+            }
+            VK_C if !mods.ctrl
+                && (self.selection.phase() != SelectionPhase::Locked
+                    || self.selection.is_resizing()) =>
+            {
                 if let Some(rgb) = self.frozen.pixel_at_virtual(self.cursor_virtual) {
-                    let hex = rgb.to_hex();
-                    if write_text_to_clipboard(None, &hex).is_ok() {
+                    let val = if self.color_format_rgb {
+                        format!("rgb({})", rgb.to_rgb_label())
+                    } else {
+                        rgb.to_hex()
+                    };
+                    if write_text_to_clipboard(None, &val).is_ok() {
                         let loc_rc = self.pin_manager.borrow().locale();
                         let loc = loc_rc.borrow();
-                        self.copied_hex_toast = Some(loc.fmt1(TextKey::OverlayCopiedHex, &hex));
+                        self.copied_hex_toast = Some(loc.fmt1(TextKey::OverlayCopiedHex, &val));
                     }
                 }
                 OverlayResponse::Repaint
@@ -929,6 +1244,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN
                 if self.selection.phase() == SelectionPhase::Locked =>
             {
+                self.show_locked_hint = false;
                 let (dx, dy) = match vk {
                     VK_LEFT => (-1, 0),
                     VK_RIGHT => (1, 0),
@@ -949,6 +1265,17 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             }
             _ => OverlayResponse::None,
         }
+    }
+
+    fn on_key_up(&mut self, vk: u32, _mods: KeyModifiers) -> OverlayResponse {
+        if vk == VK_SHIFT {
+            self.shift_held = false;
+        }
+        if vk == VK_SPACE && self.space_panning {
+            self.space_panning = false;
+            return OverlayResponse::Repaint;
+        }
+        OverlayResponse::None
     }
 
     fn on_char(&mut self, ch: char) -> OverlayResponse {

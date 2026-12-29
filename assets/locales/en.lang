@@ -110,5 +110,6 @@ tool.cancel = Cancel (Esc)
 tool.finish = Copy & Done (Enter)
 tool.finish_pin = Done
 overlay.tip_quick = Quick: release to copy
-overlay.tip_normal = Press C to copy HEX
+overlay.tip_normal = C copy · Shift HEX/RGB
+overlay.hint_locked = Double-click to copy · {0} to pin · Right-click to reselect
 overlay.copied_hex = Copied {0}

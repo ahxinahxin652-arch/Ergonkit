@@ -22,16 +22,38 @@ pub fn paint_annotation_toolbar(
     tooltip_text: Option<&str>,
 ) {
     let s = layout.scale;
-    let bg_dark = ColorRgba::from_rgb_u8(26, 28, 34, 0.96);
-    let border_col = ColorRgba::from_rgb_u8(255, 255, 255, 0.16);
+    let bg_dark = ColorRgba::from_rgb_u8(24, 26, 32, 0.96);
+    let outer_shadow = ColorRgba::from_rgb_u8(0, 0, 0, 0.50);
+    let border_col = ColorRgba::from_rgb_u8(255, 255, 255, 0.18);
+    let top_highlight = ColorRgba::from_rgb_u8(255, 255, 255, 0.24);
 
-    // 1. 主工具栏胶囊底座
+    // 1. 主工具栏胶囊底座（双层立体描边：外暗边防白底融边 + 内微亮边 + 顶部细微逆光）
     canvas.fill_rounded_rect(layout.main_bar_local, 7.0 * s, bg_dark);
+    canvas.stroke_rounded_rect(
+        layout.main_bar_local.inset(-0.6 * s, -0.6 * s),
+        7.4 * s,
+        outer_shadow,
+        1.0 * s,
+    );
     canvas.stroke_rounded_rect(layout.main_bar_local, 7.0 * s, border_col, 1.0 * s);
+    canvas.draw_line(
+        layout.main_bar_local.left + 7.0 * s,
+        layout.main_bar_local.top + 0.8 * s,
+        layout.main_bar_local.right - 7.0 * s,
+        layout.main_bar_local.top + 0.8 * s,
+        top_highlight,
+        1.0 * s,
+    );
 
     // 2. 子调色/粗细栏胶囊底座（仅激活标注工具时存在）
     if let Some(sub_rect) = layout.sub_bar_local {
         canvas.fill_rounded_rect(sub_rect, 6.0 * s, bg_dark);
+        canvas.stroke_rounded_rect(
+            sub_rect.inset(-0.6 * s, -0.6 * s),
+            6.4 * s,
+            outer_shadow,
+            1.0 * s,
+        );
         canvas.stroke_rounded_rect(sub_rect, 6.0 * s, border_col, 1.0 * s);
     }
 

@@ -30,12 +30,17 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMWA_BORDER_COLOR,
+    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, RedrawWindow, PAINTSTRUCT, RDW_INVALIDATE, RDW_NOERASE,
     RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL,
 };
@@ -44,15 +49,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, GetWindowLongW, KillTimer, LoadCursorW, PostMessageW,
     RegisterClassExW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
-    GWL_EXSTYLE, GWLP_USERDATA, IDC_SIZEALL, LWA_ALPHA, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use super::overlay_host::{read_current_key_modifiers, KeyModifiers, OverlayCursor};
 use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
@@ -269,17 +275,18 @@ impl PinRenderContext<'_> {
                 self.rt.SetTransform(&identity);
             }
 
-            // 3. 可选双层细轮廓线（按真实逻辑边界偏移绘制，离屏边自动硬件裁切，绝不在屏幕边缘画出伪边框）
+            // 3. Snipaste 风格玻璃逆光边缘（按真实逻辑边界绘制，离屏边自动硬件裁切，复用单画刷严格 +0 KB 内存）
             if show_border {
                 let bx0 = -off_x;
                 let by0 = -off_y;
                 let bx1 = bx0 + logical_w;
                 let by1 = by0 + logical_h;
+                // 外层 1px 低透明暗底（在白色文档/浅色界面上防融边）
                 self.brush.SetColor(&D2D1_COLOR_F {
-                    r: 0.08,
-                    g: 0.09,
-                    b: 0.11,
-                    a: 0.85,
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.45,
                 });
                 self.rt.DrawRectangle(
                     &D2D_RECT_F {
@@ -292,24 +299,72 @@ impl PinRenderContext<'_> {
                     1.0,
                     None,
                 );
-                let inner_alpha = if toolbar_visible { 0.98 } else { 0.82 };
-                self.brush.SetColor(&D2D1_COLOR_F {
-                    r: 0.30,
-                    g: 0.78,
-                    b: 1.0,
-                    a: inner_alpha,
-                });
-                self.rt.DrawRectangle(
-                    &D2D_RECT_F {
-                        left: bx0 + 1.5,
-                        top: by0 + 1.5,
-                        right: (bx1 - 1.5).max(bx0 + 1.5),
-                        bottom: (by1 - 1.5).max(by0 + 1.5),
-                    },
-                    self.brush,
-                    1.0,
-                    None,
-                );
+                let in_l = bx0 + 1.5;
+                let in_t = by0 + 1.5;
+                let in_r = (bx1 - 1.5).max(in_l);
+                let in_b = (by1 - 1.5).max(in_t);
+                if toolbar_visible {
+                    // 工具栏编辑态：天蓝高亮内边清晰提示当前处于标注模式
+                    self.brush.SetColor(&D2D1_COLOR_F {
+                        r: 0.30,
+                        g: 0.76,
+                        b: 1.0,
+                        a: 0.88,
+                    });
+                    self.rt.DrawRectangle(
+                        &D2D_RECT_F {
+                            left: in_l,
+                            top: in_t,
+                            right: in_r,
+                            bottom: in_b,
+                        },
+                        self.brush,
+                        1.0,
+                        None,
+                    );
+                } else {
+                    // 常规浏览态：顶/左微亮 + 底/右柔和的双阶玻璃逆光边缘（暗底通透立体、绝不抢图像主体）
+                    self.brush.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.62,
+                    });
+                    self.rt.DrawLine(
+                        Vector2::new(in_l - 0.5, in_t),
+                        Vector2::new(in_r + 0.5, in_t),
+                        self.brush,
+                        1.0,
+                        None,
+                    );
+                    self.rt.DrawLine(
+                        Vector2::new(in_l, in_t + 0.5),
+                        Vector2::new(in_l, in_b + 0.5),
+                        self.brush,
+                        1.0,
+                        None,
+                    );
+                    self.brush.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.30,
+                    });
+                    self.rt.DrawLine(
+                        Vector2::new(in_l + 0.5, in_b),
+                        Vector2::new(in_r + 0.5, in_b),
+                        self.brush,
+                        1.0,
+                        None,
+                    );
+                    self.rt.DrawLine(
+                        Vector2::new(in_r, in_t + 0.5),
+                        Vector2::new(in_r, in_b - 0.5),
+                        self.brush,
+                        1.0,
+                        None,
+                    );
+                }
             }
 
             // 4. 可视区左上角缩放比例纯百分比 HUD（放大超屏时亦始终清晰可见，不写入复制/保存导出图）
@@ -401,6 +456,8 @@ pub trait PinWindowDelegate {
     fn on_left_down(&mut self, client_pt: PhysicalPoint, screen_pt: PhysicalPoint) -> PinResponse;
     fn on_left_up(&mut self, client_pt: PhysicalPoint, screen_pt: PhysicalPoint) -> PinResponse;
     fn on_left_double_click(&mut self, client_pt: PhysicalPoint) -> PinResponse;
+    /// 鼠标中键按下（用于一键重置缩放率至 100%）
+    fn on_middle_down(&mut self) -> PinResponse;
     /// 返回 `(响应, 是否弹出四分区原生右键菜单及菜单快照)`
     fn on_right_up(&mut self) -> (PinResponse, Option<PinMenuState>);
     fn on_menu_command(&mut self, cmd: PinMenuCommand) -> PinResponse;
@@ -706,14 +763,14 @@ pub fn create_pin_window(
     let hinstance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| ErgonError::platform("GetModuleHandleW", Some(e.code().0 as u32), e.message()))?;
 
-    // SAFETY: 加载四向移动光标直观提示可拖拽
-    let move_cursor = unsafe { LoadCursorW(None, IDC_SIZEALL) }.unwrap_or_default();
+    // SAFETY: 加载标准箭头指针，与 Snipaste 一致呈现轻量自然交互感
+    let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_DBLCLKS,
         lpfnWndProc: Some(pin_wnd_proc),
         hInstance: hinstance.into(),
-        hCursor: move_cursor,
+        hCursor: arrow_cursor,
         lpszClassName: as_pcwstr(&class_name),
         ..Default::default()
     };
@@ -738,7 +795,7 @@ pub fn create_pin_window(
         base_bitmap: None,
         mosaic_bitmap: None,
         text_formats: TextFormatCache::new(),
-        current_cursor: OverlayCursor::SizeAll,
+        current_cursor: OverlayCursor::Arrow,
         locale,
         delegate,
     });
@@ -751,13 +808,13 @@ pub fn create_pin_window(
     };
 
     let wtitle = to_wide_null("ErgonkitPin");
-    // SAFETY: 创建无边框置顶工具窗（100% 不透明不挂载 WS_EX_LAYERED，减少 DWM 分层重定向开销）
+    // SAFETY: 创建无边框置顶工具窗；配合 WS_THICKFRAME + WM_NCCALCSIZE(0) + DWM 阴影由系统 GPU 合成（进程内存 +0 KB）
     let created = unsafe {
         CreateWindowExW(
             ex_style,
             as_pcwstr(&class_name),
             as_pcwstr(&wtitle),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP | WS_THICKFRAME | WS_VISIBLE,
             origin.x,
             origin.y,
             sz.width as i32,
@@ -786,8 +843,9 @@ pub fn create_pin_window(
 
     let handle = PinWindowHandle { id: pin_id, hwnd };
     let init_res: ErgonResult<()> = (|| {
-        // SAFETY: 初始化硬件优先 Direct2D 目标并同步半透明属性
+        // SAFETY: 启用系统原生 DWM 四周柔和阴影（零进程内存增量）、初始化硬件优先 Direct2D 目标并同步半透明属性
         unsafe {
+            enable_dwm_native_shadow(hwnd);
             if initial_opacity < 100 {
                 let alpha = ((u32::from(initial_opacity) * 255 + 50) / 100).clamp(51, 255) as u8;
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
@@ -860,6 +918,8 @@ unsafe extern "system" fn pin_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR => {
             // SAFETY: 按当前是否处于标注绘制态动态切换系统标准指针
             unsafe {
@@ -953,6 +1013,11 @@ unsafe extern "system" fn pin_wnd_proc(
         WM_LBUTTONDBLCLK => {
             let client = lparam_to_client(lparam);
             let resp = state.delegate.on_left_double_click(client);
+            apply_pin_response(hwnd, resp);
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let resp = state.delegate.on_middle_down();
             apply_pin_response(hwnd, resp);
             LRESULT(0)
         }
@@ -1081,6 +1146,52 @@ fn lparam_to_client(lparam: LPARAM) -> PhysicalPoint {
         i32::from((lparam.0 & 0xFFFF) as i16),
         i32::from(((lparam.0 >> 16) & 0xFFFF) as i16),
     )
+}
+
+/// 为无边框贴图启用 Win10/Win11 原生 DWM 四周柔和阴影（由 dwm.exe GPU 合成，进程工作集增量 ≈ 0 KB）
+unsafe fn enable_dwm_native_shadow(hwnd: HWND) {
+    let policy = DWMNCRP_ENABLED;
+    // SAFETY: 声明由系统 DWM 渲染非客户区柔和阴影；调用失败在旧环境安全忽略
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&raw const policy).cast::<c_void>(),
+            size_of::<windows::Win32::Graphics::Dwm::DWMNCRENDERINGPOLICY>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: 1,
+            cxRightWidth: 1,
+            cyTopHeight: 1,
+            cyBottomHeight: 1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        // Win11 专属：保持直角不裁切贴图像素，并屏蔽系统默认 1px 彩边让 D2D 逆光边缘独立呈现（Win10 自动忽略）
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast::<c_void>(),
+            size_of::<windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let border_none: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_none).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 fn apply_pin_response(hwnd: HWND, resp: PinResponse) {

@@ -5,7 +5,7 @@
 //! @author Ahxin
 //! @date 2026-12-29
 
-use ergonkit_core::common::{LocaleCatalog, MonitorInfo, PhysicalPoint, PhysicalRect};
+use ergonkit_core::common::{HotkeySpec, LocaleCatalog, MonitorInfo, PhysicalPoint, PhysicalRect};
 use ergonkit_core::screenshot::{AnnotationEditor, ToolbarAction, ToolbarLayout, ToolbarMode};
 use ergonkit_platform::win32::OverlayCanvas;
 use ergonkit_ui::widgets::paint_annotation_toolbar;
@@ -51,13 +51,18 @@ impl AnnotationToolbar {
         self.layout.as_ref().and_then(|l| l.hit_test_virtual(pt))
     }
 
+    /// 获取最近一次计算后的工具栏总虚拟包围盒（供底部微提示条自动避让防重叠）
+    pub fn bounds_virtual(&self) -> Option<PhysicalRect> {
+        self.layout.as_ref().map(|l| l.bounds_virtual)
+    }
+
     /// 清空隐藏态下的布局缓存
     pub fn clear_layout(&mut self) {
         self.layout = None;
         self.hovered = None;
     }
 
-    /// 计算防出屏布局并通过共享 `paint_annotation_toolbar` 渲染纯图标工具栏与多语言悬浮说明
+    /// 计算防出屏布局并通过共享 `paint_annotation_toolbar` 渲染纯图标工具栏与多语言悬浮说明（含贴图快捷键）
     pub fn paint(
         &mut self,
         canvas: &mut OverlayCanvas<'_>,
@@ -65,6 +70,7 @@ impl AnnotationToolbar {
         monitors: &[MonitorInfo],
         editor: &AnnotationEditor,
         locale: &LocaleCatalog,
+        pin_hotkey: HotkeySpec,
     ) {
         let layout = ToolbarLayout::compute(
             ToolbarMode::Screenshot,
@@ -78,9 +84,19 @@ impl AnnotationToolbar {
         );
         let origin = PhysicalPoint::new(layout.bounds_virtual.left, layout.bounds_virtual.top);
         let hovered = self.hovered;
-        let tooltip_text = hovered
-            .and_then(|act| act.tooltip_key(ToolbarMode::Screenshot))
-            .map(|k| locale.get(k));
+        let dynamic_pin_tip = if hovered == Some(ToolbarAction::PinSelection) {
+            ToolbarAction::PinSelection
+                .tooltip_key(ToolbarMode::Screenshot)
+                .map(|k| format!("{} ({})", locale.get(k), pin_hotkey.display_label()))
+        } else {
+            None
+        };
+        let tooltip_text = match dynamic_pin_tip.as_deref() {
+            Some(s) => Some(s),
+            None => hovered
+                .and_then(|act| act.tooltip_key(ToolbarMode::Screenshot))
+                .map(|k| locale.get(k)),
+        };
         canvas.with_offset_canvas2d(origin, |c| {
             paint_annotation_toolbar(c, &layout, hovered, tooltip_text);
         });
