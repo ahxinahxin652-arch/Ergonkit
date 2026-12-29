@@ -37,7 +37,10 @@
 - **绝对禁止引入 Web 引擎**：`ergonkit-ui` 严禁依赖 WebView2、Chromium、CEF 或任何 JS 引擎；所有设置页、截图工具栏与连点迷你条共享同一套轻量 Direct2D 微控件。
 - **句柄与内存泄露自动红线**：每次开关重型窗口（设置页 / 截图遮罩）后，若连续 3 次采样发现 `gdi_objects` 或 `user_objects` 单调净增，自动写入 `[UI] level=ERROR suspected_handle_leak=true`，在开发阶段第一时间暴露资源未释放问题。
 - **配置文件损坏自愈**：若 `config.json` 因外部编辑出现 JSON 语法错误，启动时自动将损坏文件备份为 `config.corrupted_YYYYMMDD_HHMMSS.json`、回退默认配置并记录 `[CONFIG] level=ERROR`，绝不导致程序启动闪退。
-- **绿色便携与标准安装路径兼容**：检测到程序同目录存在 `.portable` 标记或处于开发目录时，配置与 `.logs/` 优先落在程序同级目录；否则默认落在 `%LOCALAPPDATA%\Ergonkit\`（开发期固定输出到仓库 `.logs/` 方便联调）。
+- **绿色便携与模块化本地目录兼容（`crates/ergonkit-platform/src/win32/paths.rs`）**：
+  - 开发期使用仓库根目录 `config.local.json`、`.logs/` 与 `data/pins/`；
+  - 绿色便携包（由 `scripts/package-portable.ps1` 产出 `dist/Ergonkit-vX.Y.Z-win64-portable.zip`）或同目录存在 `.portable`/`config.json`/`data/` 且具备写权限时，全部文件自包含于程序同级目录（`config.json`、`logs/`、`data/pins/`）；
+  - 若装入无写权限目录（如 `Program Files`），通过一次性可写探测自动无缝回退 `%LOCALAPPDATA%\Ergonkit\`，绝不因权限问题闪退。
 
 ## 已确认产品决策
 

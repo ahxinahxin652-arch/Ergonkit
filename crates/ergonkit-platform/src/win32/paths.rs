@@ -1,8 +1,9 @@
-//! 数据目录解析、原子落盘与损坏配置自愈
+//! 数据目录解析、模块化目录初始化、原子落盘与损坏配置自愈
 //!
-//! @description 兼容开发目录、绿色便携目录与 %LOCALAPPDATA%\Ergonkit；采用 tmp + Flush + MoveFileExW 原子写盘，损坏配置自动备份回退
+//! @description 兼容开发目录、绿色便携/安装同级目录（config.json + logs/ + data/pins/）与 %LOCALAPPDATA%\Ergonkit 权限兜底回退；
+//!              采用 tmp + Flush + MoveFileExW 原子写盘，损坏配置自动备份回退
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
 
 use std::env;
 use std::fs::{self, File};
@@ -23,19 +24,20 @@ use crate::diagnostics::AsyncLogger;
 
 /// 运行期核心目录与配置路径集合
 ///
-/// @description 统一管理数据根目录、配置文件路径、日志目录路径与便携运行模式标志
+/// @description 统一管理数据根目录、配置文件路径、日志目录、贴图数据子目录（data/pins）与便携运行模式标志
 /// @author Ahxin
-/// @date 2026-12-28
+/// @date 2026-12-29
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub logs_dir: PathBuf,
+    pub pins_data_dir: PathBuf,
     pub is_portable: bool,
 }
 
 impl AppPaths {
-    /// 自动探测运行环境（开发仓库 / 绿色便携 / 标准安装）并确保目录就绪
+    /// 自动探测运行环境（开发仓库 / 绿色便携可写目录 / 标准安装回退）并确保模块化目录就绪
     pub fn resolve_and_prepare() -> ErgonResult<Self> {
         let exe_path = env::current_exe()
             .map_err(|e| ErgonError::Io(format!("无法获取当前可执行文件路径: {e}")))?;
@@ -50,34 +52,42 @@ impl AppPaths {
                 data_dir: repo_root.clone(),
                 config_path: repo_root.join("config.local.json"),
                 logs_dir: repo_root.join(".logs"),
+                pins_data_dir: repo_root.join("data").join("pins"),
                 is_portable: true,
             };
             paths.ensure_dirs()?;
             return Ok(paths);
         }
 
-        // 2. 绿色便携模式识别（程序同目录存在 .portable 或已有 config.json）
+        // 2. 绿色便携/同级安装模式识别（同级存在 .portable、config.json 或 data/ 目录且具备写入权限）
         let portable_marker = exe_dir.join(".portable");
         let sibling_config = exe_dir.join("config.json");
-        if portable_marker.exists() || sibling_config.exists() {
+        let sibling_data = exe_dir.join("data");
+        if (portable_marker.exists() || sibling_config.exists() || sibling_data.is_dir())
+            && is_dir_writable(&exe_dir)
+        {
+            let logs_dir = resolve_logs_subdir(&exe_dir);
             let paths = Self {
                 data_dir: exe_dir.clone(),
                 config_path: sibling_config,
-                logs_dir: exe_dir.join(".logs"),
+                logs_dir,
+                pins_data_dir: exe_dir.join("data").join("pins"),
                 is_portable: true,
             };
             paths.ensure_dirs()?;
             return Ok(paths);
         }
 
-        // 3. 标准安装目录（%LOCALAPPDATA%\Ergonkit\），若环境变量缺失则回退程序同级目录
+        // 3. 标准安装/只读目录安全回退（%LOCALAPPDATA%\Ergonkit\），环境变量缺失时回退程序同级目录
         let base_dir = env::var_os("LOCALAPPDATA")
             .map(|v| PathBuf::from(v).join("Ergonkit"))
             .unwrap_or_else(|| exe_dir.clone());
+        let logs_dir = resolve_logs_subdir(&base_dir);
         let paths = Self {
             data_dir: base_dir.clone(),
             config_path: base_dir.join("config.json"),
-            logs_dir: base_dir.join(".logs"),
+            logs_dir,
+            pins_data_dir: base_dir.join("data").join("pins"),
             is_portable: false,
         };
         paths.ensure_dirs()?;
@@ -89,7 +99,33 @@ impl AppPaths {
             .map_err(|e| ErgonError::Io(format!("创建数据目录失败: {e}")))?;
         fs::create_dir_all(&self.logs_dir)
             .map_err(|e| ErgonError::Io(format!("创建日志目录失败: {e}")))?;
+        fs::create_dir_all(&self.pins_data_dir)
+            .map_err(|e| ErgonError::Io(format!("创建贴图数据目录失败: {e}")))?;
         Ok(())
+    }
+}
+
+/// 兼容老版本 `.logs` 目录：若未迁移且已有 `.logs` 则沿用，否则优先使用简洁的 `logs/`
+fn resolve_logs_subdir(root: &Path) -> PathBuf {
+    let modern = root.join("logs");
+    let legacy = root.join(".logs");
+    if modern.is_dir() || !legacy.is_dir() {
+        modern
+    } else {
+        legacy
+    }
+}
+
+/// 通过创建并清理一次性探测文件验证目录在当前用户权限下可写（防 Program Files 只读崩溃）
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(".ergonkit_write_probe.tmp");
+    match File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 

@@ -4,6 +4,34 @@
 
 ---
 
+## v1.1.0（2026-12-29）· 中迭代（贴图丝滑硬件缩放、平滑采样防高亮、四分区右键菜单与便携目录打包）
+### 新增（Added）
+- **贴图左上角固定锚点丝滑缩放动画与纯百分比 HUD（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 新增 `ZoomAnimator` 纯逻辑缓动插值器（对齐 `MotionConfig` ~90 ms 三次缓出、对数 `×1.12` 等比步进与 `100%` 磁吸、单边 `4096 px` / `16 MP` 渲染面积防爆保护），缩放全过程严格锁定左上角锚点不漂移；
+  - 新增左上角纯百分比缩放角标（如 `125%`），停止缩放后停留 `700 ms` 并按 `90 ms` 淡出，随即 `KillTimer` 归零空载 CPU，且绝不污染复制/保存导出图。
+- **贴图四分区二级右键菜单、轮廓边框开关与「关闭暂存 / 销毁释放」双机制（`ergonkit-platform::win32::pin_host` / `tray` / `ergonkit-features::screenshot::pin_manager`）**：
+  - 贴图右键菜单重构为四分区结构：①「复制 / 另存为」；②「工具栏 / 轮廓 / 缩放（33%/50%/100%/200%/当前缩放率/重置）/ 透明度（33%/66%/100%/当前透明度/重置）」；③「关闭 / 销毁」；④「原图像素 `W×H`（二级子菜单展示原始像素、当前显示、屏幕坐标、透明度、轮廓状态、标注数、像素格式与底图内存占用）」，所有二级 `MF_POPUP` 句柄严格移交父 `OwnedMenu` 零泄露；
+  - 新增「轮廓」一键显示/隐藏双层细边框开关；「关闭」（含双击/`Esc`）销毁窗口与渲染目标并将 `ClosedPinSnapshot` 暂存以支持托盘菜单「恢复已关闭的贴图」，「销毁」彻底清空像素与标注永久释放。
+- **模块化本地数据目录底座与绿色便携 ZIP 打包脚本（`ergonkit-platform::win32::paths` / `scripts/package-portable.ps1`）**：
+  - `AppPaths` 正式纳入 `data/pins/` 目录并加入同级目录可写探测（便携/可写安装目录自包含 `config.json` + `logs/` + `data/pins/`，只读目录安全回退 `%LOCALAPPDATA%\Ergonkit`）；
+  - 新增 `scripts/package-portable.ps1` 一键生成包含 `.portable`、`logs/`、`data/pins/` 与说明文档的绿色便携 ZIP 压缩包。
+
+### 优化（Changed）
+- **贴图渲染管线升级硬件优先 Direct2D 与同帧原子刷新，彻底消除缩放卡顿与宽高错拍（`ergonkit-platform::win32::pin_host`）**：
+  - 切换为 `D2D1_RENDER_TARGET_TYPE_DEFAULT`（硬件 GPU 优先，异常环境自动降级软件，并内置设备丢失自愈重建）+ `D2D1_PRESENT_OPTIONS_IMMEDIATELY`；
+  - 采用 `SetWindowPos(SWP_NOMOVE | SWP_NOREDRAW)` + 同步 `RedrawWindow(RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE)` 同帧原子提交，彻底根治缩放“先放宽再放高”撕裂感；
+  - 动态按需管理 `WS_EX_LAYERED`（仅透明度 `< 100%` 时启用，`100%` 自动剥离），消除 DWM 冗余分层重定向大位图开销。
+- **移除贴图鼠标穿透功能与全部冗余代码（全工作区）**：
+  - 彻底清理 `PinTransformState`、`pin_host`、`pin_session`、`pin_manager`、`tray`、`window_host`、`main` 中的鼠标穿透状态与菜单入口。
+- **更新中长期里程碑规划（`.docs/PRD_v1.0.md` / `ergonkit-features::settings`）**：
+  - 调整迭代路线图：全局鼠标手势定档 `v2.0.0`，高精度鼠标连点器定档 `v3.0.0`。
+
+### 修复（Fixed）
+- **修复贴图放大至整数倍/最大倍率时出现 ClearType 彩色像素块高亮问题（`ergonkit-platform::win32::pin_host`）**：
+  - 移除 `scale >= 200 && % 100 == 0` 强制切换 `NEAREST_NEIGHBOR` 的突变逻辑，全程统一 `D2D1_BITMAP_INTERPOLATION_MODE_LINEAR` 平滑滤波采样，消除 ClearType 亚像素彩边炸裂高亮与缩放闪烁。
+
+---
+
 ## v1.0.2（2026-12-29）· 小迭代（快速截图模式、贴图共享图像处理工具栏与截图热键自定义捕获）
 ### 新增（Added）
 - **普通截图 / 快速截图双模式与原位快速贴图衔接（`ergonkit-core::screenshot::CaptureMode` / `ergonkit-features::screenshot::session` / `pin_manager`）**：

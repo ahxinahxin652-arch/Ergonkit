@@ -1,13 +1,12 @@
 //! 无边框置顶桌面贴图（Pin）原生窗口宿主
 //!
-//! @description 为每张桌面贴图创建独立轻量的 WS_POPUP | WS_EX_TOPMOST | WS_EX_LAYERED 无边框窗口，
-//!              支持代理委托（PinWindowDelegate）、Direct2D 缩放矩阵叠加矢量/马赛克标注实时渲染、
-//!              动态光标切换、中英文文字输入转发与右键快捷菜单（含「显示工具栏」切换）
+//! @description 为每张桌面贴图创建独立无边框置顶窗，采用硬件优先 Direct2D（自动降级软件）+ 全程 LINEAR 平滑采样、
+//!              动态按需 WS_EX_LAYERED、左上角锚点原子无撕裂缩放、左上角纯百分比缩放角标、按需 16ms 动画定时器及四分区二级右键菜单
 //! @author Ahxin
 //! @date 2026-12-29
 
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{forget, size_of};
 use std::path::PathBuf;
 
 use ergonkit_core::common::{ErgonError, ErgonResult, PhysicalPoint, PhysicalSize};
@@ -19,82 +18,109 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, RedrawWindow, PAINTSTRUCT, RDW_INVALIDATE, RDW_NOERASE,
+    RDW_UPDATENOW,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GetWindowLongW, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, IDC_SIZEALL,
-    LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    GetCursorPos, GetWindowLongPtrW, GetWindowLongW, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
+    GWL_EXSTYLE, GWLP_USERDATA, IDC_SIZEALL, LWA_ALPHA, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::Matrix3x2;
 
 use super::overlay_host::{read_current_key_modifiers, KeyModifiers, OverlayCursor};
 use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
+use crate::graphics::d2d::TextFormatCache;
 use crate::graphics::{
-    draw_annotation_item_on_rt, prompt_and_save_png, write_image_to_clipboard,
+    draw_annotation_item_on_rt, prompt_and_save_png, write_image_to_clipboard, ColorRgba,
+    FontWeight, TextAlign, TextStyle,
 };
 
-const CMD_PIN_TOGGLE_TOOLBAR: usize = 3100;
+const PIN_ANIM_TIMER_ID: usize = 9101;
+const PIN_ANIM_INTERVAL_MS: u32 = 16;
+
+// 区域 1：复制 / 另存为
 const CMD_PIN_COPY: usize = 3101;
 const CMD_PIN_SAVE: usize = 3102;
-const CMD_PIN_RESET_100: usize = 3103;
-const CMD_PIN_OPACITY_100: usize = 3104;
-const CMD_PIN_OPACITY_80: usize = 3105;
-const CMD_PIN_OPACITY_50: usize = 3106;
-const CMD_PIN_OPACITY_30: usize = 3107;
-const CMD_PIN_CLICK_THROUGH: usize = 3108;
-const CMD_PIN_CLOSE: usize = 3109;
-const CMD_PIN_CLOSE_ALL: usize = 3110;
+// 区域 2：工具栏 / 轮廓 / 缩放 / 透明度
+const CMD_PIN_TOGGLE_TOOLBAR: usize = 3110;
+const CMD_PIN_TOGGLE_BORDER: usize = 3111;
+const CMD_PIN_SCALE_33: usize = 3120;
+const CMD_PIN_SCALE_50: usize = 3121;
+const CMD_PIN_SCALE_100: usize = 3122;
+const CMD_PIN_SCALE_200: usize = 3123;
+const CMD_PIN_SCALE_RESET: usize = 3124;
+const CMD_PIN_OPACITY_33: usize = 3130;
+const CMD_PIN_OPACITY_66: usize = 3131;
+const CMD_PIN_OPACITY_100: usize = 3132;
+const CMD_PIN_OPACITY_RESET: usize = 3133;
+// 区域 3：关闭 / 销毁
+const CMD_PIN_CLOSE: usize = 3140;
+const CMD_PIN_DESTROY: usize = 3141;
 
 /// 贴图窗口消息处理响应
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinResponse {
     None,
     Repaint,
-    ClosePin,
+    /// 销毁当前贴图 HWND（关闭暂存或彻底销毁均由代理在返回前完成状态分流）
+    CloseWindow,
 }
 
-/// 贴图右键菜单命令（纯 Safe 映射）
+/// 贴图四分区右键菜单命令（纯 Safe 映射，已彻底移除鼠标穿透）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinMenuCommand {
-    ToggleToolbar,
     CopyImage,
     SavePng,
-    ResetScale100,
-    SetOpacity(u8),
-    ToggleClickThrough,
+    ToggleToolbar,
+    ToggleBorder,
+    SetScalePercent(u32),
+    ResetScale,
+    SetOpacityPercent(u8),
+    ResetOpacity,
     ClosePin,
-    CloseAllPins,
+    DestroyPin,
 }
 
-/// 贴图右键菜单展示态快照
+/// 贴图四分区右键菜单展示态与图片基本信息快照
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinMenuState {
     pub toolbar_visible: bool,
+    pub show_border: bool,
     pub scale_percent: u32,
     pub opacity_percent: u8,
-    pub click_through: bool,
+    pub base_width: u32,
+    pub base_height: u32,
+    pub current_width: u32,
+    pub current_height: u32,
+    pub origin: PhysicalPoint,
+    pub annotation_count: usize,
+    pub base_memory_bytes: usize,
 }
 
-/// 贴图窗口渲染上下文（封装底图/马赛克位图缓存、缩放矩阵与共享矢量标注渲染）
+/// 贴图窗口渲染上下文（硬件优先 Direct2D + 全程 LINEAR 平滑采样 + 左上角纯百分比 HUD）
 pub struct PinRenderContext<'a> {
     client_w: f32,
     client_h: f32,
@@ -106,25 +132,20 @@ pub struct PinRenderContext<'a> {
     brush: &'a ID2D1SolidColorBrush,
     base_bitmap: &'a ID2D1Bitmap,
     mosaic_bitmap: &'a mut Option<(u64, ID2D1Bitmap)>,
+    text_formats: &'a mut TextFormatCache,
 }
 
 impl PinRenderContext<'_> {
-    /// 绘制当前帧贴图底图（或按版本号缓存的马赛克底图）、按缩放矩阵无损叠加标注与双层细边框
+    /// 绘制贴图底图（全程 LINEAR 硬件平滑采样，杜绝 ClearType 像素高亮网格）、无损矢量标注、可选轮廓边框及左上角纯百分比缩放 HUD
     pub fn draw_frame(
         &mut self,
-        scale_percent: u32,
-        click_through: bool,
+        show_border: bool,
         toolbar_visible: bool,
+        zoom_hud: Option<(u32, f32)>,
         mosaic_override: Option<(u64, &BgraImage)>,
         items: &[AnnotationItem],
         draft: Option<&AnnotationItem>,
     ) {
-        let interp = if scale_percent >= 200 && scale_percent.is_multiple_of(100) {
-            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-        } else {
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
-        };
-
         // 1. 按需维护马赛克底图缓存（无马赛克时立即释放位图内存）
         if let Some((rev, img)) = mosaic_override {
             let need_upload = self
@@ -172,9 +193,16 @@ impl PinRenderContext<'_> {
             bottom: self.client_h,
         };
 
-        // SAFETY: 处于 BeginDraw / EndDraw 之间执行贴图与标注渲染
+        // SAFETY: 处于 BeginDraw / EndDraw 之间执行贴图平滑采样、标注叠加、轮廓与 HUD 绘制
         unsafe {
-            self.rt.DrawBitmap(active_bmp, Some(&dst), 1.0, interp, None);
+            // 全程统一采用 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR，彻底消除整数倍率切换最近邻导致的 ClearType 像素高亮块与闪烁
+            self.rt.DrawBitmap(
+                active_bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
 
             // 2. 通过 2D 缩放矩阵将原图 1:1 像素空间下的所有标注图元无损叠加至当前显示尺寸
             if !items.is_empty() || draft.is_some() {
@@ -221,69 +249,126 @@ impl PinRenderContext<'_> {
                 self.rt.SetTransform(&identity);
             }
 
-            // 3. 外圈深色 1px 描边 + 内圈强调色细边框（编辑态高亮，防纯白/纯黑贴图融进背景）
-            self.brush.SetColor(&D2D1_COLOR_F {
-                r: 0.08,
-                g: 0.09,
-                b: 0.11,
-                a: 0.85,
-            });
-            self.rt.DrawRectangle(
-                &D2D_RECT_F {
-                    left: 0.5,
-                    top: 0.5,
-                    right: (self.client_w - 0.5).max(0.5),
-                    bottom: (self.client_h - 0.5).max(0.5),
-                },
-                self.brush,
-                1.0,
-                None,
-            );
-            let inner_color = if click_through {
-                D2D1_COLOR_F {
-                    r: 0.30,
-                    g: 0.76,
-                    b: 1.0,
-                    a: 0.45,
-                }
-            } else if toolbar_visible {
-                D2D1_COLOR_F {
+            // 3. 可选双层细轮廓线（右键「轮廓」可随时一键开关）
+            if show_border {
+                self.brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.08,
+                    g: 0.09,
+                    b: 0.11,
+                    a: 0.85,
+                });
+                self.rt.DrawRectangle(
+                    &D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: (self.client_w - 0.5).max(0.5),
+                        bottom: (self.client_h - 0.5).max(0.5),
+                    },
+                    self.brush,
+                    1.0,
+                    None,
+                );
+                let inner_alpha = if toolbar_visible { 0.98 } else { 0.82 };
+                self.brush.SetColor(&D2D1_COLOR_F {
                     r: 0.30,
                     g: 0.78,
                     b: 1.0,
-                    a: 0.98,
+                    a: inner_alpha,
+                });
+                self.rt.DrawRectangle(
+                    &D2D_RECT_F {
+                        left: 1.5,
+                        top: 1.5,
+                        right: (self.client_w - 1.5).max(1.5),
+                        bottom: (self.client_h - 1.5).max(1.5),
+                    },
+                    self.brush,
+                    1.0,
+                    None,
+                );
+            }
+
+            // 4. 左上角缩放比例纯百分比 HUD（仅屏幕叠加，不写入复制/保存导出图）
+            if let Some((pct, alpha)) = zoom_hud {
+                if alpha > 0.01 && self.client_w >= 36.0 && self.client_h >= 22.0 {
+                    let compact = self.client_w < 78.0 || self.client_h < 40.0;
+                    let margin = if compact { 4.0 } else { 8.0 };
+                    let pill_w = if compact {
+                        (self.client_w - margin * 2.0).clamp(32.0, 48.0)
+                    } else if pct >= 100 {
+                        54.0
+                    } else {
+                        48.0
+                    };
+                    let pill_h = if compact {
+                        (self.client_h - margin * 2.0).clamp(16.0, 20.0)
+                    } else {
+                        24.0
+                    };
+                    let pill_rect = D2D_RECT_F {
+                        left: margin,
+                        top: margin,
+                        right: (margin + pill_w).min(self.client_w - 2.0),
+                        bottom: (margin + pill_h).min(self.client_h - 2.0),
+                    };
+                    let radius = if compact { 4.0 } else { 5.5 };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: pill_rect,
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+
+                    self.brush.SetColor(&D2D1_COLOR_F {
+                        r: 0.07,
+                        g: 0.08,
+                        b: 0.10,
+                        a: 0.84 * alpha,
+                    });
+                    self.rt.FillRoundedRectangle(&rr, self.brush);
+
+                    self.brush.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.18 * alpha,
+                    });
+                    self.rt.DrawRoundedRectangle(&rr, self.brush, 1.0, None);
+
+                    let label = format!("{pct}%");
+                    let style = TextStyle {
+                        size_dip: if compact { 10.0 } else { 12.0 },
+                        weight: FontWeight::SemiBold,
+                        align: TextAlign::Center,
+                        vcenter: true,
+                        wrap: false,
+                        color: ColorRgba::from_rgb_u8(245, 247, 250, alpha),
+                    };
+                    if let Some(fmt) = self.text_formats.get_or_create(self.dwrite, style) {
+                        let utf16: Vec<u16> = label.encode_utf16().collect();
+                        self.brush.SetColor(&style.color.to_d2d());
+                        self.rt.DrawText(
+                            &utf16,
+                            &fmt,
+                            &pill_rect,
+                            self.brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
                 }
-            } else {
-                D2D1_COLOR_F {
-                    r: 0.30,
-                    g: 0.76,
-                    b: 1.0,
-                    a: 0.80,
-                }
-            };
-            self.brush.SetColor(&inner_color);
-            self.rt.DrawRectangle(
-                &D2D_RECT_F {
-                    left: 1.5,
-                    top: 1.5,
-                    right: (self.client_w - 1.5).max(1.5),
-                    bottom: (self.client_h - 1.5).max(1.5),
-                },
-                self.brush,
-                1.0,
-                None,
-            );
+            }
         }
     }
 }
 
-/// 贴图窗口业务代理接口（完全 Safe，由 `ergonkit-features::screenshot::PinSession` 实现）
+/// 贴图窗口业务代理接口（完全 Safe，由 `ergonkit-features::screenshot::pin_session` 实现）
 pub trait PinWindowDelegate {
-    /// 只读访问原始底图供宿主创建初始 Direct2D 位图（零克隆）
+    /// 只读访问原始底图供宿主创建初始/设备重建后的 Direct2D 位图（零克隆）
     fn with_base_image(&self, f: &mut dyn FnMut(&BgraImage));
-    fn initial_geometry(&self) -> (PhysicalPoint, PhysicalSize);
+    fn initial_geometry(&self) -> (PhysicalPoint, PhysicalSize, u8);
     fn on_attached(&mut self, handle: PinWindowHandle);
     fn on_paint(&mut self, ctx: &mut PinRenderContext<'_>);
+    fn on_timer(&mut self) -> PinResponse;
     fn on_mouse_move(
         &mut self,
         client_pt: PhysicalPoint,
@@ -292,19 +377,12 @@ pub trait PinWindowDelegate {
     fn on_left_down(&mut self, client_pt: PhysicalPoint, screen_pt: PhysicalPoint) -> PinResponse;
     fn on_left_up(&mut self, client_pt: PhysicalPoint, screen_pt: PhysicalPoint) -> PinResponse;
     fn on_left_double_click(&mut self, client_pt: PhysicalPoint) -> PinResponse;
-    /// 返回 `(响应, 是否弹出原生右键菜单及菜单勾选快照)`
+    /// 返回 `(响应, 是否弹出四分区原生右键菜单及菜单快照)`
     fn on_right_up(&mut self) -> (PinResponse, Option<PinMenuState>);
     fn on_menu_command(&mut self, cmd: PinMenuCommand) -> PinResponse;
-    fn on_mouse_wheel(
-        &mut self,
-        steps: i32,
-        ctrl_down: bool,
-        screen_pt: PhysicalPoint,
-    ) -> PinResponse;
+    fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool) -> PinResponse;
     fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> PinResponse;
     fn on_char(&mut self, ch: char) -> PinResponse;
-    /// 外部请求（如托盘一键解除全部穿透）同步变更鼠标穿透状态
-    fn on_external_click_through_changed(&mut self, enabled: bool);
     fn on_destroyed(&mut self);
 }
 
@@ -321,20 +399,25 @@ impl PinWindowHandle {
         self.hwnd.0 as isize
     }
 
-    /// 同步移动并缩放贴图窗口
-    pub fn set_geometry(self, origin: PhysicalPoint, size: PhysicalSize) {
-        // SAFETY: 同步调整无边框贴图窗位置与物理尺寸
+    /// 锁定左上角锚点并同帧原子更新尺寸与重绘（根治「先放宽再放高」异步撕裂感）
+    pub fn set_size_top_left_atomic(self, size: PhysicalSize) {
+        // SAFETY: SWP_NOMOVE 锁定左上角纹丝不动，SWP_NOREDRAW + 紧随 RedrawWindow(RDW_UPDATENOW) 同帧原子提交
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
-                origin.x,
-                origin.y,
+                0,
+                0,
                 size.width as i32,
                 size.height as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
             );
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+            );
         }
     }
 
@@ -354,46 +437,54 @@ impl PinWindowHandle {
         }
     }
 
-    /// 硬件分层窗口 Alpha 调节（零重绘开销）
-    pub fn set_opacity_alpha(self, alpha: u8) {
-        // SAFETY: 更新 WS_EX_LAYERED 全局 Alpha
-        unsafe {
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
-        }
-    }
-
-    /// 动态开启或解除该贴图的鼠标穿透（`WS_EX_TRANSPARENT`）
-    pub fn set_click_through(self, enabled: bool) {
-        // SAFETY: 修改扩展样式并通知窗口管理器刷新命中策略
+    /// 动态按需挂载或剥离 `WS_EX_LAYERED` 并设置不透明度（100% 不透明时不保留冗余 DWM 分层重定向位图）
+    pub fn set_opacity(self, opacity_percent: u8, alpha: u8) {
+        // SAFETY: 根据是否半透明动态管理 WS_EX_LAYERED 与 LWA_ALPHA
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            let next = if enabled {
-                cur | WS_EX_TRANSPARENT.0
-            } else {
-                cur & !WS_EX_TRANSPARENT.0
-            };
-            let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let has_layered = (cur & WS_EX_LAYERED.0) != 0;
+            if opacity_percent < 100 {
+                if !has_layered {
+                    let _ = SetWindowLongW(
+                        self.hwnd,
+                        GWL_EXSTYLE,
+                        (cur | WS_EX_LAYERED.0) as i32,
+                    );
+                }
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            } else if has_layered {
+                let _ = SetWindowLongW(
+                    self.hwnd,
+                    GWL_EXSTYLE,
+                    (cur & !WS_EX_LAYERED.0) as i32,
+                );
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                let _ = RedrawWindow(
+                    Some(self.hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+                );
+            }
         }
     }
 
-    /// 外部强制设置鼠标穿透并同步通知代理收起关联工具栏
-    pub fn set_click_through_and_notify(self, enabled: bool) {
-        self.set_click_through(enabled);
-        // SAFETY: 主线程读取窗口关联状态并通知代理同步状态
+    /// 按需启停 16ms 缩放动画与左上角 HUD 淡出定时器（静止态立即 KillTimer 确保 0% CPU）
+    pub fn set_animation_timer(self, enabled: bool) {
+        // SAFETY: 定时器绑定至当前存活窗口，WM_DESTROY 自动清理
         unsafe {
-            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut PinWindowInner;
-            if !ptr.is_null() {
-                (*ptr).delegate.on_external_click_through_changed(enabled);
+            if enabled {
+                let _ = SetTimer(Some(self.hwnd), PIN_ANIM_TIMER_ID, PIN_ANIM_INTERVAL_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), PIN_ANIM_TIMER_ID);
             }
         }
     }
@@ -446,11 +537,100 @@ struct PinWindowInner {
     brush: Option<ID2D1SolidColorBrush>,
     base_bitmap: Option<ID2D1Bitmap>,
     mosaic_bitmap: Option<(u64, ID2D1Bitmap)>,
+    text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
     delegate: Box<dyn PinWindowDelegate>,
 }
 
-/// 创建无边框置顶桌面悬浮贴图窗口（代理驱动，零业务耦合）
+impl PinWindowInner {
+    /// 创建或重建硬件优先 Direct2D 渲染目标并上传底图（兼顾设备丢失 D2DERR_RECREATE_TARGET 自愈）
+    fn init_render_resources(&mut self, hwnd: HWND, pixel_w: u32, pixel_h: u32) -> ErgonResult<()> {
+        // SAFETY: 在主 UI 线程创建单线程 Direct2D/DirectWrite 与硬件优先渲染目标
+        unsafe {
+            let factory: ID2D1Factory = match self.d2d_factory.clone() {
+                Some(f) => f,
+                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| ErgonError::Graphics(format!("Pin D2D 工厂失败: {e}")))?,
+            };
+            let dwrite: IDWriteFactory = match self.dwrite.clone() {
+                Some(dw) => dw,
+                None => DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                    .map_err(|e| ErgonError::Graphics(format!("Pin DirectWrite 失败: {e}")))?,
+            };
+
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: Default::default(),
+                minLevel: Default::default(),
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: pixel_w.max(1),
+                    height: pixel_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            };
+            let rt = factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+                .map_err(|e| ErgonError::Graphics(format!("Pin RenderTarget 失败: {e}")))?;
+
+            let brush = rt
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.30,
+                        g: 0.78,
+                        b: 1.0,
+                        a: 0.9,
+                    },
+                    None,
+                )
+                .map_err(|e| ErgonError::Graphics(format!("Pin Brush 失败: {e}")))?;
+
+            let bmp_props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let mut bmp_res: Option<ErgonResult<ID2D1Bitmap>> = None;
+            self.delegate.with_base_image(&mut |img| {
+                bmp_res = Some(
+                    rt.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: img.width,
+                            height: img.height,
+                        },
+                        Some(img.pixels.as_ptr().cast::<c_void>()),
+                        img.stride(),
+                        &bmp_props,
+                    )
+                    .map_err(|e| ErgonError::Graphics(format!("Pin Bitmap 失败: {e}"))),
+                );
+            });
+            let bmp =
+                bmp_res.ok_or_else(|| ErgonError::Graphics(String::from("Pin 底图未提供")))??;
+
+            self.d2d_factory = Some(factory);
+            self.dwrite = Some(dwrite);
+            self.rt = Some(rt);
+            self.brush = Some(brush);
+            self.base_bitmap = Some(bmp);
+            self.mosaic_bitmap = None;
+        }
+        Ok(())
+    }
+}
+
+/// 创建无边框置顶桌面悬浮贴图窗口（默认不挂冗余 WS_EX_LAYERED，仅半透明时按需启用）
 pub fn create_pin_window(
     pin_id: u64,
     delegate: Box<dyn PinWindowDelegate>,
@@ -476,7 +656,7 @@ pub fn create_pin_window(
         let _ = RegisterClassExW(&wc);
     }
 
-    let (origin, sz) = delegate.initial_geometry();
+    let (origin, sz, initial_opacity) = delegate.initial_geometry();
     let mut base_size = (1u32, 1u32);
     delegate.with_base_image(&mut |img| {
         base_size = (img.width, img.height);
@@ -490,16 +670,23 @@ pub fn create_pin_window(
         brush: None,
         base_bitmap: None,
         mosaic_bitmap: None,
+        text_formats: TextFormatCache::new(),
         current_cursor: OverlayCursor::SizeAll,
         delegate,
     });
     let inner_ptr = Box::into_raw(inner);
 
+    let ex_style = if initial_opacity < 100 {
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+    } else {
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+    };
+
     let wtitle = to_wide_null("ErgonkitPin");
-    // SAFETY: 创建无边框置顶分层工具窗（不抢占任务栏图标）
+    // SAFETY: 创建无边框置顶工具窗（100% 不透明不挂载 WS_EX_LAYERED，减少 DWM 分层重定向开销）
     let created = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            ex_style,
             as_pcwstr(&class_name),
             as_pcwstr(&wtitle),
             WS_POPUP | WS_VISIBLE,
@@ -531,83 +718,14 @@ pub fn create_pin_window(
 
     let handle = PinWindowHandle { id: pin_id, hwnd };
     let init_res: ErgonResult<()> = (|| {
-        // SAFETY: 设置初始 100% 不透明度并上传贴图单张位图到轻量软件 Direct2D 目标
+        // SAFETY: 初始化硬件优先 Direct2D 目标并同步半透明属性
         unsafe {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            if initial_opacity < 100 {
+                let alpha = ((u32::from(initial_opacity) * 255 + 50) / 100).clamp(51, 255) as u8;
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            }
             let state = &mut *inner_ptr;
-
-            let factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                    .map_err(|e| ErgonError::Graphics(format!("Pin D2D 工厂失败: {e}")))?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .map_err(|e| ErgonError::Graphics(format!("Pin DirectWrite 失败: {e}")))?;
-
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: Default::default(),
-                minLevel: Default::default(),
-            };
-            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: D2D_SIZE_U {
-                    width: sz.width,
-                    height: sz.height,
-                },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
-            let rt = factory
-                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
-                .map_err(|e| ErgonError::Graphics(format!("Pin RenderTarget 失败: {e}")))?;
-
-            let brush = rt
-                .CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.30,
-                        g: 0.76,
-                        b: 1.0,
-                        a: 0.9,
-                    },
-                    None,
-                )
-                .map_err(|e| ErgonError::Graphics(format!("Pin Brush 失败: {e}")))?;
-
-            let bmp_props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let mut bmp_res: Option<ErgonResult<ID2D1Bitmap>> = None;
-            state.delegate.with_base_image(&mut |img| {
-                bmp_res = Some(
-                    rt.CreateBitmap(
-                        D2D_SIZE_U {
-                            width: img.width,
-                            height: img.height,
-                        },
-                        Some(img.pixels.as_ptr().cast::<c_void>()),
-                        img.stride(),
-                        &bmp_props,
-                    )
-                    .map_err(|e| ErgonError::Graphics(format!("Pin Bitmap 失败: {e}"))),
-                );
-            });
-            let bmp =
-                bmp_res.ok_or_else(|| ErgonError::Graphics(String::from("Pin 底图未提供")))??;
-
-            state.d2d_factory = Some(factory);
-            state.dwrite = Some(dwrite);
-            state.rt = Some(rt);
-            state.brush = Some(brush);
-            state.base_bitmap = Some(bmp);
+            state.init_render_resources(hwnd, sz.width, sz.height)?;
             state.delegate.on_attached(handle);
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -652,8 +770,9 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 先解绑指针、彻底释放贴图位图与渲染器，再通知代理收起关联工具栏并更新管理器活跃表
+        // SAFETY: 停止动画定时器、解绑指针、彻底释放 Direct2D 渲染表面与位图，再通知代理收尾
         unsafe {
+            let _ = KillTimer(Some(hwnd), PIN_ANIM_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
             boxed.mosaic_bitmap = None;
@@ -685,7 +804,7 @@ unsafe extern "system" fn pin_wnd_proc(
             let w = ((lparam.0 & 0xFFFF) as u32).max(1);
             let h = (((lparam.0 >> 16) & 0xFFFF) as u32).max(1);
             if let Some(rt) = state.rt.as_ref() {
-                // SAFETY: 同步调整贴图渲染缓冲尺寸
+                // SAFETY: 同步调整硬件 Direct2D 渲染缓冲尺寸
                 unsafe {
                     let _ = rt.Resize(&D2D_SIZE_U {
                         width: w,
@@ -693,6 +812,11 @@ unsafe extern "system" fn pin_wnd_proc(
                     });
                 }
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PIN_ANIM_TIMER_ID => {
+            let resp = state.delegate.on_timer();
+            apply_pin_response(hwnd, resp);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -772,14 +896,9 @@ unsafe extern "system" fn pin_wnd_proc(
             } else {
                 steps
             };
-            // SAFETY: 检测 Ctrl 状态与当前鼠标屏幕坐标
-            let (ctrl_down, screen) = unsafe {
-                let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
-                let mut cur = POINT::default();
-                let _ = GetCursorPos(&mut cur);
-                (ctrl, PhysicalPoint::new(cur.x, cur.y))
-            };
-            let resp = state.delegate.on_mouse_wheel(step_val, ctrl_down, screen);
+            // SAFETY: 检测 Ctrl 状态（Ctrl+滚轮调透明度，普通滚轮左上角锚点丝滑缩放）
+            let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+            let resp = state.delegate.on_mouse_wheel(step_val, ctrl_down);
             apply_pin_response(hwnd, resp);
             LRESULT(0)
         }
@@ -806,14 +925,17 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            // SAFETY: BeginPaint / EndPaint 配对渲染底图、标注与双层细边框
+            // SAFETY: BeginPaint / EndPaint 配对渲染底图、标注、可选轮廓与左上角缩放比例 HUD
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                let w = (rc.right - rc.left).max(1) as f32;
-                let h = (rc.bottom - rc.top).max(1) as f32;
+                let w_u32 = (rc.right - rc.left).max(1) as u32;
+                let h_u32 = (rc.bottom - rc.top).max(1) as u32;
+                let w = w_u32 as f32;
+                let h = h_u32 as f32;
 
+                let mut need_recreate = false;
                 if let (
                     Some(factory),
                     Some(dwrite),
@@ -840,12 +962,26 @@ unsafe extern "system" fn pin_wnd_proc(
                             brush,
                             base_bitmap,
                             mosaic_bitmap: &mut state.mosaic_bitmap,
+                            text_formats: &mut state.text_formats,
                         };
                         state.delegate.on_paint(&mut ctx);
                     }
-                    let _ = rt.EndDraw(None, None);
+                    if rt.EndDraw(None, None).is_err() {
+                        need_recreate = true;
+                    }
                 }
                 let _ = EndPaint(hwnd, &ps);
+
+                if need_recreate {
+                    // 显卡驱动重置或 RDP 切换导致 D2DERR_RECREATE_TARGET 时自动无感重建渲染目标
+                    state.mosaic_bitmap = None;
+                    state.base_bitmap = None;
+                    state.brush = None;
+                    state.rt = None;
+                    if state.init_render_resources(hwnd, w_u32, h_u32).is_ok() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -879,7 +1015,7 @@ fn apply_pin_response(hwnd: HWND, resp: PinResponse) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
-        PinResponse::ClosePin => {
+        PinResponse::CloseWindow => {
             // SAFETY: 销毁当前贴图窗口
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -890,23 +1026,28 @@ fn apply_pin_response(hwnd: HWND, resp: PinResponse) {
 
 fn decode_pin_menu_command(raw: usize) -> Option<PinMenuCommand> {
     match raw {
-        CMD_PIN_TOGGLE_TOOLBAR => Some(PinMenuCommand::ToggleToolbar),
         CMD_PIN_COPY => Some(PinMenuCommand::CopyImage),
         CMD_PIN_SAVE => Some(PinMenuCommand::SavePng),
-        CMD_PIN_RESET_100 => Some(PinMenuCommand::ResetScale100),
-        CMD_PIN_OPACITY_100 => Some(PinMenuCommand::SetOpacity(100)),
-        CMD_PIN_OPACITY_80 => Some(PinMenuCommand::SetOpacity(80)),
-        CMD_PIN_OPACITY_50 => Some(PinMenuCommand::SetOpacity(50)),
-        CMD_PIN_OPACITY_30 => Some(PinMenuCommand::SetOpacity(30)),
-        CMD_PIN_CLICK_THROUGH => Some(PinMenuCommand::ToggleClickThrough),
+        CMD_PIN_TOGGLE_TOOLBAR => Some(PinMenuCommand::ToggleToolbar),
+        CMD_PIN_TOGGLE_BORDER => Some(PinMenuCommand::ToggleBorder),
+        CMD_PIN_SCALE_33 => Some(PinMenuCommand::SetScalePercent(33)),
+        CMD_PIN_SCALE_50 => Some(PinMenuCommand::SetScalePercent(50)),
+        CMD_PIN_SCALE_100 => Some(PinMenuCommand::SetScalePercent(100)),
+        CMD_PIN_SCALE_200 => Some(PinMenuCommand::SetScalePercent(200)),
+        CMD_PIN_SCALE_RESET => Some(PinMenuCommand::ResetScale),
+        CMD_PIN_OPACITY_33 => Some(PinMenuCommand::SetOpacityPercent(33)),
+        CMD_PIN_OPACITY_66 => Some(PinMenuCommand::SetOpacityPercent(66)),
+        CMD_PIN_OPACITY_100 => Some(PinMenuCommand::SetOpacityPercent(100)),
+        CMD_PIN_OPACITY_RESET => Some(PinMenuCommand::ResetOpacity),
         CMD_PIN_CLOSE => Some(PinMenuCommand::ClosePin),
-        CMD_PIN_CLOSE_ALL => Some(PinMenuCommand::CloseAllPins),
+        CMD_PIN_DESTROY => Some(PinMenuCommand::DestroyPin),
         _ => None,
     }
 }
 
+/// 弹出四分区 + 二级子菜单结构的贴图右键菜单（严格遵守 Win32 子菜单所有权移交规范，零句柄泄露）
 fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
-    // SAFETY: 创建临时右键快捷菜单，由 OwnedMenu 自动销毁
+    // SAFETY: 创建根弹出菜单，由 OwnedMenu 在函数返回时自动递归销毁全部已挂载子菜单
     let Ok(raw_menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
@@ -914,56 +1055,145 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
         return;
     };
 
+    // === 区域 1：复制 / 另存为 ===
+    append_item(&menu, MF_STRING, CMD_PIN_COPY, "复制 (Ctrl+C)");
+    append_item(&menu, MF_STRING, CMD_PIN_SAVE, "另存为... (Ctrl+S)");
+    append_sep(&menu);
+
+    // === 区域 2：工具栏 / 轮廓 / 缩放(二级) / 透明度(二级) ===
     let tb_flag = MF_STRING
         | if state.toolbar_visible {
             MF_CHECKED
         } else {
             MF_UNCHECKED
         };
-    append_item(&menu, tb_flag, CMD_PIN_TOGGLE_TOOLBAR, "显示工具栏");
-    append_sep(&menu);
+    append_item(&menu, tb_flag, CMD_PIN_TOGGLE_TOOLBAR, "工具栏");
 
-    append_item(&menu, MF_STRING, CMD_PIN_COPY, "复制图像 (Ctrl+C)");
-    append_item(&menu, MF_STRING, CMD_PIN_SAVE, "另存为 PNG... (Ctrl+S)");
-    append_sep(&menu);
-
-    let zoom_label = format!("重置 100% 原始尺寸（当前 {}%）", state.scale_percent);
-    append_item(&menu, MF_STRING, CMD_PIN_RESET_100, &zoom_label);
-
-    for (pct, cmd) in [
-        (100u8, CMD_PIN_OPACITY_100),
-        (80, CMD_PIN_OPACITY_80),
-        (50, CMD_PIN_OPACITY_50),
-        (30, CMD_PIN_OPACITY_30),
-    ] {
-        let flag = MF_STRING
-            | if state.opacity_percent == pct {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-        append_item(&menu, flag, cmd, &format!("不透明度 {pct}%"));
-    }
-
-    append_sep(&menu);
-    let ct_flag = MF_STRING
-        | if state.click_through {
+    let border_flag = MF_STRING
+        | if state.show_border {
             MF_CHECKED
         } else {
             MF_UNCHECKED
         };
-    append_item(
-        &menu,
-        ct_flag,
-        CMD_PIN_CLICK_THROUGH,
-        "开启鼠标穿透（可从托盘菜单恢复）",
-    );
+    append_item(&menu, border_flag, CMD_PIN_TOGGLE_BORDER, "轮廓");
+
+    if let Some(zoom_sub) = create_popup_owned() {
+        for (pct, cmd) in [
+            (33u32, CMD_PIN_SCALE_33),
+            (50, CMD_PIN_SCALE_50),
+            (100, CMD_PIN_SCALE_100),
+            (200, CMD_PIN_SCALE_200),
+        ] {
+            let flag = MF_STRING
+                | if state.scale_percent == pct {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            append_item(&zoom_sub, flag, cmd, &format!("{pct}%"));
+        }
+        append_sep(&zoom_sub);
+        append_item(
+            &zoom_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("当前缩放率：{}%", state.scale_percent),
+        );
+        append_item(&zoom_sub, MF_STRING, CMD_PIN_SCALE_RESET, "重置");
+        append_submenu(&menu, zoom_sub, "缩放");
+    }
+
+    if let Some(opacity_sub) = create_popup_owned() {
+        for (pct, cmd) in [
+            (33u8, CMD_PIN_OPACITY_33),
+            (66, CMD_PIN_OPACITY_66),
+            (100, CMD_PIN_OPACITY_100),
+        ] {
+            let flag = MF_STRING
+                | if state.opacity_percent == pct {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            append_item(&opacity_sub, flag, cmd, &format!("{pct}%"));
+        }
+        append_sep(&opacity_sub);
+        append_item(
+            &opacity_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("当前透明度：{}%", state.opacity_percent),
+        );
+        append_item(&opacity_sub, MF_STRING, CMD_PIN_OPACITY_RESET, "重置");
+        append_submenu(&menu, opacity_sub, "透明度");
+    }
+
     append_sep(&menu);
-    append_item(&menu, MF_STRING, CMD_PIN_CLOSE, "关闭贴图 (双击 / Esc)");
-    append_item(&menu, MF_STRING, CMD_PIN_CLOSE_ALL, "关闭全部桌面贴图");
+
+    // === 区域 3：关闭 / 销毁 ===
+    append_item(&menu, MF_STRING, CMD_PIN_CLOSE, "关闭");
+    append_item(&menu, MF_STRING, CMD_PIN_DESTROY, "销毁");
+
+    append_sep(&menu);
+
+    // === 区域 4：当前原图像素（333x111）▶ 二级菜单显示图片基本信息 ===
+    let pixel_title = format!("{}×{}", state.base_width, state.base_height);
+    if let Some(info_sub) = create_popup_owned() {
+        let mem_mb = (state.base_memory_bytes as f64) / (1024.0 * 1024.0);
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("原始像素：{} × {} px", state.base_width, state.base_height),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!(
+                "当前显示：{} × {} px（{}%）",
+                state.current_width, state.current_height, state.scale_percent
+            ),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("屏幕坐标：({}, {})", state.origin.x, state.origin.y),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("不透明度：{}%", state.opacity_percent),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!(
+                "轮廓边框：{}",
+                if state.show_border { "开启" } else { "关闭" }
+            ),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("已绘标注：{} 项", state.annotation_count),
+        );
+        append_item(&info_sub, MF_STRING | MF_GRAYED, 0, "像素格式：32-bit BGRA");
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &format!("底图占用：{mem_mb:.2} MB"),
+        );
+        append_submenu(&menu, info_sub, &pixel_title);
+    }
 
     let mut pt = POINT::default();
-    // SAFETY: 在光标处弹出贴图操作菜单
+    // SAFETY: 在光标处弹出贴图四分区右键菜单
     unsafe {
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
@@ -977,6 +1207,22 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
             None,
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn create_popup_owned() -> Option<OwnedMenu> {
+    // SAFETY: 创建临时二级子菜单并交由 OwnedMenu 守卫，挂载至父菜单成功后移交所有权
+    let raw = unsafe { CreatePopupMenu() }.ok()?;
+    OwnedMenu::new(raw)
+}
+
+fn append_submenu(parent: &OwnedMenu, sub: OwnedMenu, label: &str) {
+    let w = to_wide_null(label);
+    let sub_id = sub.raw().0 as usize;
+    // SAFETY: parent 与 sub 均为有效 HMENU；挂载成功后 Win32 父菜单接管子菜单销毁责任，forget(sub) 避免双重释放
+    let ok = unsafe { AppendMenuW(parent.raw(), MF_POPUP, sub_id, as_pcwstr(&w)) }.is_ok();
+    if ok {
+        forget(sub);
     }
 }
 

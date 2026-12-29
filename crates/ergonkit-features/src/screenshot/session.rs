@@ -151,7 +151,7 @@ impl ScreenshotCoordinator {
         if let Some(ov) = self.active_overlay.borrow().as_ref() {
             ov.close();
         }
-        self.pin_manager.borrow().close_all();
+        self.pin_manager.borrow_mut().destroy_all();
     }
 }
 

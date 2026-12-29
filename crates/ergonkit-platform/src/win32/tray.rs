@@ -47,10 +47,10 @@ pub enum TrayMenuCommand {
     StartScreenshot = 2010,
     /// 从系统剪贴板直接生成桌面贴图
     PinFromClipboard = 2011,
-    /// 一键解除全部贴图的鼠标穿透（防贴图点不到无法关闭）
-    DisableAllPinClickThrough = 2012,
-    /// 一键关闭全部桌面贴图
-    CloseAllPins = 2013,
+    /// 恢复全部已关闭（隐藏暂存）的桌面贴图
+    RestoreClosedPins = 2012,
+    /// 一键销毁全部桌面贴图（含已关闭暂存）
+    DestroyAllPins = 2013,
     /// 立即发起快速截图（选区松手即复制）
     StartQuickScreenshot = 2014,
 }
@@ -65,8 +65,8 @@ impl TrayMenuCommand {
             2005 => Some(Self::ExitApp),
             2010 => Some(Self::StartScreenshot),
             2011 => Some(Self::PinFromClipboard),
-            2012 => Some(Self::DisableAllPinClickThrough),
-            2013 => Some(Self::CloseAllPins),
+            2012 => Some(Self::RestoreClosedPins),
+            2013 => Some(Self::DestroyAllPins),
             2014 => Some(Self::StartQuickScreenshot),
             _ => None,
         }
@@ -84,7 +84,7 @@ pub struct TrayHost {
     added: bool,
     paused: bool,
     active_pins: usize,
-    click_through_pins: usize,
+    closed_pins: usize,
     capture_hotkey_label: String,
     quick_capture_hotkey_label: String,
     pin_hotkey_label: String,
@@ -100,7 +100,7 @@ impl TrayHost {
             added: false,
             paused: initial_paused,
             active_pins: 0,
-            click_through_pins: 0,
+            closed_pins: 0,
             capture_hotkey_label: String::from("F1"),
             quick_capture_hotkey_label: String::from("Shift+F1"),
             pin_hotkey_label: String::from("F3"),
@@ -109,10 +109,10 @@ impl TrayHost {
         Ok(host)
     }
 
-    /// 同步活跃贴图总数与鼠标穿透贴图数（供右键菜单动态展示防锁死恢复入口）
-    pub fn set_pin_counts(&mut self, active_pins: usize, click_through_pins: usize) {
+    /// 同步活跃贴图数与已关闭（可恢复）贴图数
+    pub fn set_pin_counts(&mut self, active_pins: usize, closed_pins: usize) {
         self.active_pins = active_pins;
-        self.click_through_pins = click_through_pins;
+        self.closed_pins = closed_pins;
     }
 
     /// 同步截图相关全局热键显示文案，确保托盘右键菜单实时反映用户最新快捷键设置
@@ -190,20 +190,20 @@ impl TrayHost {
             TrayMenuCommand::PinFromClipboard,
             &format!("剪贴板贴图 ({})", self.pin_hotkey_label),
         );
-        if self.click_through_pins > 0 {
+        if self.closed_pins > 0 {
             append_menu_item(
                 &menu,
                 MF_STRING,
-                TrayMenuCommand::DisableAllPinClickThrough,
-                &format!("解除全部贴图鼠标穿透 ({})", self.click_through_pins),
+                TrayMenuCommand::RestoreClosedPins,
+                &format!("恢复已关闭的贴图 ({})", self.closed_pins),
             );
         }
-        if self.active_pins > 0 {
+        if self.active_pins > 0 || self.closed_pins > 0 {
             append_menu_item(
                 &menu,
                 MF_STRING,
-                TrayMenuCommand::CloseAllPins,
-                &format!("关闭全部桌面贴图 ({})", self.active_pins),
+                TrayMenuCommand::DestroyAllPins,
+                &format!("销毁全部桌面贴图 ({})", self.active_pins + self.closed_pins),
             );
         }
         append_separator(&menu);

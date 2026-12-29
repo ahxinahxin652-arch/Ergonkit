@@ -1,5 +1,7 @@
-# Rust / Cargo build outputs
+# Rust / Cargo build outputs & portable packages
 /target/
+/dist/
+/data/
 **/*.rs.bk
 *.pdb
 

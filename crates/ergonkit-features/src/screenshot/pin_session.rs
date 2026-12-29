@@ -1,7 +1,7 @@
-//! 桌面贴图交互会话与共享浮动图像处理工具栏编排（PinSession）
+//! 桌面贴图交互会话、左上角锚点丝滑缩放动画与共享浮动图像处理工具栏编排（PinSession）
 //!
-//! @description 管理单张桌面贴图的拖拽、滚轮缩放、透明度、鼠标穿透、非破坏性 7 类标注编辑与
-//!              右键触发的独立透明浮动工具栏（严格遵守单线程 RefCell 非重入借用安全与零内存泄露）
+//! @description 管理单张桌面贴图的拖拽、左上角固定锚点对数缓动缩放、纯百分比缩放 HUD、轮廓边框开关、
+//!              动态透明度、非破坏性 7 类标注编辑、关闭暂存/彻底销毁分流与独立透明浮动工具栏
 //! @author Ahxin
 //! @date 2026-12-29
 
@@ -13,7 +13,7 @@ use ergonkit_core::common::{
 };
 use ergonkit_core::screenshot::{
     AnnotationEditor, AnnotationTool, BgraImage, PinTransformState, ToolbarAction, ToolbarLayout,
-    ToolbarMode,
+    ToolbarMode, ZoomAnimator,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -25,7 +25,7 @@ use ergonkit_platform::win32::{
 };
 use ergonkit_ui::widgets::paint_annotation_toolbar;
 
-use super::pin_manager::PinWindowManager;
+use super::pin_manager::{ClosedPinSnapshot, PinWindowManager};
 
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
@@ -39,40 +39,54 @@ struct PinSessionState {
     pin_id: u64,
     base_image: BgraImage,
     transform: PinTransformState,
+    zoom_anim: ZoomAnimator,
+    clock: SystemClock,
+    boot_qpc: i64,
     editor: AnnotationEditor,
     cached_mosaic: Option<(u64, BgraImage)>,
     dragging_window: Option<(PhysicalPoint, PhysicalPoint)>,
     pin_handle: Option<PinWindowHandle>,
     toolbar_handle: Option<FloatingToolbarHandle>,
     toolbar_layout: Option<ToolbarLayout>,
+    stash_on_destroy: bool,
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
 }
 
 impl PinSessionState {
-    fn new(
+    fn from_parts(
         pin_id: u64,
         mut image: BgraImage,
-        origin: PhysicalPoint,
+        transform: PinTransformState,
+        editor: AnnotationEditor,
         mgr: Weak<RefCell<PinWindowManager>>,
         logger: AsyncLogger,
     ) -> Self {
-        // 贴图内部统一以 (0, 0) 为原图局部坐标原点，确保缩放、拖拽与跨屏后标注坐标恒定不变
         image.origin = PhysicalPoint::new(0, 0);
-        let transform = PinTransformState::new(origin, PhysicalSize::new(image.width, image.height));
+        let clock = SystemClock::new();
+        let boot_qpc = clock.qpc_now();
+        let initial_scale = transform.scale();
         Self {
             pin_id,
             base_image: image,
             transform,
-            editor: AnnotationEditor::new(),
+            zoom_anim: ZoomAnimator::new(initial_scale),
+            clock,
+            boot_qpc,
+            editor,
             cached_mosaic: None,
             dragging_window: None,
             pin_handle: None,
             toolbar_handle: None,
             toolbar_layout: None,
+            stash_on_destroy: false,
             mgr,
             logger,
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.elapsed_us(self.boot_qpc, self.clock.qpc_now()) / 1000
     }
 
     fn client_to_image(&self, client_pt: PhysicalPoint) -> PhysicalPoint {
@@ -148,9 +162,26 @@ impl PinSessionState {
             OverlayCursor::SizeAll
         }
     }
+
+    fn build_menu_state(&self) -> PinMenuState {
+        let cur_sz = self.transform.current_size();
+        PinMenuState {
+            toolbar_visible: self.toolbar_handle.is_some(),
+            show_border: self.transform.show_border,
+            scale_percent: self.transform.scale_percent(),
+            opacity_percent: self.transform.opacity_percent,
+            base_width: self.base_image.width,
+            base_height: self.base_image.height,
+            current_width: cur_sz.width,
+            current_height: cur_sz.height,
+            origin: self.transform.origin,
+            annotation_count: self.editor.items().len(),
+            base_memory_bytes: self.base_image.pixels.len(),
+        }
+    }
 }
 
-/// 为指定贴图创建代理驱动的原生窗口会话
+/// 创建一张全新贴图窗口会话
 pub fn spawn_pin_session_window(
     pin_id: u64,
     image: BgraImage,
@@ -158,8 +189,28 @@ pub fn spawn_pin_session_window(
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
 ) -> ErgonResult<PinWindowHandle> {
-    let state = Rc::new(RefCell::new(PinSessionState::new(
-        pin_id, image, origin, mgr, logger,
+    let transform = PinTransformState::new(origin, PhysicalSize::new(image.width, image.height));
+    spawn_pin_session_window_with_state(
+        pin_id,
+        image,
+        transform,
+        AnnotationEditor::new(),
+        mgr,
+        logger,
+    )
+}
+
+/// 从已关闭暂存快照恢复贴图窗口会话（完整还原位置、倍率、透明度、轮廓开关与历史标注）
+pub fn spawn_pin_session_window_with_state(
+    pin_id: u64,
+    image: BgraImage,
+    transform: PinTransformState,
+    editor: AnnotationEditor,
+    mgr: Weak<RefCell<PinWindowManager>>,
+    logger: AsyncLogger,
+) -> ErgonResult<PinWindowHandle> {
+    let state = Rc::new(RefCell::new(PinSessionState::from_parts(
+        pin_id, image, transform, editor, mgr, logger,
     )));
     let controller = Box::new(PinWindowController { state });
     create_pin_window(pin_id, controller)
@@ -170,8 +221,23 @@ struct PinWindowController {
 }
 
 impl PinWindowController {
+    /// 启动左上角锁定锚点平滑缩放动画并唤醒纯百分比 HUD 与 16ms 轻量定时器
+    fn start_zoom_to(&self, raw_target_scale: f64) -> PinResponse {
+        let pin_opt = {
+            let mut s = self.state.borrow_mut();
+            let now = s.now_ms();
+            let target = s.transform.clamp_scale(raw_target_scale);
+            let current = s.transform.scale();
+            s.zoom_anim.animate_to(current, target, now);
+            s.pin_handle
+        };
+        if let Some(pin_h) = pin_opt {
+            pin_h.set_animation_timer(true);
+        }
+        PinResponse::Repaint
+    }
+
     fn open_or_close_toolbar(&mut self) -> PinResponse {
-        // 先检查是否已展开工具栏：展开则直接收起销毁
         let existing_tb = {
             let mut s = self.state.borrow_mut();
             if let Some(tb) = s.toolbar_handle.take() {
@@ -193,12 +259,8 @@ impl PinWindowController {
             return PinResponse::Repaint;
         }
 
-        // 未展开：计算位于贴图下方的防出屏布局并按需创建独立透明浮动工具栏窗口
         let prep = {
             let mut s = self.state.borrow_mut();
-            if s.transform.click_through {
-                return PinResponse::None;
-            }
             let Some(pin_h) = s.pin_handle else {
                 return PinResponse::None;
             };
@@ -253,7 +315,6 @@ impl PinWindowController {
                 None
             }
         };
-        // 必须在释放 RefCell 借用后再调用 set_bounds（内部可能重绘回调 on_paint）
         if let Some((tb, bounds, shape_changed)) = update {
             tb.set_bounds(bounds);
             if shape_changed {
@@ -276,6 +337,42 @@ impl PinWindowController {
             tb.set_bounds(bounds);
             tb.request_repaint();
         }
+    }
+
+    fn close_to_stash(&mut self) -> PinResponse {
+        let (pin_h, tb) = {
+            let mut s = self.state.borrow_mut();
+            s.editor.commit_text_draft(1.0);
+            s.editor.set_active_tool(None);
+            let cur_scale = s.transform.scale();
+            s.zoom_anim.reset_idle(cur_scale);
+            s.stash_on_destroy = true;
+            s.toolbar_layout = None;
+            (s.pin_handle, s.toolbar_handle.take())
+        };
+        if let Some(h) = pin_h {
+            h.set_animation_timer(false);
+        }
+        if let Some(tb_h) = tb {
+            tb_h.close();
+        }
+        PinResponse::CloseWindow
+    }
+
+    fn destroy_permanently(&mut self) -> PinResponse {
+        let (pin_h, tb) = {
+            let mut s = self.state.borrow_mut();
+            s.stash_on_destroy = false;
+            s.toolbar_layout = None;
+            (s.pin_handle, s.toolbar_handle.take())
+        };
+        if let Some(h) = pin_h {
+            h.set_animation_timer(false);
+        }
+        if let Some(tb_h) = tb {
+            tb_h.close();
+        }
+        PinResponse::CloseWindow
     }
 
     fn perform_copy(&self) {
@@ -326,7 +423,6 @@ impl PinWindowController {
             let img = s.build_export_image();
             (pin_h, img, s.pin_id, s.logger.clone())
         };
-        // 模态保存对话框会运行嵌套消息泵，必须确保 RefCell 借用已完全释放
         let (pin_h, img_res, pid, logger) = export;
         let Ok(img) = img_res else {
             return;
@@ -359,9 +455,13 @@ impl PinWindowDelegate for PinWindowController {
         f(&s.base_image);
     }
 
-    fn initial_geometry(&self) -> (PhysicalPoint, PhysicalSize) {
+    fn initial_geometry(&self) -> (PhysicalPoint, PhysicalSize, u8) {
         let s = self.state.borrow();
-        (s.transform.origin, s.transform.current_size())
+        (
+            s.transform.origin,
+            s.transform.current_size(),
+            s.transform.opacity_percent,
+        )
     }
 
     fn on_attached(&mut self, handle: PinWindowHandle) {
@@ -372,18 +472,78 @@ impl PinWindowDelegate for PinWindowController {
         let mut s = self.state.borrow_mut();
         s.refresh_mosaic_cache();
         let draft = s.editor.current_draft_item(1.0);
-        let scale_pct = s.transform.scale_percent;
-        let click_through = s.transform.click_through;
+        let show_border = s.transform.show_border;
         let toolbar_visible = s.toolbar_handle.is_some();
+        let hud_alpha = s.zoom_anim.current_hud_alpha();
+        let zoom_hud = if hud_alpha > 0.01 {
+            Some((s.transform.scale_percent(), hud_alpha))
+        } else {
+            None
+        };
         let mosaic_opt = s.cached_mosaic.as_ref().map(|(rev, img)| (*rev, img));
         ctx.draw_frame(
-            scale_pct,
-            click_through,
+            show_border,
             toolbar_visible,
+            zoom_hud,
             mosaic_opt,
             s.editor.items(),
             draft.as_ref(),
         );
+    }
+
+    fn on_timer(&mut self) -> PinResponse {
+        struct TickWork {
+            pin_h: Option<PinWindowHandle>,
+            resized_to: Option<PhysicalSize>,
+            need_repaint: bool,
+            stop_timer: bool,
+        }
+
+        let work = {
+            let mut s = self.state.borrow_mut();
+            let prev_alpha = s.zoom_anim.current_hud_alpha();
+            let now = s.now_ms();
+            let tick = s.zoom_anim.tick(now);
+
+            let resized_to = if let Some(next_scale) = tick.next_scale {
+                if s.transform.set_scale(next_scale) {
+                    Some(s.transform.current_size())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let alpha_changed = (tick.hud_alpha - prev_alpha).abs() > 0.005;
+            TickWork {
+                pin_h: s.pin_handle,
+                resized_to,
+                need_repaint: alpha_changed || (!tick.keep_timer && prev_alpha > 0.0),
+                stop_timer: !tick.keep_timer,
+            }
+        };
+
+        if work.stop_timer {
+            if let Some(h) = work.pin_h {
+                h.set_animation_timer(false);
+            }
+        }
+
+        if let Some(new_sz) = work.resized_to {
+            if let Some(h) = work.pin_h {
+                // 左上角锚点绝对不动，尺寸变更与画面重绘同帧原子提交
+                h.set_size_top_left_atomic(new_sz);
+            }
+            self.sync_toolbar_after_geometry_change();
+            return PinResponse::None;
+        }
+
+        if work.need_repaint {
+            PinResponse::Repaint
+        } else {
+            PinResponse::None
+        }
     }
 
     fn on_mouse_move(
@@ -497,10 +657,10 @@ impl PinWindowDelegate for PinWindowController {
     fn on_left_double_click(&mut self, _client_pt: PhysicalPoint) -> PinResponse {
         let toolbar_open = self.state.borrow().toolbar_handle.is_some();
         if toolbar_open {
-            // 工具栏展开期间禁止双击误关贴图，防止连点标注时意外丢失编辑成果
             PinResponse::None
         } else {
-            PinResponse::ClosePin
+            // 双击贴图等同右键「关闭」：隐藏并释放渲染表面，可从托盘恢复
+            self.close_to_stash()
         }
     }
 
@@ -508,12 +668,7 @@ impl PinWindowDelegate for PinWindowController {
         let (committed, menu_state) = {
             let mut s = self.state.borrow_mut();
             let committed = s.editor.commit_text_draft(1.0);
-            let menu = PinMenuState {
-                toolbar_visible: s.toolbar_handle.is_some(),
-                scale_percent: s.transform.scale_percent,
-                opacity_percent: s.transform.opacity_percent,
-                click_through: s.transform.click_through,
-            };
+            let menu = s.build_menu_state();
             (committed, menu)
         };
         if committed {
@@ -531,7 +686,6 @@ impl PinWindowDelegate for PinWindowController {
 
     fn on_menu_command(&mut self, cmd: PinMenuCommand) -> PinResponse {
         match cmd {
-            PinMenuCommand::ToggleToolbar => self.open_or_close_toolbar(),
             PinMenuCommand::CopyImage => {
                 self.perform_copy();
                 PinResponse::None
@@ -540,111 +694,89 @@ impl PinWindowDelegate for PinWindowController {
                 self.perform_save_png();
                 PinResponse::None
             }
-            PinMenuCommand::ResetScale100 => {
-                let geom = {
-                    let mut s = self.state.borrow_mut();
-                    if s.transform.reset_scale_100() {
-                        s.pin_handle
-                            .map(|h| (h, s.transform.origin, s.transform.current_size()))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((h, origin, size)) = geom {
-                    h.set_geometry(origin, size);
-                    self.sync_toolbar_after_geometry_change();
-                }
-                PinResponse::None
+            PinMenuCommand::ToggleToolbar => self.open_or_close_toolbar(),
+            PinMenuCommand::ToggleBorder => {
+                self.state.borrow_mut().transform.toggle_border();
+                PinResponse::Repaint
             }
-            PinMenuCommand::SetOpacity(pct) => {
+            PinMenuCommand::SetScalePercent(pct) => self.start_zoom_to(f64::from(pct) / 100.0),
+            PinMenuCommand::ResetScale => self.start_zoom_to(1.0),
+            PinMenuCommand::SetOpacityPercent(pct) => {
                 let upd = {
                     let mut s = self.state.borrow_mut();
                     if s.transform.set_opacity(pct) {
-                        s.pin_handle.map(|h| (h, s.transform.layered_alpha_u8()))
+                        s.pin_handle.map(|h| {
+                            (
+                                h,
+                                s.transform.opacity_percent,
+                                s.transform.layered_alpha_u8(),
+                            )
+                        })
                     } else {
                         None
                     }
                 };
-                if let Some((h, alpha)) = upd {
-                    h.set_opacity_alpha(alpha);
+                if let Some((h, op, alpha)) = upd {
+                    h.set_opacity(op, alpha);
                 }
                 PinResponse::None
             }
-            PinMenuCommand::ToggleClickThrough => {
-                let (pin_h, next, pid, mgr_weak, tb_to_close) = {
+            PinMenuCommand::ResetOpacity => {
+                let upd = {
                     let mut s = self.state.borrow_mut();
-                    let next = !s.transform.click_through;
-                    s.transform.click_through = next;
-                    let tb = if next {
-                        s.editor.commit_text_draft(1.0);
-                        s.editor.set_active_tool(None);
-                        s.toolbar_layout = None;
-                        s.toolbar_handle.take()
+                    if s.transform.set_opacity(100) {
+                        s.pin_handle.map(|h| {
+                            (
+                                h,
+                                s.transform.opacity_percent,
+                                s.transform.layered_alpha_u8(),
+                            )
+                        })
                     } else {
                         None
-                    };
-                    (s.pin_handle, next, s.pin_id, s.mgr.clone(), tb)
+                    }
                 };
-                if let Some(tb) = tb_to_close {
-                    tb.close();
-                }
-                if let Some(h) = pin_h {
-                    h.set_click_through(next);
-                }
-                if let Some(mgr) = mgr_weak.upgrade() {
-                    mgr.borrow_mut().on_pin_click_through_changed(pid, next);
-                }
-                PinResponse::Repaint
-            }
-            PinMenuCommand::ClosePin => PinResponse::ClosePin,
-            PinMenuCommand::CloseAllPins => {
-                let mgr_opt = self.state.borrow().mgr.upgrade();
-                if let Some(mgr) = mgr_opt {
-                    mgr.borrow().close_all();
+                if let Some((h, op, alpha)) = upd {
+                    h.set_opacity(op, alpha);
                 }
                 PinResponse::None
             }
+            PinMenuCommand::ClosePin => self.close_to_stash(),
+            PinMenuCommand::DestroyPin => self.destroy_permanently(),
         }
     }
 
-    fn on_mouse_wheel(
-        &mut self,
-        steps: i32,
-        ctrl_down: bool,
-        screen_pt: PhysicalPoint,
-    ) -> PinResponse {
+    fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool) -> PinResponse {
         if ctrl_down {
             let upd = {
                 let mut s = self.state.borrow_mut();
                 if s.transform.adjust_opacity(steps) {
-                    s.pin_handle.map(|h| (h, s.transform.layered_alpha_u8()))
+                    s.pin_handle.map(|h| {
+                        (
+                            h,
+                            s.transform.opacity_percent,
+                            s.transform.layered_alpha_u8(),
+                        )
+                    })
                 } else {
                     None
                 }
             };
-            if let Some((h, alpha)) = upd {
-                h.set_opacity_alpha(alpha);
+            if let Some((h, op, alpha)) = upd {
+                h.set_opacity(op, alpha);
             }
+            PinResponse::None
         } else {
-            let geom = {
-                let mut s = self.state.borrow_mut();
-                if s.transform.zoom_around(steps, screen_pt) {
-                    s.pin_handle
-                        .map(|h| (h, s.transform.origin, s.transform.current_size()))
-                } else {
-                    None
-                }
+            let next_target = {
+                let s = self.state.borrow();
+                s.transform
+                    .compute_wheel_target(s.zoom_anim.target_scale(), steps)
             };
-            if let Some((h, origin, size)) = geom {
-                h.set_geometry(origin, size);
-                self.sync_toolbar_after_geometry_change();
-            }
+            self.start_zoom_to(next_target)
         }
-        PinResponse::None
     }
 
     fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> PinResponse {
-        // 1. 文字输入态优先拦截
         let text_state = {
             let mut s = self.state.borrow_mut();
             if s.editor.is_text_editing() {
@@ -674,7 +806,6 @@ impl PinWindowDelegate for PinWindowController {
             return resp;
         }
 
-        // 2. 常规快捷键与渐进式 Esc 回退（取消工具 → 收起工具栏 → 关闭贴图）
         match vk {
             VK_ESCAPE => {
                 let step = {
@@ -695,7 +826,7 @@ impl PinWindowDelegate for PinWindowController {
                     self.sync_toolbar_after_editor_change();
                     PinResponse::Repaint
                 } else {
-                    PinResponse::ClosePin
+                    self.close_to_stash()
                 }
             }
             VK_Z if mods.ctrl => {
@@ -736,39 +867,46 @@ impl PinWindowDelegate for PinWindowController {
         }
     }
 
-    fn on_external_click_through_changed(&mut self, enabled: bool) {
-        let tb_to_close = {
-            let mut s = self.state.borrow_mut();
-            s.transform.click_through = enabled;
-            if enabled {
-                s.editor.commit_text_draft(1.0);
-                s.editor.set_active_tool(None);
-                s.toolbar_layout = None;
-                s.toolbar_handle.take()
-            } else {
-                None
-            }
-        };
-        if let Some(tb) = tb_to_close {
-            tb.close();
-        }
-    }
-
     fn on_destroyed(&mut self) {
-        let (pid, tb_to_close, mgr_opt) = {
+        let (pid, tb_to_close, stash_snapshot, mgr_opt) = {
             let mut s = self.state.borrow_mut();
             let tb = s.toolbar_handle.take();
             s.toolbar_layout = None;
             s.cached_mosaic = None;
-            s.base_image.pixels.clear();
-            s.base_image.pixels.shrink_to_fit();
-            (s.pin_id, tb, s.mgr.upgrade())
+
+            let snapshot = if s.stash_on_destroy && !s.base_image.pixels.is_empty() {
+                let img = std::mem::replace(
+                    &mut s.base_image,
+                    BgraImage {
+                        origin: PhysicalPoint::new(0, 0),
+                        width: 0,
+                        height: 0,
+                        pixels: Vec::new(),
+                    },
+                );
+                let editor = std::mem::take(&mut s.editor);
+                Some(ClosedPinSnapshot {
+                    image: img,
+                    transform: s.transform,
+                    editor,
+                })
+            } else {
+                s.base_image.pixels.clear();
+                s.base_image.pixels.shrink_to_fit();
+                None
+            };
+            (s.pin_id, tb, snapshot, s.mgr.upgrade())
         };
+
         if let Some(tb) = tb_to_close {
             tb.close();
         }
         if let Some(mgr) = mgr_opt {
-            mgr.borrow_mut().on_pin_destroyed(pid);
+            if let Some(snap) = stash_snapshot {
+                mgr.borrow_mut().on_pin_closed_to_stash(pid, snap);
+            } else {
+                mgr.borrow_mut().on_pin_permanently_destroyed(pid);
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ use std::thread;
 
 use ergonkit_core::common::{ErgonError, LogDomain, LogLevel};
 use ergonkit_core::screenshot::CaptureMode;
+use ergonkit_features::screenshot::PinWindowManager;
 use ergonkit_features::settings::{
     build_shared_state, open_or_activate_settings_window, AppSharedState,
 };
@@ -128,18 +129,18 @@ impl HostEventHandler for ErgonkitHostHandler {
     fn on_event(&mut self, ctx: &mut HostRuntimeContext, event: HostEvent) {
         match event {
             HostEvent::BeforeTrayMenuOpen => {
-                let (active_pins, ct_pins, cap_lbl, quick_lbl, pin_lbl) = {
+                let (active_pins, closed_pins, cap_lbl, quick_lbl, pin_lbl) = {
                     let st = self.shared.borrow();
                     let pm = st.screenshot.pin_manager().borrow();
                     (
                         pm.active_count(),
-                        pm.click_through_count(),
+                        pm.closed_count(),
                         st.config.screenshot.capture_hotkey.display_label(),
                         st.config.screenshot.quick_capture_hotkey.display_label(),
                         st.config.screenshot.pin_hotkey.display_label(),
                     )
                 };
-                ctx.set_tray_pin_counts(active_pins, ct_pins);
+                ctx.set_tray_pin_counts(active_pins, closed_pins);
                 ctx.set_tray_hotkey_labels(cap_lbl, quick_lbl, pin_lbl);
             }
             HostEvent::TrayDoubleClick | HostEvent::ActivateExistingInstance => {
@@ -177,13 +178,13 @@ impl HostEventHandler for ErgonkitHostHandler {
                     let coord = Rc::clone(&self.shared.borrow().screenshot);
                     coord.trigger_pin_from_clipboard();
                 }
-                TrayMenuCommand::DisableAllPinClickThrough => {
+                TrayMenuCommand::RestoreClosedPins => {
                     let pm = Rc::clone(self.shared.borrow().screenshot.pin_manager());
-                    pm.borrow_mut().disable_all_click_through();
+                    let _ = PinWindowManager::restore_closed_pins(&pm);
                 }
-                TrayMenuCommand::CloseAllPins => {
+                TrayMenuCommand::DestroyAllPins => {
                     let pm = Rc::clone(self.shared.borrow().screenshot.pin_manager());
-                    pm.borrow().close_all();
+                    pm.borrow_mut().destroy_all();
                 }
                 TrayMenuCommand::OpenSettings => {
                     open_or_activate_settings_window(&self.shared);
@@ -260,18 +261,18 @@ impl HostEventHandler for ErgonkitHostHandler {
             }
         }
 
-        // 同步托盘全局暂停与活跃贴图计数（热键变更已在设置页修改瞬间即时生效，此处仅兜底状态一致性）
-        let (current_paused, active_pins, ct_pins) = {
+        // 同步托盘全局暂停与活跃/已关闭贴图计数
+        let (current_paused, active_pins, closed_pins) = {
             let st = self.shared.borrow();
             let pm = st.screenshot.pin_manager().borrow();
             (
                 st.config.general.global_paused,
                 pm.active_count(),
-                pm.click_through_count(),
+                pm.closed_count(),
             )
         };
         ctx.set_tray_paused(current_paused);
-        ctx.set_tray_pin_counts(active_pins, ct_pins);
+        ctx.set_tray_pin_counts(active_pins, closed_pins);
     }
 }
 

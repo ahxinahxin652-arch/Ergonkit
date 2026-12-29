@@ -84,10 +84,10 @@ impl HostControlHandle {
         self.tray.borrow_mut().set_paused(paused);
     }
 
-    pub fn set_tray_pin_counts(&self, active_pins: usize, click_through_pins: usize) {
+    pub fn set_tray_pin_counts(&self, active_pins: usize, closed_pins: usize) {
         self.tray
             .borrow_mut()
-            .set_pin_counts(active_pins, click_through_pins);
+            .set_pin_counts(active_pins, closed_pins);
     }
 
     pub fn set_tray_hotkey_labels(&self, capture: String, quick_capture: String, pin: String) {
@@ -139,10 +139,9 @@ impl HostRuntimeContext {
         self.control.set_tray_paused(paused);
     }
 
-    /// 同步活跃桌面贴图与鼠标穿透计数至托盘右键菜单
-    pub fn set_tray_pin_counts(&mut self, active_pins: usize, click_through_pins: usize) {
-        self.control
-            .set_tray_pin_counts(active_pins, click_through_pins);
+    /// 同步活跃桌面贴图数与已关闭（可恢复）贴图数至托盘右键菜单
+    pub fn set_tray_pin_counts(&mut self, active_pins: usize, closed_pins: usize) {
+        self.control.set_tray_pin_counts(active_pins, closed_pins);
     }
 
     /// 同步托盘菜单中的截图快捷键显示文本

@@ -743,16 +743,17 @@ impl SettingsWindowView {
             "支持普通截图（标注/保存/贴图）、快速截图（松手即复制）与桌面贴图右键呼出工具栏",
         );
 
-        let (enabled, smart_snap, cap_hk, quick_hk, pin_hk, active_pins) = {
+        let (enabled, smart_snap, cap_hk, quick_hk, pin_hk, active_pins, closed_pins) = {
             let st = self.shared.borrow();
-            let pins = st.screenshot.pin_manager().borrow().active_count();
+            let pm = st.screenshot.pin_manager().borrow();
             (
                 st.config.screenshot.enabled,
                 st.config.screenshot.smart_window_snap,
                 st.config.screenshot.capture_hotkey.display_label(),
                 st.config.screenshot.quick_capture_hotkey.display_label(),
                 st.config.screenshot.pin_hotkey.display_label(),
-                pins,
+                pm.active_count(),
+                pm.closed_count(),
             )
         };
 
@@ -884,7 +885,7 @@ impl SettingsWindowView {
             theme,
             c4,
             "快捷操作与桌面贴图",
-            &format!("活跃贴图 {active_pins} 张 · 贴图右键「显示工具栏」可继续标注"),
+            &format!("活跃 {active_pins} 张 · 已关闭可恢复 {closed_pins} 张 · 右键「工具栏」可继续标注"),
             306.0,
         );
         let btn_cap = DipRect::from_xywh(c4.right - 294.0, c4.top + 19.0, 88.0, 30.0);
@@ -953,7 +954,7 @@ impl SettingsWindowView {
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
             "全局鼠标手势",
-            "右键零吞噬仲裁、多段折线识别与右键滚轮扩展（完整引擎将于 v1.1.0 里程碑上线）",
+            "右键零吞噬仲裁、多段折线识别与右键滚轮扩展（完整引擎将于 v2.0.0 里程碑上线）",
         );
 
         let (enabled, trail, deadzone, wheel_action) = {
@@ -1078,7 +1079,7 @@ impl SettingsWindowView {
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
             "高精度鼠标连点器",
-            "高分辨等待计时器 + QPC 漂移补偿与 ESC/F8 双重急停（完整引擎将于 v1.2.0 里程碑上线）",
+            "高分辨等待计时器 + QPC 漂移补偿与 ESC/F8 双重急停（完整引擎将于 v3.0.0 里程碑上线）",
         );
 
         let (enabled, mini_bar, interval_ms, hk) = {
