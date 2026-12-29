@@ -4,6 +4,24 @@
 
 ---
 
+## v1.1.3（2026-12-29）· 小迭代（全局暂停全链路生效修复、淡蓝浅色美学升级与单语言按需加载多语言引擎）
+### 新增（Added）
+- **常规设置多语言切换与单语言按需内存加载架构（`assets/locales/*.lang` / `ergonkit-core::common::i18n` / `ergonkit-platform::win32::locale` / `ergonkit-app/build.rs`）**：
+  - 在「常规」页「全局暂停」正下方新增「语言」下拉选择框，支持 `English`、`简体中文`、`繁體中文`、`日本語`、`한국어` 5 种语言；首次启动通过 `GetUserDefaultLocaleName` 自动匹配操作系统语言，无法获取或不在支持列表内自动回退 `English`；
+  - 5 份语言资源分别以独立 `RT_RCDATA` 资源 ID（`201..=205`）嵌入 PE `.rsrc` 节（同时支持外部 `locales/<code>.lang` 覆盖），结合单一连续平铺内存池 `LocaleCatalog`（单次堆分配 ~3 KB、零 `HashMap`），运行时严格仅加载当前选中的 1 种语言，未选语言依赖 OS 惰性分页不进入工作集；切语言即刻 Drop 释放旧 Arena 并热刷新设置窗标题、DirectWrite 区域字形、系统托盘与贴图右键菜单；新增 4 项单测验证 BCP-47 映射、单池解析及 5 套语言包 100% 键覆盖率。
+
+### 修复（Fixed）
+- **彻底修复开启「全局暂停」后仍能通过快捷键或托盘成功截图的缺陷（`ergonkit-features::settings` / `ergonkit-app` / `ergonkit-platform::win32::tray`）**：
+  - 根因定位：原业务设计仅将全局暂停限定在尚未上线的手势/连点器，且主循环 `HostEvent::HotkeyTriggered` 未校验 `global_paused`、暂停期间亦未解绑已注册的系统全局热键；
+  - 现改为系统级真暂停：开启「全局暂停」即刻调用 `HotkeyManager::unbind` 释放全部全局热键（不再截获游戏/IDE 的 `F1`/`F3` 等按键）、在热键与托盘分发处叠加防御性拦截，并在托盘右键菜单灰显禁用「普通截图」「快速截图」「剪贴板贴图」；取消暂停后立即自动恢复热键注册。
+
+### 优化（Changed）
+- **去除所有选择组件左侧蓝色竖条并优化浅色模式柔和淡蓝色系（`ergonkit-ui::theme` / `ergonkit-ui::widgets`）**：
+  - 移除侧边导航项（`draw_nav_item`）与下拉菜单项（`draw_dropdown_popup`）选中时的左侧蓝色条形指示器，改以纯粹柔和淡蓝圆角胶囊背景配主题强调字色呈现清晰选中态；
+  - 全面调优浅色模式（`FluentTheme::light`）配色，将窗口底色、侧边栏、卡片底面与描边、按钮/下拉/分段底槽、选中/悬停高光、徽章与滚动条统一提升为更鲜明协调的柔和淡蓝色系，消除原先偏灰白、蓝色过浅的问题。
+
+---
+
 ## v1.1.2（2026-12-29）· 小迭代（固定 500×500 置顶设置窗、经典三态深浅色主题、纯原生下拉/滚动条与渲染资源复用）
 ### 新增（Added）
 - **经典三态外观主题切换（`ergonkit-core::common::ThemeMode` / `ergonkit-platform::win32::window_host` / `ergonkit-ui::widgets` / `ergonkit-features::settings`）**：

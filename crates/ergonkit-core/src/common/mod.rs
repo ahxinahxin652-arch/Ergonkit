@@ -8,6 +8,7 @@ pub mod clock;
 pub mod config;
 pub mod coords;
 pub mod error;
+pub mod i18n;
 pub mod log_model;
 pub mod metrics;
 
@@ -22,6 +23,7 @@ pub use coords::{
     PhysicalPoint, PhysicalRect, PhysicalSize, STANDARD_DPI,
 };
 pub use error::{ErgonError, ErgonResult};
+pub use i18n::{AppLanguage, LocaleCatalog, TextKey};
 pub use log_model::{
     DiagnosticsFormatter, DiagnosticsSnapshot, HookLatencyStats, LogDomain, LogLevel, LogRecord,
     ResourceHealthSnapshot, LOG_MESSAGE_CAPACITY,

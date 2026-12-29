@@ -9,7 +9,8 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use ergonkit_core::common::{
-    Clock, DipPoint, ErgonResult, LogDomain, LogLevel, PhysicalPoint, PhysicalRect, PhysicalSize,
+    Clock, DipPoint, ErgonResult, LocaleCatalog, LogDomain, LogLevel, PhysicalPoint, PhysicalRect,
+    PhysicalSize,
 };
 use ergonkit_core::screenshot::{
     AnnotationEditor, AnnotationTool, BgraImage, PinTransformState, PinZoomOutcome, ToolbarAction,
@@ -187,6 +188,7 @@ pub fn spawn_pin_session_window(
     origin: PhysicalPoint,
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
+    locale: Rc<RefCell<LocaleCatalog>>,
 ) -> ErgonResult<PinWindowHandle> {
     let transform = PinTransformState::new(origin, PhysicalSize::new(image.width, image.height));
     spawn_pin_session_window_with_state(
@@ -196,6 +198,7 @@ pub fn spawn_pin_session_window(
         AnnotationEditor::new(),
         mgr,
         logger,
+        locale,
     )
 }
 
@@ -207,12 +210,13 @@ pub fn spawn_pin_session_window_with_state(
     editor: AnnotationEditor,
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
+    locale: Rc<RefCell<LocaleCatalog>>,
 ) -> ErgonResult<PinWindowHandle> {
     let state = Rc::new(RefCell::new(PinSessionState::from_parts(
         pin_id, image, transform, editor, mgr, logger,
     )));
     let controller = Box::new(PinWindowController { state });
-    create_pin_window(pin_id, controller)
+    create_pin_window(pin_id, locale, controller)
 }
 
 struct PinWindowController {

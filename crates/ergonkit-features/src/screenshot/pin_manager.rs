@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ergonkit_core::common::{
-    ErgonResult, LogDomain, LogLevel, MonitorInfo, PhysicalPoint, PhysicalSize,
+    ErgonResult, LocaleCatalog, LogDomain, LogLevel, MonitorInfo, PhysicalPoint, PhysicalSize,
 };
 use ergonkit_core::screenshot::{AnnotationEditor, BgraImage, PinTransformState};
 use ergonkit_platform::diagnostics::{sample_resource_health, trim_process_working_set, AsyncLogger};
@@ -46,10 +46,11 @@ pub struct PinWindowManager {
     cascade_index: u32,
     last_copied_capture: Option<LastCopiedCapture>,
     logger: AsyncLogger,
+    locale: Rc<RefCell<LocaleCatalog>>,
 }
 
 impl PinWindowManager {
-    pub fn new(logger: AsyncLogger) -> Rc<RefCell<Self>> {
+    pub fn new(logger: AsyncLogger, locale: Rc<RefCell<LocaleCatalog>>) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             next_id: 1,
             active: HashMap::new(),
@@ -57,6 +58,7 @@ impl PinWindowManager {
             cascade_index: 0,
             last_copied_capture: None,
             logger,
+            locale,
         }))
     }
 
@@ -83,17 +85,23 @@ impl PinWindowManager {
         image: BgraImage,
         origin: PhysicalPoint,
     ) -> ErgonResult<u64> {
-        let (pin_id, logger) = {
+        let (pin_id, logger, locale) = {
             let mut mgr = mgr_rc.borrow_mut();
             let id = mgr.next_id;
             mgr.next_id = mgr.next_id.saturating_add(1);
-            (id, mgr.logger.clone())
+            (id, mgr.logger.clone(), Rc::clone(&mgr.locale))
         };
 
         let w = image.width;
         let h = image.height;
-        let handle =
-            spawn_pin_session_window(pin_id, image, origin, Rc::downgrade(mgr_rc), logger)?;
+        let handle = spawn_pin_session_window(
+            pin_id,
+            image,
+            origin,
+            Rc::downgrade(mgr_rc),
+            logger,
+            locale,
+        )?;
         {
             let mut mgr = mgr_rc.borrow_mut();
             mgr.active.insert(pin_id, handle);
@@ -163,10 +171,10 @@ impl PinWindowManager {
 
     /// 恢复全部已关闭（暂存）的桌面贴图，还原其原位置、倍率、透明度、轮廓设置与标注内容
     pub fn restore_closed_pins(mgr_rc: &Rc<RefCell<Self>>) -> usize {
-        let (stashed, logger) = {
+        let (stashed, logger, locale) = {
             let mut mgr = mgr_rc.borrow_mut();
             let list = std::mem::take(&mut mgr.closed_stash);
-            (list, mgr.logger.clone())
+            (list, mgr.logger.clone(), Rc::clone(&mgr.locale))
         };
         let mut restored = 0usize;
         for snap in stashed {
@@ -183,6 +191,7 @@ impl PinWindowManager {
                 snap.editor,
                 Rc::downgrade(mgr_rc),
                 logger.clone(),
+                Rc::clone(&locale),
             ) {
                 Ok(handle) => {
                     mgr_rc.borrow_mut().active.insert(pin_id, handle);

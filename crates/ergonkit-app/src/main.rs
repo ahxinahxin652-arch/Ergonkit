@@ -24,9 +24,9 @@ use ergonkit_platform::diagnostics::{
 };
 use ergonkit_platform::hooks::emergency_unhook_all;
 use ergonkit_platform::win32::{
-    enumerate_monitors, load_or_init_config, open_in_explorer, run_tray_host_loop, AppPaths,
-    ComGuard, HostEvent, HostEventHandler, HostRuntimeContext, HotkeyAction, SingleInstanceGuard,
-    SystemClock, TrayMenuCommand,
+    detect_system_language, enumerate_monitors, load_locale_on_demand, load_or_init_config,
+    open_in_explorer, run_tray_host_loop, AppPaths, ComGuard, HostEvent, HostEventHandler,
+    HostRuntimeContext, HotkeyAction, SingleInstanceGuard, SystemClock, TrayMenuCommand,
 };
 
 const APP_VERSION: &str = env!("ERGONKIT_VERSION");
@@ -63,6 +63,22 @@ fn main() {
     let config = load_or_init_config(&paths, &clock, &logger);
     logger.set_level(config.logging.level);
 
+    // 按需仅加载当前唯一激活语言资源包（默认跟随系统语言，无法识别时回退 English）
+    let active_lang = config.general.language.unwrap_or_else(detect_system_language);
+    let (catalog, locale_source) = load_locale_on_demand(active_lang, &paths.data_dir);
+    logger.log(
+        LogLevel::Info,
+        LogDomain::Ui,
+        &format!(
+            "locale_loaded lang={} auto={} source={} arena_bytes={}",
+            active_lang.code(),
+            config.general.language.is_none(),
+            locale_source.as_str(),
+            catalog.heap_bytes()
+        ),
+    );
+    let locale = Rc::new(RefCell::new(catalog));
+
     let monitors = enumerate_monitors();
     let boot_health = sample_resource_health();
     logger.log(
@@ -79,7 +95,14 @@ fn main() {
     );
 
     let initial_paused = config.general.global_paused;
-    let shared = build_shared_state(APP_VERSION, version_code, config, paths, logger.clone());
+    let shared = build_shared_state(
+        APP_VERSION,
+        version_code,
+        config,
+        paths,
+        logger.clone(),
+        Rc::clone(&locale),
+    );
     let mut app_handler = ErgonkitHostHandler {
         shared: Rc::clone(&shared),
     };
@@ -88,6 +111,7 @@ fn main() {
     let shared_for_ready = Rc::clone(&shared);
     if let Err(e) = run_tray_host_loop(
         initial_paused,
+        Rc::clone(&locale),
         move |ctx| {
             // 注入主线程同步控制句柄，供设置页即时验证/重绑全局热键与刷新托盘菜单文案
             shared_for_ready.borrow_mut().host_control = Some(ctx.control_handle());
@@ -153,30 +177,44 @@ impl HostEventHandler for ErgonkitHostHandler {
                     ctx.set_tray_paused(next);
                 }
                 TrayMenuCommand::StartScreenshot => {
-                    let (snap, pin_hk, coord) = {
+                    let (paused, snap, pin_hk, coord) = {
                         let st = self.shared.borrow();
                         (
+                            st.config.general.global_paused,
                             st.config.screenshot.smart_window_snap,
                             st.config.screenshot.pin_hotkey,
                             Rc::clone(&st.screenshot),
                         )
                     };
-                    coord.start_capture(CaptureMode::Normal, snap, pin_hk);
+                    if !paused {
+                        coord.start_capture(CaptureMode::Normal, snap, pin_hk);
+                    }
                 }
                 TrayMenuCommand::StartQuickScreenshot => {
-                    let (snap, pin_hk, coord) = {
+                    let (paused, snap, pin_hk, coord) = {
                         let st = self.shared.borrow();
                         (
+                            st.config.general.global_paused,
                             st.config.screenshot.smart_window_snap,
                             st.config.screenshot.pin_hotkey,
                             Rc::clone(&st.screenshot),
                         )
                     };
-                    coord.start_capture(CaptureMode::Quick, snap, pin_hk);
+                    if !paused {
+                        coord.start_capture(CaptureMode::Quick, snap, pin_hk);
+                    }
                 }
                 TrayMenuCommand::PinFromClipboard => {
-                    let coord = Rc::clone(&self.shared.borrow().screenshot);
-                    coord.trigger_pin_from_clipboard();
+                    let (paused, coord) = {
+                        let st = self.shared.borrow();
+                        (
+                            st.config.general.global_paused,
+                            Rc::clone(&st.screenshot),
+                        )
+                    };
+                    if !paused {
+                        coord.trigger_pin_from_clipboard();
+                    }
                 }
                 TrayMenuCommand::RestoreClosedPins => {
                     let pm = Rc::clone(self.shared.borrow().screenshot.pin_manager());
@@ -217,13 +255,18 @@ impl HostEventHandler for ErgonkitHostHandler {
                         st.logger.clone(),
                     )
                 };
+                if paused {
+                    logger.log(
+                        LogLevel::Debug,
+                        LogDomain::App,
+                        &format!("hotkey_ignored_global_paused action={}", action.log_key()),
+                    );
+                    return;
+                }
                 logger.log(
                     LogLevel::Info,
                     LogDomain::App,
-                    &format!(
-                        "hotkey_triggered action={} global_paused={paused}",
-                        action.log_key()
-                    ),
+                    &format!("hotkey_triggered action={}", action.log_key()),
                 );
                 match action {
                     HotkeyAction::ScreenshotCapture if ss_enabled => {
@@ -277,9 +320,10 @@ impl HostEventHandler for ErgonkitHostHandler {
 }
 
 fn bind_configured_hotkeys(ctx: &mut HostRuntimeContext, shared: &Rc<RefCell<AppSharedState>>) {
-    let (cap_enabled, cap_hk, quick_hk, pin_hk, clk_enabled, clk_hk, logger) = {
+    let (paused, cap_enabled, cap_hk, quick_hk, pin_hk, clk_enabled, clk_hk, logger) = {
         let st = shared.borrow();
         (
+            st.config.general.global_paused,
             st.config.screenshot.enabled,
             st.config.screenshot.capture_hotkey,
             st.config.screenshot.quick_capture_hotkey,
@@ -295,6 +339,15 @@ fn bind_configured_hotkeys(ctx: &mut HostRuntimeContext, shared: &Rc<RefCell<App
         quick_hk.display_label(),
         pin_hk.display_label(),
     );
+
+    if paused {
+        logger.log(
+            LogLevel::Info,
+            LogDomain::App,
+            "hotkeys_skipped_global_paused",
+        );
+        return;
+    }
 
     if cap_enabled {
         bind_and_log(ctx, HotkeyAction::ScreenshotCapture, cap_hk, &logger);

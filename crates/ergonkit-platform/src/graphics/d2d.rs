@@ -126,12 +126,13 @@ impl TextFormatKey {
 
 /// 跨渲染目标复用的 DirectWrite 字体格式缓存表与 UTF-16 临时缓冲（消除每帧重复 COM 与堆分配）
 ///
-/// @description 统一服务于设置窗、截图遮罩与贴图悬浮工具栏，销毁窗口时一并释放
+/// @description 统一服务于设置窗、截图遮罩与贴图悬浮工具栏，支持按语言动态刷新排版区域，销毁窗口时一并释放
 /// @author Ahxin
 /// @date 2026-12-29
 pub(crate) struct TextFormatCache {
     entries: HashMap<TextFormatKey, IDWriteTextFormat>,
     utf16_scratch: Vec<u16>,
+    locale_wide: Vec<u16>,
 }
 
 impl TextFormatCache {
@@ -139,6 +140,16 @@ impl TextFormatCache {
         Self {
             entries: HashMap::with_capacity(16),
             utf16_scratch: Vec::with_capacity(64),
+            locale_wide: to_wide_null("zh-CN"),
+        }
+    }
+
+    /// 按当前激活语言切换 DirectWrite 排版区域标签，仅在变更时清空旧语言缓存释放 COM 对象
+    pub(crate) fn set_locale(&mut self, bcp47: &str) {
+        let next = to_wide_null(bcp47);
+        if self.locale_wide != next {
+            self.locale_wide = next;
+            self.entries.clear();
         }
     }
 
@@ -160,7 +171,6 @@ impl TextFormatCache {
         }
 
         let family = to_wide_null("Segoe UI Variable Text");
-        let locale = to_wide_null("zh-CN");
         let weight = match style.weight {
             FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
             FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -177,7 +187,7 @@ impl TextFormatCache {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     f32::from(key.size_tenths) / 10.0,
-                    as_pcwstr(&locale),
+                    as_pcwstr(&self.locale_wide),
                 )
                 .ok()?;
 
@@ -420,6 +430,11 @@ impl D2dWindowSurface {
             height_px: h,
             dpi: dpi_f,
         })
+    }
+
+    /// 切换 DirectWrite 排版区域标签（语言热切换时确保简/繁/日/韩字形各自准确）
+    pub fn set_locale(&mut self, bcp47: &str) {
+        self.text_formats.set_locale(bcp47);
     }
 
     /// 调整渲染表面物理尺寸与 DPI

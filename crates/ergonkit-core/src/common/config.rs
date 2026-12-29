@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::error::{ErgonError, ErgonResult};
+use super::i18n::{AppLanguage, TextKey};
 use super::log_model::LogLevel;
 
 /// 当前配置 Schema 最新版本号
@@ -130,21 +131,21 @@ impl HotkeySpec {
     }
 
     /// 校验该快捷键组合是否可安全绑定为全局热键（拦截 Esc、纯修饰键及易误触的普通单字母/数字输入键）
-    pub fn validate_binding(self) -> Result<(), &'static str> {
+    pub fn validate_binding(self) -> Result<(), TextKey> {
         if self.vk == 0 || Self::is_modifier_vk(self.vk) {
-            return Err("请按下包含有效主键的快捷键组合");
+            return Err(TextKey::HotkeyErrNeedKey);
         }
         if self.vk == 0x1B {
-            return Err("Esc 键保留用于取消录制，不可设为全局热键");
+            return Err(TextKey::HotkeyErrNoEsc);
         }
         if !self.ctrl && !self.alt && !self.win {
             if Self::is_function_or_special_single_key(self.vk) {
                 return Ok(());
             }
             if self.shift {
-                return Err("仅 Shift 与常规按键组合会影响日常打字，请配合 Ctrl/Alt/Win 或 F1–F24");
+                return Err(TextKey::HotkeyErrShiftOnly);
             }
-            return Err("常规按键需搭配 Ctrl / Alt / Win，或直接使用 F1–F24 功能键");
+            return Err(TextKey::HotkeyErrNeedMod);
         }
         Ok(())
     }
@@ -235,6 +236,15 @@ impl HotkeySlot {
         Self::ClickerToggle,
     ];
 
+    pub const fn text_key(self) -> TextKey {
+        match self {
+            Self::ScreenshotCapture => TextKey::HotkeyCapture,
+            Self::ScreenshotQuickCapture => TextKey::HotkeyQuickCapture,
+            Self::ScreenshotPin => TextKey::HotkeyPin,
+            Self::ClickerToggle => TextKey::HotkeyClickerToggle,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::ScreenshotCapture => "普通截图",
@@ -253,7 +263,9 @@ pub struct GeneralConfig {
     pub autostart: AutostartMode,
     /// 外观主题模式（默认跟随系统，可切换浅色/深色）
     pub theme: ThemeMode,
-    /// 启动时是否默认全局暂停手势与连点器
+    /// 用户显式选择的界面语言；None 表示默认自动与操作系统语言保持一致（无法识别回退 English）
+    pub language: Option<AppLanguage>,
+    /// 是否全局暂停（开启后挂起全部全局热键、截图贴图及未来手势/连点功能）
     pub global_paused: bool,
     /// 是否优先使用便携目录保存配置与日志
     pub prefer_portable: bool,
@@ -264,6 +276,7 @@ impl Default for GeneralConfig {
         Self {
             autostart: AutostartMode::Disabled,
             theme: ThemeMode::System,
+            language: None,
             global_paused: false,
             prefer_portable: true,
         }
@@ -677,8 +690,10 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.general.theme = ThemeMode::Dark;
+        cfg.general.language = Some(AppLanguage::Japanese);
         let json = cfg.to_pretty_json().unwrap();
         let reparsed = ConfigMigrator::parse_and_migrate(&json).unwrap();
         assert_eq!(reparsed.config.general.theme, ThemeMode::Dark);
+        assert_eq!(reparsed.config.general.language, Some(AppLanguage::Japanese));
     }
 }

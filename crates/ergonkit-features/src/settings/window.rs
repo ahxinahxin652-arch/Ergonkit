@@ -1,7 +1,8 @@
 //! 按需创建与销毁的纯原生 Fluent 设置窗口与诊断面板
 //!
 //! @description 仅在用户打开设置时创建固定 500×500 DIP 置顶 Win32 HWND 与轻量软件 Direct2D 表面；
-//!              支持深/浅/跟随系统主题热切换、GitHub 外链入口、未开放页禁用（IDC_NO）、纯 Direct2D 下拉选择框、
+//!              支持全局暂停（实时解绑/恢复全部全局热键与禁用托盘截图）、单语言按需加载（en/zh-CN/zh-TW/ja/ko）、
+//!              经典三态深浅色主题、GitHub 外链入口、未开放页禁用（IDC_NO）、纯 Direct2D 下拉选择框、
 //!              精确动态垂直滚动条、按需诊断采样定时器及关窗即释放资源与句柄泄露核验
 //! @author Ahxin
 //! @date 2026-12-29
@@ -10,16 +11,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ergonkit_core::common::{
-    AppConfig, AutostartMode, DipPoint, DipRect, HandleLeakDetector, HotkeySlot, HotkeySpec,
-    LatencyHistogram, LogDomain, LogLevel, ResourceHealthSnapshot, ThemeMode,
+    AppConfig, AppLanguage, AutostartMode, DipPoint, DipRect, HandleLeakDetector, HotkeySlot,
+    HotkeySpec, LatencyHistogram, LocaleCatalog, LogDomain, LogLevel, ResourceHealthSnapshot,
+    TextKey, ThemeMode,
 };
 use ergonkit_platform::diagnostics::{
     export_diagnostics_snapshot, sample_resource_health, AsyncLogger, DiagnosticsExportContext,
 };
 use ergonkit_platform::graphics::{Canvas2D, FontWeight, TextAlign, TextStyle};
 use ergonkit_platform::win32::{
-    create_fluent_window, is_current_process_elevated, is_system_dark_mode, open_in_explorer,
-    open_url, query_windows_version, save_config, AppPaths, FluentWindowDelegate,
+    create_fluent_window, is_current_process_elevated, is_system_dark_mode, load_locale_on_demand,
+    open_in_explorer, open_url, query_windows_version, save_config, AppPaths, FluentWindowDelegate,
     FluentWindowHandle, FluentWindowOptions, HostControlHandle, HotkeyAction, KeyModifiers,
     SystemClock, WindowCursor,
 };
@@ -65,13 +67,13 @@ impl SettingsTab {
         Self::Diagnostics,
     ];
 
-    const fn label(self) -> &'static str {
+    const fn text_key(self) -> TextKey {
         match self {
-            Self::General => "常规",
-            Self::Screenshot => "截图与贴图",
-            Self::Gesture => "鼠标手势",
-            Self::Clicker => "鼠标连点",
-            Self::Diagnostics => "诊断与日志",
+            Self::General => TextKey::TabGeneral,
+            Self::Screenshot => TextKey::TabScreenshot,
+            Self::Gesture => TextKey::TabGesture,
+            Self::Clicker => TextKey::TabClicker,
+            Self::Diagnostics => TextKey::TabDiagnostics,
         }
     }
 
@@ -83,9 +85,9 @@ impl SettingsTab {
 
 /// 主线程内共享的应用运行时状态（在托盘宿主与按需设置窗之间零锁同步）
 ///
-/// @description 集中持有配置、日志器、路径、性能直方图、句柄泄露检测器与当前活跃设置窗句柄
+/// @description 集中持有配置、唯一按需单语言资源池、日志器、路径、性能直方图、句柄泄露检测器与当前活跃设置窗句柄
 /// @author Ahxin
-/// @date 2026-12-28
+/// @date 2026-12-29
 pub struct AppSharedState {
     pub app_version: String,
     pub version_code: u32,
@@ -94,6 +96,7 @@ pub struct AppSharedState {
     pub config: AppConfig,
     pub paths: AppPaths,
     pub logger: AsyncLogger,
+    pub locale: Rc<RefCell<LocaleCatalog>>,
     pub hook_histogram: LatencyHistogram,
     pub leak_detector: HandleLeakDetector,
     pub screenshot: Rc<ScreenshotCoordinator>,
@@ -112,16 +115,28 @@ fn slot_to_action(slot: HotkeySlot) -> HotkeyAction {
 }
 
 impl AppSharedState {
-    /// 将当前配置的全局热键与托盘快捷键文案即时同步至宿主窗口
+    /// 将当前配置的全局暂停态、全局热键与托盘快捷键文案即时同步至宿主窗口
+    ///
+    /// @description 当 `global_paused == true` 时彻底解绑全部系统热键，避免游戏/全屏应用按键被截获且杜绝误触截图
     pub fn sync_hotkeys_and_tray(&self) {
         let Some(ref host) = self.host_control else {
             return;
         };
+        host.set_tray_paused(self.config.general.global_paused);
         host.set_tray_hotkey_labels(
             self.config.screenshot.capture_hotkey.display_label(),
             self.config.screenshot.quick_capture_hotkey.display_label(),
             self.config.screenshot.pin_hotkey.display_label(),
         );
+
+        if self.config.general.global_paused {
+            host.unbind_hotkey(HotkeyAction::ScreenshotCapture);
+            host.unbind_hotkey(HotkeyAction::ScreenshotQuickCapture);
+            host.unbind_hotkey(HotkeyAction::ScreenshotPin);
+            host.unbind_hotkey(HotkeyAction::ClickerToggle);
+            return;
+        }
+
         if self.config.screenshot.enabled {
             self.bind_and_log(
                 host,
@@ -166,13 +181,19 @@ impl AppSharedState {
 
     /// 挂起全局热键（进入快捷键捕获录制态，防止录制已绑定热键时自触发）
     pub fn suspend_global_hotkeys(&self) {
+        if self.config.general.global_paused {
+            return;
+        }
         if let Some(ref host) = self.host_control {
             host.suspend_hotkeys();
         }
     }
 
-    /// 恢复此前挂起的全局热键
+    /// 恢复此前挂起的全局热键（全局暂停开启时保持全解绑状态）
     pub fn resume_global_hotkeys(&self) {
+        if self.config.general.global_paused {
+            return;
+        }
         if let Some(ref host) = self.host_control {
             for (action, err) in host.resume_hotkeys() {
                 self.logger.log(
@@ -190,35 +211,42 @@ impl AppSharedState {
         slot: HotkeySlot,
         candidate: HotkeySpec,
     ) -> Result<String, String> {
-        if let Err(msg) = candidate.validate_binding() {
-            return Err(msg.to_string());
+        let loc_rc = Rc::clone(&self.locale);
+        let loc = loc_rc.borrow();
+
+        if let Err(err_key) = candidate.validate_binding() {
+            return Err(loc.get(err_key).to_string());
         }
         if let Some(other) = self.config.find_hotkey_conflict(slot, candidate) {
-            return Err(format!(
-                "快捷键 {} 与「{}」冲突，请更换其他组合",
-                candidate.display_label(),
-                other.label()
+            return Err(loc.fmt2(
+                TextKey::HotkeyConflict,
+                &candidate.display_label(),
+                loc.get(other.text_key()),
             ));
         }
 
         let action = slot_to_action(slot);
-        let should_register = match slot {
-            HotkeySlot::ScreenshotCapture
-            | HotkeySlot::ScreenshotQuickCapture
-            | HotkeySlot::ScreenshotPin => self.config.screenshot.enabled,
-            HotkeySlot::ClickerToggle => self.config.clicker.enabled,
-        };
+        let paused = self.config.general.global_paused;
+        let should_register = !paused
+            && match slot {
+                HotkeySlot::ScreenshotCapture
+                | HotkeySlot::ScreenshotQuickCapture
+                | HotkeySlot::ScreenshotPin => self.config.screenshot.enabled,
+                HotkeySlot::ClickerToggle => self.config.clicker.enabled,
+            };
 
         if should_register {
             if let Some(ref host) = self.host_control {
-                if let Err(e) = host.probe_hotkey_available(action, candidate) {
-                    return Err(format!(
-                        "快捷键 {} 已被系统或其他程序占用 ({e})",
-                        candidate.display_label()
-                    ));
+                if host.probe_hotkey_available(action, candidate).is_err() {
+                    return Err(loc.fmt1(TextKey::HotkeyOsOccupied, &candidate.display_label()));
                 }
             }
         }
+
+        let slot_name = loc.get(slot.text_key()).to_string();
+        let label = candidate.display_label();
+        let ok_msg = loc.fmt2(TextKey::HotkeySaved, &slot_name, &label);
+        drop(loc);
 
         self.config.set_hotkey(slot, candidate);
         self.persist_config();
@@ -226,8 +254,8 @@ impl AppSharedState {
         if let Some(ref host) = self.host_control {
             if should_register {
                 let _ = host.bind_hotkey(action, candidate);
+                let _ = host.resume_hotkeys();
             }
-            let _ = host.resume_hotkeys();
             host.set_tray_hotkey_labels(
                 self.config.screenshot.capture_hotkey.display_label(),
                 self.config.screenshot.quick_capture_hotkey.display_label(),
@@ -235,22 +263,22 @@ impl AppSharedState {
             );
         }
 
-        let label = candidate.display_label();
         self.logger.log(
             LogLevel::Info,
             LogDomain::Config,
             &format!("hotkey_updated action={} key={label}", action.log_key()),
         );
-        Ok(format!("已保存「{}」快捷键：{label}", slot.label()))
+        Ok(ok_msg)
     }
 
-    /// 切换全局暂停状态并同步落盘、写日志与回调托盘刷新
+    /// 切换全局暂停状态：立刻解绑/恢复全部全局热键、同步托盘灰显状态与落盘
     pub fn set_global_paused(&mut self, paused: bool) {
         if self.config.general.global_paused == paused {
             return;
         }
         self.config.general.global_paused = paused;
         self.persist_config();
+        self.sync_hotkeys_and_tray();
         self.logger.log(
             LogLevel::Info,
             LogDomain::App,
@@ -262,6 +290,39 @@ impl AppSharedState {
         if let Some(win) = self.open_window.as_ref() {
             win.request_repaint();
         }
+    }
+
+    /// 按需热切换界面语言：仅加载新选中的 1 种语言包并立即 Drop 释放旧语言 Arena 内存
+    pub fn set_language(&mut self, lang: AppLanguage) {
+        if self.locale.borrow().language() == lang && self.config.general.language == Some(lang) {
+            return;
+        }
+        self.config.general.language = Some(lang);
+        self.persist_config();
+
+        let (new_catalog, source) = load_locale_on_demand(lang, &self.paths.data_dir);
+        let arena_bytes = new_catalog.heap_bytes();
+        let win_title = new_catalog.get(TextKey::SettingsWindowTitle).to_string();
+        // 原地替换共享单语言容器，旧语言 Arena 在此立刻 Drop 归还内存
+        *self.locale.borrow_mut() = new_catalog;
+
+        if let Some(ref host) = self.host_control {
+            host.refresh_tray_locale();
+        }
+        if let Some(ref win) = self.open_window {
+            win.set_title(&win_title);
+            win.set_text_locale(lang.dwrite_locale());
+            win.request_repaint();
+        }
+        self.logger.log(
+            LogLevel::Info,
+            LogDomain::Ui,
+            &format!(
+                "locale_switched lang={} source={} arena_bytes={arena_bytes}",
+                lang.code(),
+                source.as_str()
+            ),
+        );
     }
 
     /// 热切换日志级别并持久化至配置文件
@@ -321,12 +382,15 @@ pub fn open_or_activate_settings_window(shared: &Rc<RefCell<AppSharedState>>) {
     let start_qpc = clock.qpc_now();
     let before_health = sample_resource_health();
     let system_dark = is_system_dark_mode();
-    let initial_dark = shared
-        .borrow()
-        .config
-        .general
-        .theme
-        .resolve_is_dark(system_dark);
+    let (initial_dark, win_title, dwrite_locale) = {
+        let st = shared.borrow();
+        let loc = st.locale.borrow();
+        (
+            st.config.general.theme.resolve_is_dark(system_dark),
+            loc.get(TextKey::SettingsWindowTitle).to_string(),
+            loc.language().dwrite_locale(),
+        )
+    };
 
     let delegate = Box::new(SettingsWindowView::new(
         Rc::clone(shared),
@@ -339,11 +403,12 @@ pub fn open_or_activate_settings_window(shared: &Rc<RefCell<AppSharedState>>) {
         resizable: false,
         topmost: true,
         initial_dark: Some(initial_dark),
+        initial_locale: dwrite_locale,
         // 默认停留在「常规」页，不启动后台定时采样，切入「诊断与日志」页时按需开启
         timer_ms: None,
     };
 
-    match create_fluent_window("Ergonkit 设置", options, delegate) {
+    match create_fluent_window(&win_title, options, delegate) {
         Ok(handle) => {
             let elapsed_us = clock.elapsed_us(start_qpc, clock.qpc_now());
             let open_ms = elapsed_us as f64 / 1000.0;
@@ -376,6 +441,7 @@ pub fn open_or_activate_settings_window(shared: &Rc<RefCell<AppSharedState>>) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropdownKind {
+    Language,
     Autostart,
     LogLevel,
 }
@@ -385,6 +451,7 @@ enum ControlId {
     Tab(SettingsTab),
     DisabledTab(SettingsTab),
     ToggleGlobalPause,
+    SelectLanguage(AppLanguage),
     SetThemeMode(ThemeMode),
     ToggleDropdown(DropdownKind),
     DropdownMenuSurface,
@@ -400,10 +467,10 @@ enum ControlId {
     ScrollBarTrack,
 }
 
-const AUTOSTART_OPTIONS: [(AutostartMode, &str); 3] = [
-    (AutostartMode::Disabled, "关闭"),
-    (AutostartMode::StandardUser, "普通启动"),
-    (AutostartMode::ElevatedTask, "管理员启动"),
+const AUTOSTART_OPTIONS: [(AutostartMode, TextKey); 3] = [
+    (AutostartMode::Disabled, TextKey::AutostartDisabled),
+    (AutostartMode::StandardUser, TextKey::AutostartStandard),
+    (AutostartMode::ElevatedTask, TextKey::AutostartElevated),
 ];
 
 const LOG_LEVEL_OPTIONS: [(LogLevel, &str); 3] = [
@@ -412,11 +479,11 @@ const LOG_LEVEL_OPTIONS: [(LogLevel, &str); 3] = [
     (LogLevel::Trace, "Trace"),
 ];
 
-fn autostart_label(mode: AutostartMode) -> &'static str {
+fn autostart_text_key(mode: AutostartMode) -> TextKey {
     match mode {
-        AutostartMode::Disabled => "关闭",
-        AutostartMode::StandardUser => "普通启动",
-        AutostartMode::ElevatedTask => "管理员启动",
+        AutostartMode::Disabled => TextKey::AutostartDisabled,
+        AutostartMode::StandardUser => TextKey::AutostartStandard,
+        AutostartMode::ElevatedTask => TextKey::AutostartElevated,
     }
 }
 
@@ -449,7 +516,7 @@ impl SettingsWindowView {
             shared,
             active_tab: SettingsTab::General,
             hovered: None,
-            hits: Vec::with_capacity(32),
+            hits: Vec::with_capacity(40),
             cached_health: sample_resource_health(),
             before_open_health,
             system_is_dark,
@@ -463,6 +530,10 @@ impl SettingsWindowView {
             scrollbar: None,
             scrollbar_drag_offset: None,
         }
+    }
+
+    fn locale_rc(&self) -> Rc<RefCell<LocaleCatalog>> {
+        Rc::clone(&self.shared.borrow().locale)
     }
 
     fn cancel_hotkey_recording(&mut self) -> bool {
@@ -494,8 +565,8 @@ impl SettingsWindowView {
             0.0
         };
         let body_h = match self.active_tab {
-            // 5 张紧凑单行卡 (46 DIP) + 4 个间距 (10 DIP)
-            SettingsTab::General => 5.0 * 46.0 + 4.0 * 10.0 + banner_extra,
+            // 6 张紧凑单行卡 (46 DIP) + 5 个间距 (10 DIP)：全局暂停 / 语言 / 外观主题 / 开机自启 / 数据目录 / 关于
+            SettingsTab::General => 6.0 * 46.0 + 5.0 * 10.0 + banner_extra,
             // 2 张开关卡 (46 DIP) + 1 张 3 行热键分组卡 (132 DIP) + 2 个间距 (10 DIP)
             SettingsTab::Screenshot => 46.0 + 10.0 + 46.0 + 10.0 + 132.0 + banner_extra,
             // 2 行指标栅格 (72×2 + 8) + 权限构建横条 (44) + 日志级别卡 (46) + 诊断日志卡 (48) + 间距
@@ -520,6 +591,7 @@ impl SettingsWindowView {
         if !matches!(
             id,
             ControlId::ToggleDropdown(_)
+                | ControlId::SelectLanguage(_)
                 | ControlId::SelectAutostart(_)
                 | ControlId::SelectLogLevel(_)
         ) {
@@ -546,6 +618,11 @@ impl SettingsWindowView {
             ControlId::ToggleGlobalPause => {
                 let next = !self.shared.borrow().config.general.global_paused;
                 self.shared.borrow_mut().set_global_paused(next);
+            }
+            ControlId::SelectLanguage(lang) => {
+                self.open_dropdown = None;
+                self.status_banner = None;
+                self.shared.borrow_mut().set_language(lang);
             }
             ControlId::SetThemeMode(mode) => {
                 let effective_dark = {
@@ -577,12 +654,16 @@ impl SettingsWindowView {
             ControlId::OpenDataDir => {
                 let dir = self.shared.borrow().paths.data_dir.clone();
                 if let Err(e) = open_in_explorer(&dir) {
-                    self.status_banner = Some(format!("打开目录失败：{e}"));
+                    let loc_rc = self.locale_rc();
+                    let loc = loc_rc.borrow();
+                    self.status_banner = Some(loc.fmt1(TextKey::ErrOpenDir, &e.to_string()));
                 }
             }
             ControlId::OpenGithubLink => {
                 if let Err(e) = open_url(GITHUB_REPO_URL) {
-                    self.status_banner = Some(format!("打开 GitHub 失败：{e}"));
+                    let loc_rc = self.locale_rc();
+                    let loc = loc_rc.borrow();
+                    self.status_banner = Some(loc.fmt1(TextKey::ErrOpenUrl, &e.to_string()));
                 }
             }
             ControlId::ToggleScreenshotEnabled => {
@@ -597,34 +678,43 @@ impl SettingsWindowView {
                 st.persist_config();
             }
             ControlId::RecordHotkey(slot) => {
+                let loc_rc = self.locale_rc();
+                let loc = loc_rc.borrow();
                 if self.recording_hotkey == Some(slot) {
+                    let cancelled = loc.get(TextKey::HotkeyCancelled).to_string();
+                    drop(loc);
                     self.cancel_hotkey_recording();
-                    self.status_banner = Some(String::from("已取消快捷键录制"));
+                    self.status_banner = Some(cancelled);
                 } else {
+                    let prompt = loc.fmt1(TextKey::HotkeyPromptPress, loc.get(slot.text_key()));
+                    drop(loc);
                     self.recording_hotkey = Some(slot);
                     self.shared.borrow().suspend_global_hotkeys();
-                    self.status_banner = Some(format!(
-                        "请按下「{}」快捷键，按 Esc 取消",
-                        slot.label()
-                    ));
+                    self.status_banner = Some(prompt);
                 }
             }
             ControlId::SelectLogLevel(level) => {
                 self.open_dropdown = None;
                 self.shared.borrow_mut().set_log_level(level);
-                self.status_banner = Some(format!("日志级别已切换为 {}", level.as_str()));
+                let loc_rc = self.locale_rc();
+                let loc = loc_rc.borrow();
+                self.status_banner = Some(loc.fmt1(TextKey::DiagLogLevelChanged, level.as_str()));
             }
             ControlId::ExportDiagnostics => {
                 let res = self.shared.borrow().export_diagnostics();
+                let loc_rc = self.locale_rc();
+                let loc = loc_rc.borrow();
                 self.status_banner = Some(match res {
-                    Ok(path) => format!("快照已导出：{path}"),
-                    Err(e) => format!("导出失败：{e}"),
+                    Ok(path) => loc.fmt1(TextKey::DiagExportOk, &path),
+                    Err(e) => loc.fmt1(TextKey::DiagExportErr, &e),
                 });
             }
             ControlId::OpenLogsDir => {
                 let dir = self.shared.borrow().paths.logs_dir.clone();
                 if let Err(e) = open_in_explorer(&dir) {
-                    self.status_banner = Some(format!("打开日志目录失败：{e}"));
+                    let loc_rc = self.locale_rc();
+                    let loc = loc_rc.borrow();
+                    self.status_banner = Some(loc.fmt1(TextKey::ErrOpenDir, &e.to_string()));
                 }
             }
         }
@@ -655,8 +745,17 @@ impl SettingsWindowView {
                 color: theme.text_primary,
             },
         );
-        canvas.draw_line(14.0, 45.0, SIDEBAR_WIDTH_DIP - 14.0, 45.0, theme.divider, 1.0);
+        canvas.draw_line(
+            14.0,
+            45.0,
+            SIDEBAR_WIDTH_DIP - 14.0,
+            45.0,
+            theme.divider,
+            1.0,
+        );
 
+        let loc_rc = self.locale_rc();
+        let loc = loc_rc.borrow();
         let mut y = 54.0;
         for tab in SettingsTab::ALL {
             let item_rect = DipRect::from_xywh(8.0, y, SIDEBAR_WIDTH_DIP - 16.0, 34.0);
@@ -670,7 +769,7 @@ impl SettingsWindowView {
                 canvas,
                 theme,
                 item_rect,
-                tab.label(),
+                loc.get(tab.text_key()),
                 !disabled && self.active_tab == tab,
                 self.hovered == Some(id),
                 disabled,
@@ -740,23 +839,33 @@ impl SettingsWindowView {
         y: f32,
         w: f32,
     ) {
-        draw_compact_page_title(canvas, theme, DipRect::from_xywh(x, y, w, 26.0), "常规");
+        let loc_rc = self.locale_rc();
+        let loc = loc_rc.borrow();
 
-        let (paused, theme_mode, autostart, version_line) = {
+        draw_compact_page_title(
+            canvas,
+            theme,
+            DipRect::from_xywh(x, y, w, 26.0),
+            loc.get(TextKey::TabGeneral),
+        );
+
+        let (paused, theme_mode, autostart, app_version) = {
             let st = self.shared.borrow();
             (
                 st.config.general.global_paused,
                 st.config.general.theme,
                 st.config.general.autostart,
-                format!("关于 Ergonkit v{}", st.app_version),
+                st.app_version.clone(),
             )
         };
+        let active_lang = loc.language();
+        let version_line = format!("{} v{app_version}", loc.get(TextKey::GeneralAboutPrefix));
 
         let mut cy = y + 38.0;
 
         // 1. 全局暂停
         let c1 = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, c1, "全局暂停", 70.0);
+        draw_compact_setting_card(canvas, theme, c1, loc.get(TextKey::GeneralGlobalPause), 70.0);
         let sw1 = DipRect::from_xywh(c1.right - 56.0, c1.top + 12.0, 42.0, 22.0);
         draw_toggle_switch(
             canvas,
@@ -769,19 +878,41 @@ impl SettingsWindowView {
             .push(HitRegion::new(ControlId::ToggleGlobalPause, sw1));
         cy += 56.0;
 
-        // 2. 外观主题（经典三态：跟随系统 / 浅色 / 深色）
+        // 2. 语言（置于全局暂停下方，按需仅加载选中单语言资源包）
+        let c_lang = DipRect::from_xywh(x, cy, w, 46.0);
+        draw_compact_setting_card(canvas, theme, c_lang, loc.get(TextKey::GeneralLanguage), 132.0);
+        let dd_lang = DipRect::from_xywh(c_lang.right - 122.0, c_lang.top + 9.0, 108.0, 28.0);
+        let lang_open = self.open_dropdown == Some(DropdownKind::Language);
+        draw_dropdown_trigger(
+            canvas,
+            theme,
+            dd_lang,
+            active_lang.native_label(),
+            lang_open,
+            self.hovered == Some(ControlId::ToggleDropdown(DropdownKind::Language)),
+        );
+        self.hits.push(HitRegion::new(
+            ControlId::ToggleDropdown(DropdownKind::Language),
+            dd_lang,
+        ));
+        if lang_open {
+            self.dropdown_trigger_rect = Some(dd_lang);
+        }
+        cy += 56.0;
+
+        // 3. 外观主题（经典三态：跟随系统 / 浅色 / 深色）
         let c2 = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, c2, "外观主题", 186.0);
-        let seg_track = DipRect::from_xywh(c2.right - 180.0, c2.top + 9.0, 166.0, 28.0);
+        draw_compact_setting_card(canvas, theme, c2, loc.get(TextKey::GeneralTheme), 192.0);
+        let seg_track = DipRect::from_xywh(c2.right - 188.0, c2.top + 9.0, 174.0, 28.0);
         let seg_rects = [
-            DipRect::from_xywh(seg_track.left + 2.0, seg_track.top + 2.0, 66.0, 24.0),
-            DipRect::from_xywh(seg_track.left + 70.0, seg_track.top + 2.0, 46.0, 24.0),
-            DipRect::from_xywh(seg_track.left + 118.0, seg_track.top + 2.0, 46.0, 24.0),
+            DipRect::from_xywh(seg_track.left + 2.0, seg_track.top + 2.0, 68.0, 24.0),
+            DipRect::from_xywh(seg_track.left + 72.0, seg_track.top + 2.0, 49.0, 24.0),
+            DipRect::from_xywh(seg_track.left + 123.0, seg_track.top + 2.0, 49.0, 24.0),
         ];
         let seg_labels = [
-            ThemeMode::System.label(),
-            ThemeMode::Light.label(),
-            ThemeMode::Dark.label(),
+            loc.get(TextKey::ThemeSystem),
+            loc.get(TextKey::ThemeLight),
+            loc.get(TextKey::ThemeDark),
         ];
         let selected_idx = ThemeMode::ALL
             .iter()
@@ -805,16 +936,16 @@ impl SettingsWindowView {
         }
         cy += 56.0;
 
-        // 3. 开机自启（复用纯 Direct2D 下拉选择框）
+        // 4. 开机自启（复用纯 Direct2D 下拉选择框）
         let c3 = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, c3, "开机自启", 132.0);
+        draw_compact_setting_card(canvas, theme, c3, loc.get(TextKey::GeneralAutostart), 132.0);
         let dd_auto = DipRect::from_xywh(c3.right - 122.0, c3.top + 9.0, 108.0, 28.0);
         let auto_open = self.open_dropdown == Some(DropdownKind::Autostart);
         draw_dropdown_trigger(
             canvas,
             theme,
             dd_auto,
-            autostart_label(autostart),
+            loc.get(autostart_text_key(autostart)),
             auto_open,
             self.hovered == Some(ControlId::ToggleDropdown(DropdownKind::Autostart)),
         );
@@ -827,15 +958,15 @@ impl SettingsWindowView {
         }
         cy += 56.0;
 
-        // 4. 数据目录
+        // 5. 数据目录
         let c4 = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, c4, "数据目录", 104.0);
+        draw_compact_setting_card(canvas, theme, c4, loc.get(TextKey::GeneralDataDir), 104.0);
         let btn_dir = DipRect::from_xywh(c4.right - 96.0, c4.top + 9.0, 82.0, 28.0);
         draw_button(
             canvas,
             theme,
             btn_dir,
-            "打开目录",
+            loc.get(TextKey::GeneralOpenDir),
             false,
             self.hovered == Some(ControlId::OpenDataDir),
         );
@@ -843,7 +974,7 @@ impl SettingsWindowView {
             .push(HitRegion::new(ControlId::OpenDataDir, btn_dir));
         cy += 56.0;
 
-        // 5. 关于 Ergonkit + 右侧 GitHub 链接按钮（矢量链接图标）
+        // 6. 关于 Ergonkit + 右侧 GitHub 链接按钮（矢量外链图标）
         let c5 = DipRect::from_xywh(x, cy, w, 46.0);
         draw_compact_setting_card(canvas, theme, c5, &version_line, 106.0);
         let btn_github = DipRect::from_xywh(c5.right - 98.0, c5.top + 9.0, 84.0, 28.0);
@@ -858,6 +989,7 @@ impl SettingsWindowView {
             .push(HitRegion::new(ControlId::OpenGithubLink, btn_github));
         cy += 56.0;
 
+        drop(loc);
         self.paint_status_banner(canvas, theme, x, cy, w);
     }
 
@@ -869,11 +1001,14 @@ impl SettingsWindowView {
         y: f32,
         w: f32,
     ) {
+        let loc_rc = self.locale_rc();
+        let loc = loc_rc.borrow();
+
         draw_compact_page_title(
             canvas,
             theme,
             DipRect::from_xywh(x, y, w, 26.0),
-            "截图与贴图",
+            loc.get(TextKey::TabScreenshot),
         );
 
         let (enabled, smart_snap, cap_hk, quick_hk, pin_hk) = {
@@ -891,7 +1026,7 @@ impl SettingsWindowView {
 
         // 1. 启用截图与贴图
         let c1 = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, c1, "启用截图与贴图", 70.0);
+        draw_compact_setting_card(canvas, theme, c1, loc.get(TextKey::ScreenshotEnable), 70.0);
         let sw1 = DipRect::from_xywh(c1.right - 56.0, c1.top + 12.0, 42.0, 22.0);
         draw_toggle_switch(
             canvas,
@@ -906,7 +1041,7 @@ impl SettingsWindowView {
 
         // 2. 自动吸附窗口
         let c2 = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, c2, "自动吸附窗口", 70.0);
+        draw_compact_setting_card(canvas, theme, c2, loc.get(TextKey::ScreenshotSmartSnap), 70.0);
         let sw2 = DipRect::from_xywh(c2.right - 56.0, c2.top + 12.0, 42.0, 22.0);
         draw_toggle_switch(
             canvas,
@@ -926,14 +1061,15 @@ impl SettingsWindowView {
         canvas.fill_rounded_rect(c3, 8.0, theme.card_bg);
         canvas.stroke_rounded_rect(c3, 8.0, theme.card_border, 1.0);
 
-        let hk_rows: [(HotkeySlot, &str, &str); 3] = [
-            (HotkeySlot::ScreenshotCapture, "普通截图", &cap_hk),
-            (HotkeySlot::ScreenshotQuickCapture, "快速截图", &quick_hk),
-            (HotkeySlot::ScreenshotPin, "桌面贴图", &pin_hk),
+        let hk_rows: [(HotkeySlot, &str); 3] = [
+            (HotkeySlot::ScreenshotCapture, &cap_hk),
+            (HotkeySlot::ScreenshotQuickCapture, &quick_hk),
+            (HotkeySlot::ScreenshotPin, &pin_hk),
         ];
 
+        let placeholder = loc.get(TextKey::HotkeyRecordingPlaceholder);
         let recorder_w = 148.0;
-        for (idx, (slot, title, label)) in hk_rows.iter().enumerate() {
+        for (idx, (slot, label)) in hk_rows.iter().enumerate() {
             let ry = c3.top + (idx as f32) * row_h;
             if idx > 0 {
                 canvas.draw_line(
@@ -947,7 +1083,7 @@ impl SettingsWindowView {
             }
             let text_right = (c3.right - recorder_w - 22.0).max(c3.left + 84.0);
             canvas.draw_text(
-                title,
+                loc.get(slot.text_key()),
                 DipRect::new(c3.left + 14.0, ry, text_right, ry + row_h),
                 TextStyle {
                     size_dip: 13.5,
@@ -967,6 +1103,7 @@ impl SettingsWindowView {
                 theme,
                 rec_rect,
                 label,
+                placeholder,
                 self.recording_hotkey == Some(*slot),
                 self.hovered == Some(cid),
             );
@@ -974,6 +1111,7 @@ impl SettingsWindowView {
         }
         cy += hk_card_h + 10.0;
 
+        drop(loc);
         self.paint_status_banner(canvas, theme, x, cy, w);
     }
 
@@ -985,11 +1123,14 @@ impl SettingsWindowView {
         y: f32,
         w: f32,
     ) {
+        let loc_rc = self.locale_rc();
+        let loc = loc_rc.borrow();
+
         draw_compact_page_title(
             canvas,
             theme,
             DipRect::from_xywh(x, y, w, 26.0),
-            "诊断与日志",
+            loc.get(TextKey::TabDiagnostics),
         );
 
         let (active_level, is_elevated, hook_stats, build_badge) = {
@@ -1029,16 +1170,16 @@ impl SettingsWindowView {
             canvas,
             theme,
             DipRect::from_xywh(x, cy, col_w, card_h),
-            "专用内存",
+            loc.get(TextKey::DiagPrivateWs),
             &format!("{pws_mb:.2} MB"),
-            &format!("总工作集 {total_ws_mb:.1} MB"),
+            &loc.fmt1(TextKey::DiagTotalWs, &format!("{total_ws_mb:.1}")),
             ws_color,
         );
         draw_compact_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x + col_w + gap, cy, col_w, card_h),
-            "私有提交",
+            loc.get(TextKey::DiagPrivateCommit),
             &format!("{:.2} MB", health.private_bytes_mb()),
             &format!("{} KB", health.private_bytes_kb),
             theme.accent,
@@ -1052,15 +1193,19 @@ impl SettingsWindowView {
             format!("{} µs", hook_stats.p99_us)
         };
         let hook_sub = if hook_stats.samples == 0 {
-            String::from("待命")
+            loc.get(TextKey::DiagHookStandby).to_string()
         } else {
-            format!("样本 {} · 慢 {}", hook_stats.samples, hook_stats.slow_events_over_500us)
+            loc.fmt2(
+                TextKey::DiagHookSamples,
+                &hook_stats.samples.to_string(),
+                &hook_stats.slow_events_over_500us.to_string(),
+            )
         };
         draw_compact_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x, cy, col_w, card_h),
-            "Hook P99 延迟",
+            loc.get(TextKey::DiagHookP99),
             &hook_val,
             &hook_sub,
             hook_color,
@@ -1069,9 +1214,9 @@ impl SettingsWindowView {
             canvas,
             theme,
             DipRect::from_xywh(x + col_w + gap, cy, col_w, card_h),
-            "GDI / USER 句柄",
+            loc.get(TextKey::DiagHandlesGui),
             &format!("{} / {}", health.gdi_objects, health.user_objects),
-            &format!("内核句柄 {}", health.handle_count),
+            &loc.fmt1(TextKey::DiagHandlesKernel, &health.handle_count.to_string()),
             theme.status_ok,
         );
         cy += card_h + gap;
@@ -1087,9 +1232,9 @@ impl SettingsWindowView {
         };
         canvas.fill_circle(env_card.left + 15.0, env_card.top + 22.0, 3.5, perm_dot);
         let perm_text = if is_elevated {
-            "管理员 (High IL)"
+            loc.get(TextKey::DiagPermAdmin)
         } else {
-            "标准用户 (Medium IL)"
+            loc.get(TextKey::DiagPermStandard)
         };
         canvas.draw_text(
             perm_text,
@@ -1119,7 +1264,7 @@ impl SettingsWindowView {
 
         // 第 4 行：日志级别（下拉框选择）
         let log_card = DipRect::from_xywh(x, cy, w, 46.0);
-        draw_compact_setting_card(canvas, theme, log_card, "日志级别", 122.0);
+        draw_compact_setting_card(canvas, theme, log_card, loc.get(TextKey::DiagLogLevel), 122.0);
         let dd_log = DipRect::from_xywh(log_card.right - 112.0, log_card.top + 9.0, 98.0, 28.0);
         let log_open = self.open_dropdown == Some(DropdownKind::LogLevel);
         draw_dropdown_trigger(
@@ -1141,14 +1286,14 @@ impl SettingsWindowView {
 
         // 第 5 行：诊断日志（精简文案与按钮）
         let act_card = DipRect::from_xywh(x, cy, w, 48.0);
-        draw_compact_setting_card(canvas, theme, act_card, "诊断日志", 182.0);
+        draw_compact_setting_card(canvas, theme, act_card, loc.get(TextKey::DiagLogsCard), 182.0);
         let btn_export = DipRect::from_xywh(act_card.right - 174.0, act_card.top + 10.0, 76.0, 28.0);
         let btn_logs = DipRect::from_xywh(act_card.right - 90.0, act_card.top + 10.0, 76.0, 28.0);
         draw_button(
             canvas,
             theme,
             btn_export,
-            "导出快照",
+            loc.get(TextKey::DiagExportSnapshot),
             true,
             self.hovered == Some(ControlId::ExportDiagnostics),
         );
@@ -1156,7 +1301,7 @@ impl SettingsWindowView {
             canvas,
             theme,
             btn_logs,
-            "日志目录",
+            loc.get(TextKey::DiagLogsDir),
             false,
             self.hovered == Some(ControlId::OpenLogsDir),
         );
@@ -1166,6 +1311,7 @@ impl SettingsWindowView {
             .push(HitRegion::new(ControlId::OpenLogsDir, btn_logs));
         cy += 58.0;
 
+        drop(loc);
         self.paint_status_banner(canvas, theme, x, cy, w);
     }
 
@@ -1205,7 +1351,40 @@ impl SettingsWindowView {
             return;
         };
 
+        let loc_rc = self.locale_rc();
+        let loc = loc_rc.borrow();
+
         match kind {
+            DropdownKind::Language => {
+                let current = loc.language();
+                let selected_idx = AppLanguage::ALL
+                    .iter()
+                    .position(|&l| l == current)
+                    .unwrap_or(0);
+                let hovered_idx = match self.hovered {
+                    Some(ControlId::SelectLanguage(l)) => {
+                        AppLanguage::ALL.iter().position(|&x| x == l)
+                    }
+                    _ => None,
+                };
+                let labels = [
+                    AppLanguage::ALL[0].native_label(),
+                    AppLanguage::ALL[1].native_label(),
+                    AppLanguage::ALL[2].native_label(),
+                    AppLanguage::ALL[3].native_label(),
+                    AppLanguage::ALL[4].native_label(),
+                ];
+                let layout = DropdownMenuLayout::compute(trigger, viewport_h, labels.len());
+                draw_dropdown_popup(canvas, theme, &layout, &labels, selected_idx, hovered_idx);
+                self.hits
+                    .push(HitRegion::new(ControlId::DropdownMenuSurface, layout.menu_rect));
+                for (idx, &lang) in AppLanguage::ALL.iter().enumerate() {
+                    self.hits.push(HitRegion::new(
+                        ControlId::SelectLanguage(lang),
+                        layout.item_rect(idx),
+                    ));
+                }
+            }
             DropdownKind::Autostart => {
                 let current = self.shared.borrow().config.general.autostart;
                 let selected_idx = AUTOSTART_OPTIONS
@@ -1219,9 +1398,9 @@ impl SettingsWindowView {
                     _ => None,
                 };
                 let labels = [
-                    AUTOSTART_OPTIONS[0].1,
-                    AUTOSTART_OPTIONS[1].1,
-                    AUTOSTART_OPTIONS[2].1,
+                    loc.get(AUTOSTART_OPTIONS[0].1),
+                    loc.get(AUTOSTART_OPTIONS[1].1),
+                    loc.get(AUTOSTART_OPTIONS[2].1),
                 ];
                 let layout = DropdownMenuLayout::compute(trigger, viewport_h, labels.len());
                 draw_dropdown_popup(canvas, theme, &layout, &labels, selected_idx, hovered_idx);
@@ -1324,7 +1503,6 @@ impl FluentWindowDelegate for SettingsWindowView {
     }
 
     fn on_mouse_down(&mut self, pt: DipPoint) -> bool {
-        // 仅当无浮动下拉遮挡且命中滚动条区域时进入滑块拖拽
         if self.open_dropdown.is_none() {
             if let Some(sb) = self.scrollbar {
                 if sb.track_rect.contains(pt) {
@@ -1354,7 +1532,8 @@ impl FluentWindowDelegate for SettingsWindowView {
                 return false;
             }
             if let Some(
-                id @ (ControlId::SelectAutostart(_)
+                id @ (ControlId::SelectLanguage(_)
+                | ControlId::SelectAutostart(_)
                 | ControlId::SelectLogLevel(_)
                 | ControlId::ToggleDropdown(_)),
             ) = hit
@@ -1362,7 +1541,6 @@ impl FluentWindowDelegate for SettingsWindowView {
                 self.handle_click(id);
                 return true;
             }
-            // 下拉展开时点击外部任意位置先收起下拉，不误触发底层开关
             self.open_dropdown = None;
             return true;
         }
@@ -1374,9 +1552,10 @@ impl FluentWindowDelegate for SettingsWindowView {
             self.handle_click(id);
             return true;
         }
-        // 点击空白处退出快捷键录制态并恢复已注册热键
         if self.cancel_hotkey_recording() {
-            self.status_banner = Some(String::from("已取消快捷键录制"));
+            let loc_rc = self.locale_rc();
+            let loc = loc_rc.borrow();
+            self.status_banner = Some(loc.get(TextKey::HotkeyCancelled).to_string());
             return true;
         }
         false
@@ -1409,7 +1588,9 @@ impl FluentWindowDelegate for SettingsWindowView {
         };
         if vk == 0x1B {
             self.cancel_hotkey_recording();
-            self.status_banner = Some(String::from("已取消快捷键录制"));
+            let loc_rc = self.locale_rc();
+            let loc = loc_rc.borrow();
+            self.status_banner = Some(loc.get(TextKey::HotkeyCancelled).to_string());
             return true;
         }
         if HotkeySpec::is_modifier_vk(vk) {
@@ -1437,7 +1618,9 @@ impl FluentWindowDelegate for SettingsWindowView {
             dirty = true;
         }
         if self.cancel_hotkey_recording() {
-            self.status_banner = Some(String::from("已自动退出快捷键录制"));
+            let loc_rc = self.locale_rc();
+            let loc = loc_rc.borrow();
+            self.status_banner = Some(loc.get(TextKey::HotkeyFocusLost).to_string());
             dirty = true;
         }
         dirty
@@ -1494,9 +1677,10 @@ pub fn build_shared_state(
     config: AppConfig,
     paths: AppPaths,
     logger: AsyncLogger,
+    locale: Rc<RefCell<LocaleCatalog>>,
 ) -> Rc<RefCell<AppSharedState>> {
     let os_info = query_windows_version();
-    let pin_mgr = PinWindowManager::new(logger.clone());
+    let pin_mgr = PinWindowManager::new(logger.clone(), Rc::clone(&locale));
     let screenshot = Rc::new(ScreenshotCoordinator::new(pin_mgr, logger.clone()));
     Rc::new(RefCell::new(AppSharedState {
         app_version: app_version.to_string(),
@@ -1506,6 +1690,7 @@ pub fn build_shared_state(
         config,
         paths,
         logger,
+        locale,
         hook_histogram: LatencyHistogram::new(),
         leak_detector: HandleLeakDetector::new(),
         screenshot,

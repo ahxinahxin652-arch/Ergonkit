@@ -8,12 +8,13 @@
 ## 关键入口与核心数据模型
 
 - **纯逻辑与配置层（`crates/ergonkit-core/src/common/` & `motion/`）**：
-  - `config.rs`：`AppConfig`（`CURRENT_SCHEMA_VERSION = 2`，含常规、`ThemeMode` 经典三态外观主题、普通/快速截图与贴图三项可自定义热键、手势规则表、连点器、日志级别配置）、`HotkeySlot` 合法性/应用内冲突校验与 `ConfigMigrator`（v0/v1 → v2 向前无损迁移）
+  - `config.rs`：`AppConfig`（`CURRENT_SCHEMA_VERSION = 2`，含常规、`ThemeMode` 经典三态外观主题、`language: Option<AppLanguage>` 自动跟随系统/显式语言偏好、普通/快速截图与贴图三项可自定义热键、手势规则表、连点器、日志级别配置）、`HotkeySlot` 合法性/应用内冲突校验与 `ConfigMigrator`（v0/v1 → v2 向前无损迁移）
+  - `i18n.rs`：`AppLanguage`（`en` / `zh-CN` / `zh-TW` / `ja` / `ko` 五语言 BCP-47 映射与默认回退英文）、`TextKey` 与单一连续内存池 `LocaleCatalog`（仅占 1 次堆分配 ~3 KB，零 `HashMap`；全进程共用 1 份 `Rc<RefCell<LocaleCatalog>>`，切语言即 Drop 释放旧 Arena）
   - `motion.rs`：`MotionConfig`（统一定义浮层渐入 `90 ms`、控件按压回弹 `120 ms`、标签页切换 `140 ms` 等干脆无拖影参数与三次贝塞尔曲线）
   - `log_model.rs`：`LogLevel`、`LogDomain`（8 域枚举）、定长零堆分配 `LogRecord`、`DiagnosticsFormatter`（纯文本诊断快照格式化，可全量单测）
 - **纯原生 UI 微内核（`crates/ergonkit-ui/src/`）**：
-  - `theme/mod.rs`：`FluentTheme`（支持 `ThemeMode::System / Light / Dark` 三态切换，监听 `WM_SETTINGCHANGE` 自动响应系统深浅色并同步 `DWMWA_USE_IMMERSIVE_DARK_MODE` 标题栏）
-  - `widgets/`：`draw_toggle_switch`、`draw_compact_setting_card`、`draw_segmented_control`（三态主题分段条）、`draw_dropdown_trigger` / `draw_dropdown_popup`（零额外 HWND 纯 Direct2D 下拉选择器，带底部越界自动上翻）、`draw_link_button`（纯矢量外链图标）、`draw_vertical_scrollbar` / `ScrollBarMetrics`（按真实内容高度动态显隐与拖拽）、`draw_hotkey_recorder`、`paint_annotation_toolbar`、`draw_nav_item`（支持未开放页禁用态）、`draw_compact_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，复用 `TextFormatCache` 与 `utf16_scratch` 临时缓冲，**零 WebView2 / 零 D3D11 常驻**）
+  - `theme/mod.rs`：`FluentTheme`（支持 `ThemeMode::System / Light / Dark` 三态切换，浅色模式采用清新柔和淡蓝色系表面与控件，监听 `WM_SETTINGCHANGE` 自动响应系统深浅色并同步 `DWMWA_USE_IMMERSIVE_DARK_MODE` 标题栏）
+  - `widgets/`：`draw_toggle_switch`、`draw_compact_setting_card`、`draw_segmented_control`（三态主题分段条）、`draw_dropdown_trigger` / `draw_dropdown_popup`（零额外 HWND 纯 Direct2D 下拉选择器，去除左侧蓝条改为柔和淡蓝选中胶囊）、`draw_link_button`（纯矢量外链图标）、`draw_vertical_scrollbar` / `ScrollBarMetrics`（按真实内容高度动态显隐与拖拽）、`draw_hotkey_recorder`、`paint_annotation_toolbar`、`draw_nav_item`（去除左侧蓝条，支持未开放页禁用态）、`draw_compact_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，复用 `TextFormatCache` 与 `utf16_scratch` 临时缓冲，按当前语言动态切换 DirectWrite 排版区域，**零 WebView2 / 零 D3D11 常驻**）
 - **日志与诊断采集层（`crates/ergonkit-platform/src/diagnostics/`）**：
   - `async_logger.rs`：`AsyncLogger`（无锁有界 MPSC 环形缓冲 + 独立低优先级 `LogWriterThread` + `5 MB × 5` 自动轮转 + 动态原子 `AtomicU8` 日志级别热切换）
   - `perf_metrics.rs`：`PerfMetricsRegistry`（Hook 延迟对数分桶直方图 `P50/P95/P99`、抓屏耗时、连点漂移统计）
@@ -39,6 +40,9 @@
 - **绝对禁止引入 Web 引擎**：`ergonkit-ui` 严禁依赖 WebView2、Chromium、CEF 或任何 JS 引擎；所有设置页、截图工具栏与连点迷你条共享同一套轻量 Direct2D 微控件。
 - **句柄与内存泄露自动红线**：每次开关重型窗口（设置页 / 截图遮罩）后，若连续 3 次采样发现 `gdi_objects` 或 `user_objects` 单调净增，自动写入 `[UI] level=ERROR suspected_handle_leak=true`，在开发阶段第一时间暴露资源未释放问题。
 - **配置文件损坏自愈**：若 `config.json` 因外部编辑出现 JSON 语法错误，启动时自动将损坏文件备份为 `config.corrupted_YYYYMMDD_HHMMSS.json`、回退默认配置并记录 `[CONFIG] level=ERROR`，绝不导致程序启动闪退。
+- **按需单语言资源与 PE 惰性分页隔离（`assets/locales/*.lang` + `ergonkit-app/build.rs` + `ergonkit-platform/src/win32/locale.rs`）**：
+  - 5 套语言包（`en` / `zh-CN` / `zh-TW` / `ja` / `ko`）以独立文件存放，经 `rc.exe` 分别嵌入 PE `.rsrc` 节独立 `RT_RCDATA` 资源 ID（`201..=205`），亦支持程序目录 `locales/<code>.lang` 外置覆盖；
+  - 启动按 `GetUserDefaultLocaleName` 自动匹配系统语言（无法识别回退 `English`），严格仅读取并解析当前选中的 1 种语言，未选中的其余 4 种语言由 Windows 惰性分页永不载入工作集与堆内存；切换语言原地替换共享 `LocaleCatalog` 并即时释放旧语言 Arena，同步刷新设置窗标题/DirectWrite 排版区域、托盘提示与菜单及贴图右键菜单。
 - **绿色便携与模块化本地目录兼容（`crates/ergonkit-platform/src/win32/paths.rs`）**：
   - 开发期使用仓库根目录 `config.local.json`、`.logs/` 与 `data/pins/`；
   - 绿色便携包（由 `scripts/package-portable.ps1` 产出 `dist/Ergonkit-vX.Y.Z-win64-portable.zip`）或同目录存在 `.portable`/`config.json`/`data/` 且具备写权限时，全部文件自包含于程序同级目录（`config.json`、`logs/`、`data/pins/`）；

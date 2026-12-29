@@ -10,7 +10,8 @@ use std::mem::size_of;
 use std::rc::Rc;
 
 use ergonkit_core::common::{
-    dip_to_physical, DipPoint, ErgonError, ErgonResult, HotkeySpec, PhysicalSize, STANDARD_DPI,
+    dip_to_physical, DipPoint, ErgonError, ErgonResult, HotkeySpec, LocaleCatalog, PhysicalSize,
+    STANDARD_DPI,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -26,7 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, IsIconic, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW,
     CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_NO, MSG,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
@@ -85,6 +87,10 @@ pub struct HostControlHandle {
 impl HostControlHandle {
     pub fn set_tray_paused(&self, paused: bool) {
         self.tray.borrow_mut().set_paused(paused);
+    }
+
+    pub fn refresh_tray_locale(&self) {
+        self.tray.borrow().refresh_tooltip();
     }
 
     pub fn set_tray_pin_counts(&self, active_pins: usize, closed_pins: usize) {
@@ -188,6 +194,7 @@ struct HostWindowState<'a> {
 /// 启动后台隐藏消息窗口、托盘与纯事件驱动 Win32 消息循环（空载 0% CPU）
 pub fn run_tray_host_loop(
     initial_paused: bool,
+    locale: Rc<RefCell<LocaleCatalog>>,
     on_ready: impl FnOnce(&mut HostRuntimeContext),
     handler: &mut dyn HostEventHandler,
 ) -> ErgonResult<()> {
@@ -228,7 +235,7 @@ pub fn run_tray_host_loop(
     }
     .map_err(|e| ErgonError::platform("CreateWindowExW(Host)", Some(e.code().0 as u32), e.message()))?;
 
-    let tray = Rc::new(RefCell::new(TrayHost::create(hwnd, initial_paused)?));
+    let tray = Rc::new(RefCell::new(TrayHost::create(hwnd, initial_paused, locale)?));
     let hotkeys = Rc::new(RefCell::new(HotkeyManager::new(hwnd)));
 
     let taskbar_msg_name = to_wide_null("TaskbarCreated");
@@ -396,6 +403,7 @@ pub struct FluentWindowOptions {
     pub resizable: bool,
     pub topmost: bool,
     pub initial_dark: Option<bool>,
+    pub initial_locale: &'static str,
     pub timer_ms: Option<u32>,
 }
 
@@ -500,6 +508,30 @@ impl FluentWindowHandle {
             if let Some(interval) = interval_ms {
                 let _ = SetTimer(Some(self.hwnd), FLUENT_TIMER_ID, interval.max(200), None);
             }
+        }
+    }
+
+    /// 即时更新 Win32 原生窗口标题栏文本（供语言热切换同步刷新标题）
+    pub fn set_title(&self, title: &str) {
+        let wide = to_wide_null(title);
+        // SAFETY: self.hwnd 为有效存活窗口句柄，wide 为 NUL 结尾宽字符串
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, as_pcwstr(&wide));
+        }
+    }
+
+    /// 即时切换 DirectWrite 排版区域并重绘（保障简/繁/日/韩字形各自精准显示）
+    pub fn set_text_locale(&self, bcp47: &str) {
+        // SAFETY: 在主 UI 线程刷新 Direct2D 文本格式缓存区域并标记重绘
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut FluentWindowInner;
+            if !ptr.is_null() {
+                let state = &mut *ptr;
+                if let Some(surface) = state.surface.as_mut() {
+                    surface.set_locale(bcp47);
+                }
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -651,7 +683,8 @@ pub fn create_fluent_window(
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1) as u32;
         let ch = (rc.bottom - rc.top).max(1) as u32;
-        if let Ok(surface) = D2dWindowSurface::create(hwnd, cw, ch, state.dpi) {
+        if let Ok(mut surface) = D2dWindowSurface::create(hwnd, cw, ch, state.dpi) {
+            surface.set_locale(options.initial_locale);
             state.surface = Some(surface);
         }
 

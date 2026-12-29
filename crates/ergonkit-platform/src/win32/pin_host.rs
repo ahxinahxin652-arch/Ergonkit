@@ -5,11 +5,15 @@
 //! @author Ahxin
 //! @date 2026-12-29
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{forget, size_of};
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use ergonkit_core::common::{ErgonError, ErgonResult, PhysicalPoint, PhysicalSize};
+use ergonkit_core::common::{
+    ErgonError, ErgonResult, LocaleCatalog, PhysicalPoint, PhysicalSize, TextKey,
+};
 use ergonkit_core::screenshot::{AnnotationItem, BgraImage};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -563,6 +567,7 @@ struct PinWindowInner {
     mosaic_bitmap: Option<(u64, ID2D1Bitmap)>,
     text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
+    locale: Rc<RefCell<LocaleCatalog>>,
     delegate: Box<dyn PinWindowDelegate>,
 }
 
@@ -657,6 +662,7 @@ impl PinWindowInner {
 /// 创建无边框置顶桌面悬浮贴图窗口（默认不挂冗余 WS_EX_LAYERED，仅半透明时按需启用）
 pub fn create_pin_window(
     pin_id: u64,
+    locale: Rc<RefCell<LocaleCatalog>>,
     delegate: Box<dyn PinWindowDelegate>,
 ) -> ErgonResult<PinWindowHandle> {
     let class_name = to_wide_null("Ergonkit.DesktopPinWindow");
@@ -696,6 +702,7 @@ pub fn create_pin_window(
         mosaic_bitmap: None,
         text_formats: TextFormatCache::new(),
         current_cursor: OverlayCursor::SizeAll,
+        locale,
         delegate,
     });
     let inner_ptr = Box::into_raw(inner);
@@ -908,7 +915,8 @@ unsafe extern "system" fn pin_wnd_proc(
             let (resp, menu_opt) = state.delegate.on_right_up();
             apply_pin_response(hwnd, resp);
             if let Some(menu_state) = menu_opt {
-                show_pin_context_menu(hwnd, menu_state);
+                let loc = state.locale.borrow();
+                show_pin_context_menu(hwnd, menu_state, &loc);
             }
             LRESULT(0)
         }
@@ -1070,7 +1078,7 @@ fn decode_pin_menu_command(raw: usize) -> Option<PinMenuCommand> {
 }
 
 /// 弹出四分区 + 二级子菜单结构的贴图右键菜单（严格遵守 Win32 子菜单所有权移交规范，零句柄泄露）
-fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
+fn show_pin_context_menu(hwnd: HWND, state: PinMenuState, loc: &LocaleCatalog) {
     // SAFETY: 创建根弹出菜单，由 OwnedMenu 在函数返回时自动递归销毁全部已挂载子菜单
     let Ok(raw_menu) = (unsafe { CreatePopupMenu() }) else {
         return;
@@ -1080,8 +1088,8 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
     };
 
     // === 区域 1：复制 / 另存为 ===
-    append_item(&menu, MF_STRING, CMD_PIN_COPY, "复制 (Ctrl+C)");
-    append_item(&menu, MF_STRING, CMD_PIN_SAVE, "另存为... (Ctrl+S)");
+    append_item(&menu, MF_STRING, CMD_PIN_COPY, loc.get(TextKey::PinCopy));
+    append_item(&menu, MF_STRING, CMD_PIN_SAVE, loc.get(TextKey::PinSaveAs));
     append_sep(&menu);
 
     // === 区域 2：工具栏 / 轮廓 / 缩放(二级) / 透明度(二级) ===
@@ -1091,7 +1099,12 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
         } else {
             MF_UNCHECKED
         };
-    append_item(&menu, tb_flag, CMD_PIN_TOGGLE_TOOLBAR, "工具栏");
+    append_item(
+        &menu,
+        tb_flag,
+        CMD_PIN_TOGGLE_TOOLBAR,
+        loc.get(TextKey::PinToolbar),
+    );
 
     let border_flag = MF_STRING
         | if state.show_border {
@@ -1099,7 +1112,12 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
         } else {
             MF_UNCHECKED
         };
-    append_item(&menu, border_flag, CMD_PIN_TOGGLE_BORDER, "轮廓");
+    append_item(
+        &menu,
+        border_flag,
+        CMD_PIN_TOGGLE_BORDER,
+        loc.get(TextKey::PinBorder),
+    );
 
     if let Some(zoom_sub) = create_popup_owned() {
         for (pct, cmd) in [
@@ -1121,10 +1139,15 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
             &zoom_sub,
             MF_STRING | MF_GRAYED,
             0,
-            &format!("当前缩放率：{}%", state.scale_percent),
+            &loc.fmt1(TextKey::PinCurrentZoom, &state.scale_percent.to_string()),
         );
-        append_item(&zoom_sub, MF_STRING, CMD_PIN_SCALE_RESET, "重置");
-        append_submenu(&menu, zoom_sub, "缩放");
+        append_item(
+            &zoom_sub,
+            MF_STRING,
+            CMD_PIN_SCALE_RESET,
+            loc.get(TextKey::PinReset),
+        );
+        append_submenu(&menu, zoom_sub, loc.get(TextKey::PinZoom));
     }
 
     if let Some(opacity_sub) = create_popup_owned() {
@@ -1146,72 +1169,105 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState) {
             &opacity_sub,
             MF_STRING | MF_GRAYED,
             0,
-            &format!("当前透明度：{}%", state.opacity_percent),
+            &loc.fmt1(
+                TextKey::PinCurrentOpacity,
+                &state.opacity_percent.to_string(),
+            ),
         );
-        append_item(&opacity_sub, MF_STRING, CMD_PIN_OPACITY_RESET, "重置");
-        append_submenu(&menu, opacity_sub, "透明度");
+        append_item(
+            &opacity_sub,
+            MF_STRING,
+            CMD_PIN_OPACITY_RESET,
+            loc.get(TextKey::PinReset),
+        );
+        append_submenu(&menu, opacity_sub, loc.get(TextKey::PinOpacity));
     }
 
     append_sep(&menu);
 
     // === 区域 3：关闭 / 销毁 ===
-    append_item(&menu, MF_STRING, CMD_PIN_CLOSE, "关闭");
-    append_item(&menu, MF_STRING, CMD_PIN_DESTROY, "销毁");
+    append_item(&menu, MF_STRING, CMD_PIN_CLOSE, loc.get(TextKey::PinClose));
+    append_item(
+        &menu,
+        MF_STRING,
+        CMD_PIN_DESTROY,
+        loc.get(TextKey::PinDestroy),
+    );
 
     append_sep(&menu);
 
     // === 区域 4：当前原图像素（333x111）▶ 二级菜单显示图片基本信息 ===
     let pixel_title = format!("{}×{}", state.base_width, state.base_height);
     if let Some(info_sub) = create_popup_owned() {
-        let mem_mb = (state.base_memory_bytes as f64) / (1024.0 * 1024.0);
+        let mem_mb = format!("{:.2}", (state.base_memory_bytes as f64) / (1024.0 * 1024.0));
         append_item(
             &info_sub,
             MF_STRING | MF_GRAYED,
             0,
-            &format!("原始像素：{} × {} px", state.base_width, state.base_height),
-        );
-        append_item(
-            &info_sub,
-            MF_STRING | MF_GRAYED,
-            0,
-            &format!(
-                "当前显示：{} × {} px（{}%）",
-                state.current_width, state.current_height, state.scale_percent
+            &loc.fmt2(
+                TextKey::PinInfoOrig,
+                &state.base_width.to_string(),
+                &state.base_height.to_string(),
             ),
         );
         append_item(
             &info_sub,
             MF_STRING | MF_GRAYED,
             0,
-            &format!("屏幕坐标：({}, {})", state.origin.x, state.origin.y),
-        );
-        append_item(
-            &info_sub,
-            MF_STRING | MF_GRAYED,
-            0,
-            &format!("不透明度：{}%", state.opacity_percent),
-        );
-        append_item(
-            &info_sub,
-            MF_STRING | MF_GRAYED,
-            0,
-            &format!(
-                "轮廓边框：{}",
-                if state.show_border { "开启" } else { "关闭" }
+            &loc.fmt3(
+                TextKey::PinInfoDisplay,
+                &state.current_width.to_string(),
+                &state.current_height.to_string(),
+                &state.scale_percent.to_string(),
             ),
         );
         append_item(
             &info_sub,
             MF_STRING | MF_GRAYED,
             0,
-            &format!("已绘标注：{} 项", state.annotation_count),
+            &loc.fmt2(
+                TextKey::PinInfoPos,
+                &state.origin.x.to_string(),
+                &state.origin.y.to_string(),
+            ),
         );
-        append_item(&info_sub, MF_STRING | MF_GRAYED, 0, "像素格式：32-bit BGRA");
         append_item(
             &info_sub,
             MF_STRING | MF_GRAYED,
             0,
-            &format!("底图占用：{mem_mb:.2} MB"),
+            &loc.fmt1(TextKey::PinInfoOpacity, &state.opacity_percent.to_string()),
+        );
+        let border_state = if state.show_border {
+            loc.get(TextKey::PinInfoOn)
+        } else {
+            loc.get(TextKey::PinInfoOff)
+        };
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &loc.fmt1(TextKey::PinInfoBorder, border_state),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &loc.fmt1(
+                TextKey::PinInfoAnnotations,
+                &state.annotation_count.to_string(),
+            ),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            loc.get(TextKey::PinInfoFormat),
+        );
+        append_item(
+            &info_sub,
+            MF_STRING | MF_GRAYED,
+            0,
+            &loc.fmt1(TextKey::PinInfoMem, &mem_mb),
         );
         append_submenu(&menu, info_sub, &pixel_title);
     }

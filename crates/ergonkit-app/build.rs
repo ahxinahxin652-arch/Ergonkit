@@ -21,10 +21,21 @@ fn main() {
     };
     let root_cargo = repo_root.join("Cargo.toml");
     let manifest_src = repo_root.join("assets").join("manifests").join("ergonkit.manifest");
+    let locales_dir = repo_root.join("assets").join("locales");
+    let locale_entries: [(u16, &str); 5] = [
+        (201, "en.lang"),
+        (202, "zh-CN.lang"),
+        (203, "zh-TW.lang"),
+        (204, "ja.lang"),
+        (205, "ko.lang"),
+    ];
 
     println!("cargo:rerun-if-changed={}", root_cargo.display());
     println!("cargo:rerun-if-changed={}", manifest_src.display());
     println!("cargo:rerun-if-changed=build.rs");
+    for (_, file) in &locale_entries {
+        println!("cargo:rerun-if-changed={}", locales_dir.join(file).display());
+    }
 
     let cargo_text = match fs::read_to_string(&root_cargo) {
         Ok(t) => t,
@@ -61,12 +72,26 @@ fn main() {
         panic!("写入应用图标失败: {e}");
     }
 
-    // 3. 生成 Win32 资源脚本 .rc（内嵌 VERSIONINFO + RT_MANIFEST + 主图标）
+    // 3. 拼装独立 RCDATA 多语言资源条目（每种语言独立资源 ID，Windows 按需惰性分页，未选语言不入内存）
+    let mut locale_rc_lines = String::new();
+    for (res_id, file) in &locale_entries {
+        let locale_path = locales_dir.join(file);
+        if !locale_path.is_file() {
+            panic!("缺少语言资源文件: {}", locale_path.display());
+        }
+        locale_rc_lines.push_str(&format!(
+            "{res_id} RCDATA \"{path}\"\n",
+            path = escape_rc_path(&locale_path)
+        ));
+    }
+
+    // 4. 生成 Win32 资源脚本 .rc（内嵌 VERSIONINFO + RT_MANIFEST + 主图标 + 独立多语言 RCDATA）
     let rc_content = format!(
         r#"#pragma code_page(65001)
 
 1 ICON "{ico}"
 1 24 "{manifest}"
+{locale_rc}
 
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},{version_code}
@@ -99,6 +124,7 @@ END
 "#,
         ico = escape_rc_path(&out_ico),
         manifest = escape_rc_path(&out_manifest),
+        locale_rc = locale_rc_lines,
         major = major,
         minor = minor,
         patch = patch,

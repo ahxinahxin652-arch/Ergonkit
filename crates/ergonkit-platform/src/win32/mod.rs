@@ -7,6 +7,7 @@
 
 pub mod clock;
 pub mod hotkey;
+pub mod locale;
 pub mod overlay_host;
 pub mod paths;
 pub mod pin_host;
@@ -21,6 +22,7 @@ pub mod window_host;
 pub use crate::graphics::AsyncUiaProber;
 pub use clock::SystemClock;
 pub use hotkey::{HotkeyAction, HotkeyManager};
+pub use locale::{detect_system_language, load_locale_on_demand, LocaleSource};
 pub use overlay_host::{
     create_screenshot_overlay_window, read_current_key_modifiers, KeyModifiers, OverlayCanvas,
     OverlayCursor, OverlayResponse, OverlayWindowDelegate, OverlayWindowHandle,

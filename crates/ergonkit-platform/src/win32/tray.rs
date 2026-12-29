@@ -1,12 +1,15 @@
 //! 系统托盘常驻图标与顶层「全局暂停」快捷菜单
 //!
-//! @description 封装 Shell_NotifyIconW 托盘驻留、TaskbarCreated 自动重建，以及包含顶层一键「全局暂停」的原生右键菜单
+//! @description 封装 Shell_NotifyIconW 托盘驻留、TaskbarCreated 自动重建，以及复用共享单语言 LocaleCatalog 的原生右键菜单；
+//!              开启「全局暂停」时自动灰显禁用托盘内的截图与贴图快捷入口
 //! @author Ahxin
-//! @date 2026-12-28
+//! @date 2026-12-29
 
+use std::cell::RefCell;
 use std::mem::size_of;
+use std::rc::Rc;
 
-use ergonkit_core::common::{ErgonError, ErgonResult};
+use ergonkit_core::common::{ErgonError, ErgonResult, LocaleCatalog, TextKey};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -17,8 +20,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, GetCursorPos, LoadIconW, LoadImageW, PostMessageW,
     SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_SHARED, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
@@ -33,13 +36,13 @@ const TRAY_ICON_UID: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum TrayMenuCommand {
-    /// 顶层一键「全局暂停（同时挂起手势与连点）」
+    /// 顶层一键「全局暂停（挂起全局热键、截图贴图及全部效率功能）」
     ToggleGlobalPause = 2001,
     /// 打开原生设置窗口
     OpenSettings = 2002,
     /// 一键导出三维度诊断快照
     ExportDiagnostics = 2003,
-    /// 打开 .logs/ 目录
+    /// 打开日志目录
     OpenLogsFolder = 2004,
     /// 安全退出 Ergonkit
     ExitApp = 2005,
@@ -75,9 +78,9 @@ impl TrayMenuCommand {
 
 /// 系统托盘宿主（Drop 时自动执行 NIM_DELETE 清理残影图标）
 ///
-/// @description 监听全局暂停态以实时更新托盘悬停提示，并在资源管理器重启时自动重建图标
+/// @description 共享应用唯一的按需单语言 LocaleCatalog，实时同步全局暂停状态与多语言托盘提示
 /// @author Ahxin
-/// @date 2026-12-28
+/// @date 2026-12-29
 pub struct TrayHost {
     hwnd: HWND,
     icon: HICON,
@@ -88,11 +91,16 @@ pub struct TrayHost {
     capture_hotkey_label: String,
     quick_capture_hotkey_label: String,
     pin_hotkey_label: String,
+    locale: Rc<RefCell<LocaleCatalog>>,
 }
 
 impl TrayHost {
     /// 在系统托盘创建 Ergonkit 图标
-    pub fn create(hwnd: HWND, initial_paused: bool) -> ErgonResult<Self> {
+    pub fn create(
+        hwnd: HWND,
+        initial_paused: bool,
+        locale: Rc<RefCell<LocaleCatalog>>,
+    ) -> ErgonResult<Self> {
         let icon = load_embedded_app_icon();
         let mut host = Self {
             hwnd,
@@ -104,6 +112,7 @@ impl TrayHost {
             capture_hotkey_label: String::from("F1"),
             quick_capture_hotkey_label: String::from("Shift+F1"),
             pin_hotkey_label: String::from("F3"),
+            locale,
         };
         host.add_to_tray()?;
         Ok(host)
@@ -141,6 +150,11 @@ impl TrayHost {
     /// 同步全局暂停状态并刷新托盘提示文案
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.refresh_tooltip();
+    }
+
+    /// 刷新托盘悬停提示（语言热切换或暂停态变更时调用）
+    pub fn refresh_tooltip(&self) {
         if self.added {
             let data = self.build_notify_data();
             // SAFETY: 更新已添加的托盘图标悬停提示
@@ -150,7 +164,7 @@ impl TrayHost {
         }
     }
 
-    /// 弹出托盘右键菜单（顶层为一键「全局暂停」开关）
+    /// 弹出托盘右键菜单（全局暂停开启时自动灰显禁用截图与贴图触发项）
     pub fn show_context_menu(&self) -> ErgonResult<()> {
         // SAFETY: CreatePopupMenu 创建临时弹出菜单，由 OwnedMenu 在函数返回时自动 DestroyMenu
         let raw_menu = unsafe { CreatePopupMenu() }.map_err(|e| {
@@ -164,70 +178,91 @@ impl TrayHost {
             ));
         };
 
+        let loc = self.locale.borrow();
         let pause_flags = MF_STRING | if self.paused { MF_CHECKED } else { MF_UNCHECKED };
         let pause_text = if self.paused {
-            "全局暂停（已暂停：手势与连点已挂起）"
+            loc.get(TextKey::TrayGlobalPauseActive)
         } else {
-            "全局暂停（挂起手势与连点）"
+            loc.get(TextKey::TrayGlobalPause)
         };
         append_menu_item(&menu, pause_flags, TrayMenuCommand::ToggleGlobalPause, pause_text);
         append_separator(&menu);
+
+        let action_flags = if self.paused {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
         append_menu_item(
             &menu,
-            MF_STRING,
+            action_flags,
             TrayMenuCommand::StartScreenshot,
-            &format!("普通截图 ({})", self.capture_hotkey_label),
+            &loc.fmt1(TextKey::TrayScreenshot, &self.capture_hotkey_label),
         );
         append_menu_item(
             &menu,
-            MF_STRING,
+            action_flags,
             TrayMenuCommand::StartQuickScreenshot,
-            &format!("快速截图 ({})", self.quick_capture_hotkey_label),
+            &loc.fmt1(
+                TextKey::TrayQuickScreenshot,
+                &self.quick_capture_hotkey_label,
+            ),
         );
         append_menu_item(
             &menu,
-            MF_STRING,
+            action_flags,
             TrayMenuCommand::PinFromClipboard,
-            &format!("剪贴板贴图 ({})", self.pin_hotkey_label),
+            &loc.fmt1(TextKey::TrayPinClipboard, &self.pin_hotkey_label),
         );
         if self.closed_pins > 0 {
             append_menu_item(
                 &menu,
                 MF_STRING,
                 TrayMenuCommand::RestoreClosedPins,
-                &format!("恢复已关闭的贴图 ({})", self.closed_pins),
+                &loc.fmt1(TextKey::TrayRestorePins, &self.closed_pins.to_string()),
             );
         }
         if self.active_pins > 0 || self.closed_pins > 0 {
+            let total = self.active_pins + self.closed_pins;
             append_menu_item(
                 &menu,
                 MF_STRING,
                 TrayMenuCommand::DestroyAllPins,
-                &format!("销毁全部桌面贴图 ({})", self.active_pins + self.closed_pins),
+                &loc.fmt1(TextKey::TrayDestroyAllPins, &total.to_string()),
             );
         }
         append_separator(&menu);
-        append_menu_item(&menu, MF_STRING, TrayMenuCommand::OpenSettings, "打开设置...");
+        append_menu_item(
+            &menu,
+            MF_STRING,
+            TrayMenuCommand::OpenSettings,
+            loc.get(TextKey::TrayOpenSettings),
+        );
         append_menu_item(
             &menu,
             MF_STRING,
             TrayMenuCommand::ExportDiagnostics,
-            "导出诊断快照",
+            loc.get(TextKey::TrayExportDiagnostics),
         );
         append_menu_item(
             &menu,
             MF_STRING,
             TrayMenuCommand::OpenLogsFolder,
-            "打开日志目录 (.logs)",
+            loc.get(TextKey::TrayOpenLogs),
         );
         append_separator(&menu);
-        append_menu_item(&menu, MF_STRING, TrayMenuCommand::ExitApp, "退出 Ergonkit");
+        append_menu_item(
+            &menu,
+            MF_STRING,
+            TrayMenuCommand::ExitApp,
+            loc.get(TextKey::TrayExit),
+        );
+        drop(loc);
 
         let mut pt = POINT::default();
         // SAFETY: 获取当前鼠标物理坐标用于定位右键菜单
         unsafe {
             let _ = GetCursorPos(&mut pt);
-            // 按 Win32 托盘规范先将宿主窗设为前景，保证点击菜单外区域时自动收起
             let _ = SetForegroundWindow(self.hwnd);
             let _ = TrackPopupMenu(
                 menu.raw(),
@@ -254,10 +289,11 @@ impl TrayHost {
             ..Default::default()
         };
 
+        let loc = self.locale.borrow();
         let tip = if self.paused {
-            "Ergonkit（全局已暂停）"
+            loc.get(TextKey::TrayTipPaused)
         } else {
-            "Ergonkit — 轻量效率工具集"
+            loc.get(TextKey::TrayTipRunning)
         };
         let encoded: Vec<u16> = tip.encode_utf16().collect();
         let max_len = data.szTip.len().saturating_sub(1);
@@ -292,7 +328,6 @@ pub fn load_embedded_app_icon() -> HICON {
     unsafe {
         if let Ok(module) = GetModuleHandleW(None) {
             let hinst = HINSTANCE(module.0);
-            // Win32 MAKEINTRESOURCEW(1) 整型资源标识
             let icon_res_id = PCWSTR(std::ptr::without_provenance::<u16>(1));
             if let Ok(handle) = LoadImageW(
                 Some(hinst),

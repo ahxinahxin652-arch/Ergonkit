@@ -39,7 +39,7 @@ pub fn hit_test<Id: Copy>(regions: &[HitRegion<Id>], pt: DipPoint) -> Option<Id>
         .map(|r| r.id)
 }
 
-/// 绘制左侧导航项（支持选中强调竖条、悬停态与未开放功能禁用灰态）
+/// 绘制左侧导航项（纯粹淡蓝柔和胶囊选中态，无左侧竖条；支持未开放功能禁用灰态）
 pub fn draw_nav_item(
     canvas: &mut dyn Canvas2D,
     theme: &FluentTheme,
@@ -52,13 +52,6 @@ pub fn draw_nav_item(
     if !disabled {
         if selected {
             canvas.fill_rounded_rect(rect, 6.0, theme.nav_selected_bg);
-            let pill = DipRect::from_xywh(
-                rect.left + 3.0,
-                rect.top + 8.0,
-                3.0,
-                (rect.height() - 16.0).max(8.0),
-            );
-            canvas.fill_rounded_rect(pill, 1.5, theme.accent);
         } else if hovered {
             canvas.fill_rounded_rect(rect, 6.0, theme.nav_hover_bg);
         }
@@ -80,6 +73,8 @@ pub fn draw_nav_item(
             wrap: false,
             color: if disabled {
                 theme.text_disabled
+            } else if selected {
+                theme.accent
             } else {
                 theme.text_primary
             },
@@ -407,13 +402,6 @@ pub fn draw_dropdown_popup(
 
         if is_selected {
             canvas.fill_rounded_rect(item_r, 5.0, theme.nav_selected_bg);
-            let pill = DipRect::from_xywh(
-                item_r.left + 2.0,
-                item_r.top + 6.0,
-                2.5,
-                (item_r.height() - 12.0).max(6.0),
-            );
-            canvas.fill_rounded_rect(pill, 1.25, theme.accent);
         } else if is_hovered {
             canvas.fill_rounded_rect(item_r, 5.0, theme.nav_hover_bg);
         }
@@ -431,7 +419,11 @@ pub fn draw_dropdown_popup(
                 align: TextAlign::Leading,
                 vcenter: true,
                 wrap: false,
-                color: theme.text_primary,
+                color: if is_selected {
+                    theme.accent
+                } else {
+                    theme.text_primary
+                },
             },
         );
     }
@@ -760,6 +752,7 @@ pub fn draw_hotkey_recorder(
     theme: &FluentTheme,
     rect: DipRect,
     label: &str,
+    recording_placeholder: &str,
     recording: bool,
     hovered: bool,
 ) {
@@ -767,7 +760,7 @@ pub fn draw_hotkey_recorder(
         canvas.fill_rounded_rect(rect, 6.0, theme.badge_bg);
         canvas.stroke_rounded_rect(rect, 6.0, theme.accent, 1.8);
         canvas.draw_text(
-            "请按快捷键...",
+            recording_placeholder,
             rect.inset(6.0, 0.0),
             TextStyle {
                 size_dip: 12.0,
