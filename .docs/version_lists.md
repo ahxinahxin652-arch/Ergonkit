@@ -4,6 +4,15 @@
 
 ---
 
+## v1.1.6（2026-12-29）· 小迭代（彻底修复 Windows HDR 显示器截屏过曝发白问题）
+### 修复（Fixed）
+- **升级 `IDXGIOutput5::DuplicateOutput1` 捕获原生 16-bit 浮点 HDR 桌面并按每屏真实 `SDRWhiteLevel` 归一化（`ergonkit-platform::graphics::capture_dxgi` / `ergonkit-core::screenshot::image_buffer`）**：
+  - 修复原代码调用旧接口 `IDXGIOutput1::DuplicateOutput` 导致 DWM 在 HDR 模式下强制把 16-bit 线性 scRGB 桌面硬裁切降格为 8-bit `B8G8R8A8_UNORM`（所有 `> 80 nits` 的中浅灰、背景与文字全部炸白过曝，且浮点色调映射成为死代码）的问题；现优先调用 `IDXGIOutput5::DuplicateOutput1` 显式声明支持 `DXGI_FORMAT_R16G16B16A16_FLOAT`，并在 `detect_any_hdr_output` 中同步覆盖 `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`（scRGB / ACM）；
+  - 通过 Win32 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` 按每块活跃显示器设备名精确查询真实白电平倍率（`SDRWhiteLevel / 1000.0`，例如 440 nits 对应 `5.5x`），取代原先硬编码 `1.0`；重构 `tonemap_scrgb_to_srgb8` 在归一化后的 `[0.0, 1.0]` 区间严格 1:1 还原 sRGB（保证 `#FFFFFF` 与浅灰层次既不过曝也不被压灰），并新增 32 KB `ScRgbF16ToSrgbLut` 查表器消除逐像素 `powf` 性能瓶颈；
+  - 放宽 HDR 场景下 `AcquireNextFrame` 对短暂 `DXGI_ERROR_WAIT_TIMEOUT` 与首帧光标元数据空帧的等待窗口（8 次 × 25 ms，支持 `AccumulatedFrames > 0`），避免静止 HDR 桌面误回退至不感知 HDR 的 GDI `BitBlt`；新增高白电平 5.5x 还原、全量 65536 位模式 LUT 一致性与 `DisplayConfig` 白电平实机单测。
+
+---
+
 ## v1.1.5（2026-12-29）· 小迭代（视口裁剪恒定内存贴图架构根治 500% 放大 800MB 飙升与离屏拖入加载动画、精简放大镜文案防越界）
 ### 优化（Changed）
 - **贴图渲染升级「视口裁剪（Viewport-Clipped）」O(Screen) 恒定内存架构（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：

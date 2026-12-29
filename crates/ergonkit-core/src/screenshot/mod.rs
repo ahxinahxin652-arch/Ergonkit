@@ -31,7 +31,9 @@ pub use annotation::{
     UndoRedoStack, ANNOTATION_PALETTE,
 };
 pub use editor::{AnnotationDraft, AnnotationEditor};
-pub use image_buffer::{f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb};
+pub use image_buffer::{
+    f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb, ScRgbF16ToSrgbLut,
+};
 pub use pin_state::{
     compute_pin_viewport, HudTickOutput, PinTransformState, PinZoomOutcome, ZoomHudState,
     PIN_HUD_FADE_MS, PIN_HUD_HOLD_MS, PIN_HW_MAX_EDGE_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT,

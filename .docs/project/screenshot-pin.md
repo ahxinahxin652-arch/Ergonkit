@@ -15,7 +15,7 @@
   - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction`（含 5 语种悬浮提示 `tooltip_key`）与 `ToolbarLayout`（Snipaste 风格紧凑 `30×28 DIP` 图标分组排布、防出屏翻转、零裁切透明悬浮提示带 `tooltip_band_local` 与悬停/点击分离命中测试）
   - `pin_state.rs`：`PinTransformState`（固定 ±10% 步长、10%–500% 范围、左上角绝对锚点即时缩放、多屏含负坐标与异形空洞防出屏自动归位至当前屏工作区左上角、`show_border` 轮廓开关、透明度 `20%–100%`）、`compute_pin_viewport`（逻辑贴图与在线多屏交集视口裁剪，将 HWND 与 Direct2D 表面严格封顶在屏幕可视面积内）与 `ZoomHudState`（700 ms 单次停留唤醒 + 90 ms 淡出后立即 `KillTimer` 归零 CPU）
 - **平台图形与窗口层（`crates/ergonkit-platform/src/graphics/` & `win32/`）**：
-  - `capture_dxgi.rs` / `capture_gdi.rs`：`capture_virtual_desktop`（HDR 走 DXGI + 色调映射并跳过 `LastPresentTime == 0` 空帧；常规 SDR 直接走 `CreateDIBSection + BitBlt`）
+  - `capture_dxgi.rs` / `capture_gdi.rs`：`capture_virtual_desktop`（HDR/scRGB 屏优先通过 `IDXGIOutput5::DuplicateOutput1` 声明 `R16G16B16A16_FLOAT` 浮点捕获，结合 `QueryDisplayConfig` / `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` 按每块显示器真实白电平执行 32 KB `ScRgbF16ToSrgbLut` 极速无过曝 sRGB 还原并容忍静止帧短暂超时；常规 SDR 直接走 `CreateDIBSection + BitBlt`）
   - `window_probe.rs`：`snapshot_visible_window_bounds` + `AsyncUiaProber`（同步快扫窗口 + 独立短生命周期线程异步补齐 UIA 控件树）
   - `composer.rs`：`draw_annotation_item_on_rt`、`compose_annotated_image` 与 `compose_selection_image`（WIC + 软件 Direct2D 离屏 1:1 像素合成）
   - `clipboard_io.rs`：`write_image_to_clipboard`（`CF_DIBV5` + `PNG`）、`read_image_from_clipboard`、`clipboard_sequence_number` 与 `prompt_and_save_png`
