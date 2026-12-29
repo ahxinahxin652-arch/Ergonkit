@@ -13,7 +13,7 @@
   - `annotation.rs`：`AnnotationTool`、`AnnotationItem`（`Rect` / `Ellipse` / `Arrow` / `Freehand` / `Mosaic` / `StepBadge` / `Text`）与 `UndoRedoStack`
   - `editor.rs`：`AnnotationEditor`（截图遮罩与桌面贴图共享的标注状态机、文字输入与单调递增 `mosaic_revision` 缓存版本号）
   - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction` 与 `ToolbarLayout`（按所在屏 DPI 自适应缩放、防出屏自动翻转与命中测试）
-  - `pin_state.rs`：`PinTransformState`（左上角绝对锚点连续缩放、对数 `×1.12` 步进 + `100%` 磁吸、单边 `4096 px` / `16 MP` 渲染面积防爆天花板、`show_border` 轮廓开关、透明度 `20%–100%`）与 `ZoomAnimator`（基于 `MotionConfig` ~90 ms 缓出缩放插值及 700 ms 停留 + 90 ms 淡出 HUD 状态机）
+  - `pin_state.rs`：`PinTransformState`（固定 ±10% 步长、10%–500% 范围、左上角绝对锚点即时缩放、多屏含负坐标与异形空洞防出屏自动归位至当前屏工作区左上角、`show_border` 轮廓开关、透明度 `20%–100%`）与 `ZoomHudState`（700 ms 单次停留唤醒 + 90 ms 淡出后立即 `KillTimer` 归零 CPU）
 - **平台图形与窗口层（`crates/ergonkit-platform/src/graphics/` & `win32/`）**：
   - `capture_dxgi.rs` / `capture_gdi.rs`：`capture_virtual_desktop`（HDR 走 DXGI + 色调映射并跳过 `LastPresentTime == 0` 空帧；常规 SDR 直接走 `CreateDIBSection + BitBlt`）
   - `window_probe.rs`：`snapshot_visible_window_bounds` + `AsyncUiaProber`（同步快扫窗口 + 独立短生命周期线程异步补齐 UIA 控件树）
@@ -33,9 +33,10 @@
 1. **普通截图 / 快速截图与原位快速贴图链路**：
    - 普通截图（默认 `F1`）：锁定选区后显示 8 控制柄与共享标注工具栏，支持 7 类标注、复制、保存与自定义贴图热键原位贴图；
    - 快速截图（默认 `Shift+F1`）：选定区域松手或单击吸附窗口瞬间直接写入剪贴板（`CF_DIBV5` + `PNG`）并释放全屏内存，同时登记剪贴板序列号与原选区坐标供紧随其后的贴图热键原位贴图。
-2. **贴图左上角锚点丝滑缩放与纯百分比 HUD 链路**：
-   - 滚轮或右键「缩放」二级菜单更新对数目标倍率 → `ZoomAnimator` 唤醒 16ms 轻量定时器 → 每帧按 `SWP_NOMOVE | SWP_NOREDRAW` + `RedrawWindow(RDW_UPDATENOW)` 在同一帧内完成硬件 Direct2D 尺寸调整与 `LINEAR` 平滑绘制，同步更新关联浮动工具栏位置；
-   - 左上角绘制纯百分比胶囊（如 `125%`），停止缩放后停留 `700 ms` + `90 ms` 淡出并立即 `KillTimer` 回归 `0%` CPU。
+2. **贴图左上角锚点即时缩放与多屏防消失归位链路**：
+   - 滚轮每次固定增减 `10%`（范围 `10%–500%`）或右键「缩放」二级菜单直接设定倍率，在当前消息帧内按硬件优先 Direct2D + `SetWindowPos(SWP_NOMOVE | SWP_NOREDRAW)` + 同步 `RedrawWindow(RDW_UPDATENOW)` 零延迟原子重绘（比动画插值减少 6× GPU 表面重分配抖动）；
+   - 缩小时逐屏检测全部在线显示器交集：若贴图即将脱离所有屏幕安全可见区（露出 `< 32 px`，完整兼容负坐标副屏与异形多屏空洞），立即原子归位至缩小前所在显示器的工作区左上角（`set_geometry_atomic`），跨屏缩小时若仍在另一屏清晰可见则绝不误重置；
+   - 左上角绘制纯百分比胶囊（如 `125%`），700 ms 停留期仅设 1 次单发定时唤醒，仅在最后 90 ms 淡出期 16 ms 刷新，结束即 `KillTimer` 回归 `0%` CPU。
 3. **贴图四分区右键菜单与关闭/销毁分流链路**：
    - 区域 1（复制 / 另存为）→ 区域 2（工具栏 / 轮廓 / 缩放二级菜单 / 透明度二级菜单）→ 区域 3（关闭 / 销毁）→ 区域 4（原图像素 `W×H` 二级基本信息菜单）；
    - 「关闭」（及双击 / `Esc`）销毁 `HWND` 与渲染目标释放 GPU/USER 句柄，同时将轻量 `ClosedPinSnapshot` 暂存，可从托盘菜单「恢复已关闭的贴图」完整还原；「销毁」立即清空像素与标注永久释放。

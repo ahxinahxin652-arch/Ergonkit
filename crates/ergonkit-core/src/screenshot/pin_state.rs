@@ -1,44 +1,51 @@
-//! 桌面悬浮贴图变换状态机、左上角固定锚点对数缩放与阻尼动画调度器
+//! 桌面悬浮贴图变换状态机、固定 10% 左上角锚点缩放、多屏防出屏归位与低开销 HUD 状态机
 //!
-//! @description 管理单张贴图窗口的左上角固定锚点连续缩放（10%–500% + 16 MP 物理像素防爆保护）、
-//!              轮廓边框开关、透明度（20%–100%）与基于 MotionConfig 的纯逻辑缩放动画及纯百分比 HUD 淡出状态机
+//! @description 参照 Snipaste 缩放机制：固定 ±10% 步长、10%–500% 缩放范围、严格锁定左上角锚点，
+//!              并在多屏（含负坐标与异形分辨率空洞）场景下于缩小即将脱离屏幕可见区时自动将锚点重置至当前屏工作区左上角
 //! @author Ahxin
 //! @date 2026-12-29
 
-use crate::common::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::common::{MonitorInfo, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::motion::MotionConfig;
 
 /// 最小缩放百分比（10%）
 pub const PIN_MIN_SCALE_PCT: u32 = 10;
 /// 最大缩放百分比（500%）
 pub const PIN_MAX_SCALE_PCT: u32 = 500;
+/// 单格滚轮固定缩放步长（±10%）
+pub const PIN_ZOOM_STEP_PCT: i32 = 10;
 /// 最小不透明度百分比（20%，防止完全透明找不到贴图）
 pub const PIN_MIN_OPACITY_PCT: u8 = 20;
 /// 最大不透明度百分比（100%）
 pub const PIN_MAX_OPACITY_PCT: u8 = 100;
-/// 单张贴图渲染目标单边物理像素上限（防超大原图 500% 放大撑爆显存/内存）
-pub const PIN_MAX_EDGE_PX: u32 = 4096;
-/// 单张贴图渲染目标总像素面积上限（约 4096×4096 = 16 MP）
-pub const PIN_MAX_AREA_PX: u64 = 16_777_216;
-/// 单格滚轮对数几何等比缩放系数（每格 ×1.12 / ÷1.12）
-pub const PIN_ZOOM_STEP_FACTOR: f64 = 1.12;
-/// 缩放平滑过渡时长（毫秒，对齐 MotionConfig::DEFAULT.overlay_fade_ms）
-pub const PIN_ZOOM_ANIM_DURATION_MS: u32 = MotionConfig::DEFAULT.overlay_fade_ms;
-/// 停止缩放后左上角纯百分比 HUD 清晰停留时长（毫秒）
+/// Direct2D 硬件纹理与 Win32 安全单边硬上限（低于 D3D11 16384，同时保证常规至 2K 截图均可达到完整 500%）
+pub const PIN_HW_MAX_EDGE_PX: u32 = 12_288;
+/// 缩小时判定贴图即将脱离屏幕的最小可见露边阈值（物理像素）
+pub const PIN_MIN_VISIBLE_PX: i32 = 32;
+/// 缩放后左上角纯百分比 HUD 清晰停留时长（毫秒）
 pub const PIN_HUD_HOLD_MS: u32 = 700;
-/// 左上角纯百分比 HUD 淡出时长（毫秒）
+/// 左上角纯百分比 HUD 淡出时长（毫秒，对齐 MotionConfig）
 pub const PIN_HUD_FADE_MS: u32 = MotionConfig::DEFAULT.overlay_fade_ms;
 
-/// 桌面贴图窗口几何与视觉状态机（严格锁定左上角锚点，已移除鼠标穿透）
+/// 单次缩放操作结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinZoomOutcome {
+    /// 缩放百分比是否实际发生变化
+    pub scale_changed: bool,
+    /// 是否触发了多屏防消失保护（左上角锚点已自动归位至当前屏工作区左上角）
+    pub origin_reset: bool,
+}
+
+/// 桌面贴图窗口几何与视觉状态机（严格锁定左上角锚点）
 ///
-/// @description 严格脱离 Win32 句柄维护贴图位置、浮点缩放倍率、轮廓边框显示开关与不透明度
+/// @description 严格脱离 Win32 句柄维护贴图位置、整数缩放百分比（10%–500%）、轮廓边框开关与不透明度
 /// @author Ahxin
 /// @date 2026-12-29
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinTransformState {
     pub origin: PhysicalPoint,
     pub base_size: PhysicalSize,
-    scale: f64,
+    scale_percent: u32,
     pub opacity_percent: u8,
     pub show_border: bool,
 }
@@ -48,88 +55,80 @@ impl PinTransformState {
         Self {
             origin,
             base_size: PhysicalSize::new(base_size.width.max(16), base_size.height.max(16)),
-            scale: 1.0,
+            scale_percent: 100,
             opacity_percent: PIN_MAX_OPACITY_PCT,
             show_border: true,
         }
     }
 
-    /// 当前浮点缩放倍率（`1.0 == 100%`）
-    pub const fn scale(self) -> f64 {
-        self.scale
+    /// 当前精确缩放百分比（10..=500）
+    pub const fn scale_percent(self) -> u32 {
+        self.scale_percent
     }
 
-    /// 当前四舍五入缩放百分比（如 `100`、`125`、`200`）
-    pub fn scale_percent(self) -> u32 {
-        (self.scale * 100.0).round().clamp(1.0, 1000.0) as u32
+    /// 计算当前底图在 `10%–500%` 与硬件单边安全上限约束下的最大允许缩放百分比
+    pub fn max_allowed_scale_percent(self) -> u32 {
+        let max_dim = self.base_size.width.max(self.base_size.height).max(1);
+        let hw_pct = ((u64::from(PIN_HW_MAX_EDGE_PX) * 100) / u64::from(max_dim)) as u32;
+        PIN_MAX_SCALE_PCT.min(hw_pct).max(100)
     }
 
-    /// 计算当前底图在 `PIN_MAX_SCALE_PCT`、单边 `4096 px` 与总面积 `16 MP` 约束下的安全最大缩放倍率
-    pub fn max_allowed_scale(self) -> f64 {
-        let bw = f64::from(self.base_size.width.max(1));
-        let bh = f64::from(self.base_size.height.max(1));
-        let pct_cap = f64::from(PIN_MAX_SCALE_PCT) / 100.0;
-        let edge_w_cap = f64::from(PIN_MAX_EDGE_PX) / bw;
-        let edge_h_cap = f64::from(PIN_MAX_EDGE_PX) / bh;
-        let area_cap = (PIN_MAX_AREA_PX as f64 / (bw * bh)).sqrt();
-        pct_cap
-            .min(edge_w_cap)
-            .min(edge_h_cap)
-            .min(area_cap)
-            .max(1.0)
-    }
-
-    /// 计算保证窗口不小于 `24 px` 的最小合法缩放倍率
-    pub fn min_allowed_scale(self) -> f64 {
-        let min_dim = f64::from(self.base_size.width.min(self.base_size.height).max(1));
-        let min_px_ratio = 24.0 / min_dim;
-        (f64::from(PIN_MIN_SCALE_PCT) / 100.0)
-            .max(min_px_ratio)
-            .min(1.0)
-    }
-
-    /// 将任意缩放倍率钳位至当前贴图的安全合法区间
-    pub fn clamp_scale(self, raw_scale: f64) -> f64 {
-        raw_scale.clamp(self.min_allowed_scale(), self.max_allowed_scale())
-    }
-
-    /// 按滚轮步数计算下一目标对数等比缩放倍率（靠近 100% 时自动磁吸至精确 1.0）
-    pub fn compute_wheel_target(self, from_scale: f64, wheel_steps: i32) -> f64 {
+    /// 按滚轮步数执行固定 ±10% 左上角锚点缩放（缩小即将脱离所有屏幕时自动归位至当前屏左上角）
+    pub fn step_zoom_top_left(
+        &mut self,
+        wheel_steps: i32,
+        monitors: &[MonitorInfo],
+    ) -> PinZoomOutcome {
         if wheel_steps == 0 {
-            return self.clamp_scale(from_scale);
+            return PinZoomOutcome {
+                scale_changed: false,
+                origin_reset: false,
+            };
         }
-        let raw = from_scale * PIN_ZOOM_STEP_FACTOR.powi(wheel_steps);
-        let mut clamped = self.clamp_scale(raw);
-        if (from_scale - 1.0).abs() > 0.005 && (clamped - 1.0).abs() <= 0.035 {
-            clamped = 1.0;
-        }
-        clamped
+        let max_pct = self.max_allowed_scale_percent() as i32;
+        let next_pct = (self.scale_percent as i32 + wheel_steps * PIN_ZOOM_STEP_PCT)
+            .clamp(PIN_MIN_SCALE_PCT as i32, max_pct) as u32;
+        self.apply_scale_top_left(next_pct, monitors)
     }
 
-    /// 设置当前精确缩放倍率（严格保持左上角 `origin` 不动）
-    pub fn set_scale(&mut self, next_scale: f64) -> bool {
-        let clamped = self.clamp_scale(next_scale);
-        if (clamped - self.scale).abs() > 1e-4 {
-            self.scale = clamped;
-            true
-        } else {
-            false
+    /// 直接设定目标缩放百分比（如右键菜单 33% / 50% / 100% / 200% / 重置），同样受多屏防出屏保护
+    pub fn set_scale_percent_top_left(
+        &mut self,
+        pct: u32,
+        monitors: &[MonitorInfo],
+    ) -> PinZoomOutcome {
+        let clamped = pct.clamp(PIN_MIN_SCALE_PCT, self.max_allowed_scale_percent());
+        self.apply_scale_top_left(clamped, monitors)
+    }
+
+    fn apply_scale_top_left(&mut self, next_pct: u32, monitors: &[MonitorInfo]) -> PinZoomOutcome {
+        let old_pct = self.scale_percent;
+        let old_origin = self.origin;
+        let old_bounds = self.bounds();
+
+        self.scale_percent = next_pct;
+        let new_bounds = self.bounds();
+
+        // 当图片因缩小即将脱离所有显示器的安全可见区时，立即将左上角锚点归位至缩小前所在显示器的工作区左上角
+        if next_pct < old_pct && !has_safe_monitor_visibility(new_bounds, monitors) {
+            if let Some(target_mon) = pick_anchor_monitor(old_bounds, monitors) {
+                self.origin =
+                    PhysicalPoint::new(target_mon.work_area.left, target_mon.work_area.top);
+            }
+        }
+
+        PinZoomOutcome {
+            scale_changed: self.scale_percent != old_pct,
+            origin_reset: self.origin != old_origin,
         }
     }
 
-    /// 按百分比设置精确缩放倍率（如 `33` / `50` / `100` / `200`，左上角锚点不变）
-    pub fn set_scale_percent(&mut self, pct: u32) -> bool {
-        self.set_scale(f64::from(pct) / 100.0)
-    }
-
-    /// 计算当前缩放后的物理窗口尺寸（严守原始宽高比）
+    /// 计算当前缩放后的物理窗口尺寸（严守原始宽高比，最小边不低于 16 px 防止窗口坍缩）
     pub fn current_size(self) -> PhysicalSize {
-        let w = (f64::from(self.base_size.width) * self.scale)
-            .round()
-            .max(24.0) as u32;
-        let h = (f64::from(self.base_size.height) * self.scale)
-            .round()
-            .max(24.0) as u32;
+        let w = ((u64::from(self.base_size.width) * u64::from(self.scale_percent) + 50) / 100)
+            .max(16) as u32;
+        let h = ((u64::from(self.base_size.height) * u64::from(self.scale_percent) + 50) / 100)
+            .max(16) as u32;
         PhysicalSize::new(w, h)
     }
 
@@ -179,120 +178,184 @@ impl PinTransformState {
     }
 }
 
-/// 贴图平滑缩放动画与左上角纯百分比 HUD 帧输出
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ZoomTickOutput {
-    /// 本帧插值后的新缩放倍率（非缩放动画期为 `None`）
-    pub next_scale: Option<f64>,
-    /// 左上角纯百分比角标当前透明度（`0.0` 表示完全隐去）
-    pub hud_alpha: f32,
-    /// 是否仍需维持 16ms 轻量定时器（全部静止后返回 `false` 立即 KillTimer 归零 CPU）
-    pub keep_timer: bool,
+/// 两个矩形的交集（无交集时返回空矩形）
+fn rect_intersection(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        PhysicalRect::new(left, top, right, bottom)
+    } else {
+        PhysicalRect::default()
+    }
 }
 
-/// 纯逻辑贴图平滑缩放插值器与左上角比例角标生命周期控制器
+/// 判断贴图在全部在线显示器中是否至少在一块屏上保留足够可供操作的可见区域（精准兼容异形多屏空洞）
+fn has_safe_monitor_visibility(rect: PhysicalRect, monitors: &[MonitorInfo]) -> bool {
+    if monitors.is_empty() {
+        return true;
+    }
+    let req_w = rect.width().clamp(1, PIN_MIN_VISIBLE_PX);
+    let req_h = rect.height().clamp(1, PIN_MIN_VISIBLE_PX);
+    monitors.iter().any(|m| {
+        let ov = rect_intersection(rect, m.bounds);
+        ov.width() >= req_w && ov.height() >= req_h
+    })
+}
+
+/// 挑选贴图缩小前所在的目标显示器：优先交集面积最大者，其次中心距离最近者，最后兜底主屏
+fn pick_anchor_monitor(old_bounds: PhysicalRect, monitors: &[MonitorInfo]) -> Option<&MonitorInfo> {
+    if monitors.is_empty() {
+        return None;
+    }
+
+    let mut best_overlap: Option<(i64, &MonitorInfo)> = None;
+    for m in monitors {
+        let ov = rect_intersection(old_bounds, m.bounds);
+        if !ov.is_empty() {
+            let area = i64::from(ov.width()) * i64::from(ov.height());
+            if best_overlap.is_none_or(|(best_area, _)| area > best_area) {
+                best_overlap = Some((area, m));
+            }
+        }
+    }
+    if let Some((_, mon)) = best_overlap {
+        return Some(mon);
+    }
+
+    let cx = i64::from(old_bounds.left) + i64::from(old_bounds.width()) / 2;
+    let cy = i64::from(old_bounds.top) + i64::from(old_bounds.height()) / 2;
+    monitors
+        .iter()
+        .min_by_key(|m| {
+            let mx = i64::from(m.bounds.left) + i64::from(m.bounds.width()) / 2;
+            let my = i64::from(m.bounds.top) + i64::from(m.bounds.height()) / 2;
+            (cx - mx).saturating_pow(2) + (cy - my).saturating_pow(2)
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudPhase {
+    Hidden,
+    Holding { started_ms: u64 },
+    Fading { started_ms: u64 },
+}
+
+/// 左上角纯百分比 HUD 推进输出
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudTickOutput {
+    /// 当前角标不透明度（`0.0` 表示完全隐藏）
+    pub alpha: f32,
+    /// 下一次建议定时唤醒间隔（毫秒）；`None` 表示立即 `KillTimer` 归零 CPU
+    pub next_timer_ms: Option<u32>,
+}
+
+/// 超低唤醒次数的左上角纯百分比缩放角标状态机
 ///
-/// @description 严格基于外部注入毫秒时间戳驱动（零系统时钟直调），支持连续滚轮无缝重定向目标倍率
+/// @description 停留阶段（700ms）仅需 1 次单发定时唤醒，仅在最后 90ms 淡出期间使用 16ms 刷新，
+///              淡出完毕立即返回 `None` 关闭定时器确保空载 0% CPU
 /// @author Ahxin
 /// @date 2026-12-29
 #[derive(Debug, Clone, Copy)]
-pub struct ZoomAnimator {
-    animating: bool,
-    start_scale: f64,
-    target_scale: f64,
-    anim_start_ms: u64,
-    hud_visible: bool,
-    hud_hold_start_ms: u64,
-    last_hud_alpha: f32,
+pub struct ZoomHudState {
+    phase: HudPhase,
+    alpha: f32,
 }
 
-impl ZoomAnimator {
-    pub const fn new(initial_scale: f64) -> Self {
+impl Default for ZoomHudState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZoomHudState {
+    pub const fn new() -> Self {
         Self {
-            animating: false,
-            start_scale: initial_scale,
-            target_scale: initial_scale,
-            anim_start_ms: 0,
-            hud_visible: false,
-            hud_hold_start_ms: 0,
-            last_hud_alpha: 0.0,
+            phase: HudPhase::Hidden,
+            alpha: 0.0,
         }
     }
 
-    pub const fn target_scale(&self) -> f64 {
-        self.target_scale
+    pub const fn alpha(&self) -> f32 {
+        self.alpha
     }
 
-    pub const fn current_hud_alpha(&self) -> f32 {
-        self.last_hud_alpha
+    /// 触发或续期显示左上角百分比 HUD，返回首次建议定时唤醒间隔（`PIN_HUD_HOLD_MS`）
+    pub fn trigger(&mut self, now_ms: u64) -> u32 {
+        self.phase = HudPhase::Holding { started_ms: now_ms };
+        self.alpha = 1.0;
+        PIN_HUD_HOLD_MS
     }
 
-    pub const fn is_active(&self) -> bool {
-        self.animating || self.hud_visible
+    /// 立即隐藏角标（关闭/销毁贴图时归零状态）
+    pub fn hide(&mut self) {
+        self.phase = HudPhase::Hidden;
+        self.alpha = 0.0;
     }
 
-    /// 设定新目标缩放倍率并唤醒平滑过渡与左上角纯百分比 HUD
-    pub fn animate_to(&mut self, current_scale: f64, target_scale: f64, now_ms: u64) {
-        self.start_scale = current_scale;
-        self.target_scale = target_scale;
-        self.anim_start_ms = now_ms;
-        self.animating = (target_scale - current_scale).abs() > 1e-4;
-        self.hud_visible = true;
-        self.hud_hold_start_ms = now_ms;
-        self.last_hud_alpha = 1.0;
-    }
-
-    /// 立即停止所有动画与角标（用于隐藏/关闭贴图时归零定时开销）
-    pub fn reset_idle(&mut self, scale: f64) {
-        self.animating = false;
-        self.start_scale = scale;
-        self.target_scale = scale;
-        self.hud_visible = false;
-        self.last_hud_alpha = 0.0;
-    }
-
-    /// 推进一帧动画与 HUD 淡出，返回本帧倍率、角标透明度与是否继续保活定时器
-    pub fn tick(&mut self, now_ms: u64) -> ZoomTickOutput {
-        let mut next_scale = None;
-
-        if self.animating {
-            let elapsed = now_ms.saturating_sub(self.anim_start_ms).min(u64::from(u32::MAX)) as u32;
-            if elapsed >= PIN_ZOOM_ANIM_DURATION_MS {
-                self.animating = false;
-                self.start_scale = self.target_scale;
-                self.hud_hold_start_ms = now_ms;
-                next_scale = Some(self.target_scale);
-            } else {
-                let t = f64::from(MotionConfig::progress(elapsed, PIN_ZOOM_ANIM_DURATION_MS));
-                let interp = self.start_scale + (self.target_scale - self.start_scale) * t;
-                next_scale = Some(interp);
+    /// 推进角标状态，返回最新透明度与下一次定时器间隔（`None` 时应 `KillTimer`）
+    pub fn tick(&mut self, now_ms: u64) -> HudTickOutput {
+        match self.phase {
+            HudPhase::Hidden => {
+                self.alpha = 0.0;
+                HudTickOutput {
+                    alpha: 0.0,
+                    next_timer_ms: None,
+                }
             }
-        }
-
-        let hud_alpha = if self.animating {
-            1.0
-        } else if self.hud_visible {
-            let hud_elapsed =
-                now_ms.saturating_sub(self.hud_hold_start_ms).min(u64::from(u32::MAX)) as u32;
-            if hud_elapsed < PIN_HUD_HOLD_MS {
-                1.0
-            } else if hud_elapsed < PIN_HUD_HOLD_MS + PIN_HUD_FADE_MS {
-                let fade_t =
-                    MotionConfig::progress(hud_elapsed - PIN_HUD_HOLD_MS, PIN_HUD_FADE_MS);
-                (1.0 - fade_t).clamp(0.0, 1.0)
-            } else {
-                self.hud_visible = false;
-                0.0
+            HudPhase::Holding { started_ms } => {
+                let elapsed =
+                    now_ms.saturating_sub(started_ms).min(u64::from(u32::MAX)) as u32;
+                if elapsed >= PIN_HUD_HOLD_MS {
+                    let over = elapsed.saturating_sub(PIN_HUD_HOLD_MS);
+                    if over >= PIN_HUD_FADE_MS {
+                        self.phase = HudPhase::Hidden;
+                        self.alpha = 0.0;
+                        HudTickOutput {
+                            alpha: 0.0,
+                            next_timer_ms: None,
+                        }
+                    } else {
+                        self.phase = HudPhase::Fading {
+                            started_ms: now_ms.saturating_sub(u64::from(over)),
+                        };
+                        let t = MotionConfig::progress(over, PIN_HUD_FADE_MS);
+                        self.alpha = (1.0 - t).clamp(0.0, 1.0);
+                        HudTickOutput {
+                            alpha: self.alpha,
+                            next_timer_ms: Some(16),
+                        }
+                    }
+                } else {
+                    self.alpha = 1.0;
+                    HudTickOutput {
+                        alpha: 1.0,
+                        next_timer_ms: Some((PIN_HUD_HOLD_MS - elapsed).max(16)),
+                    }
+                }
             }
-        } else {
-            0.0
-        };
-
-        self.last_hud_alpha = hud_alpha;
-        ZoomTickOutput {
-            next_scale,
-            hud_alpha,
-            keep_timer: self.animating || self.hud_visible,
+            HudPhase::Fading { started_ms } => {
+                let elapsed =
+                    now_ms.saturating_sub(started_ms).min(u64::from(u32::MAX)) as u32;
+                if elapsed >= PIN_HUD_FADE_MS {
+                    self.phase = HudPhase::Hidden;
+                    self.alpha = 0.0;
+                    HudTickOutput {
+                        alpha: 0.0,
+                        next_timer_ms: None,
+                    }
+                } else {
+                    let t = MotionConfig::progress(elapsed, PIN_HUD_FADE_MS);
+                    self.alpha = (1.0 - t).clamp(0.0, 1.0);
+                    HudTickOutput {
+                        alpha: self.alpha,
+                        next_timer_ms: Some(16),
+                    }
+                }
+            }
         }
     }
 }
@@ -302,68 +365,131 @@ impl ZoomAnimator {
 mod tests {
     use super::*;
 
-    #[test]
-    fn top_left_origin_stays_locked_and_area_cap_protects_large_images() {
-        let mut small = PinTransformState::new(
-            PhysicalPoint::new(120, 80),
-            PhysicalSize::new(200, 100),
-        );
-        assert!(small.show_border);
-        assert!(!small.needs_layered_alpha());
-
-        // 小图可完整缩放至 500%，且左上角 origin 绝不漂移
-        assert!(small.set_scale_percent(500));
-        assert_eq!(small.origin, PhysicalPoint::new(120, 80));
-        assert_eq!(small.scale_percent(), 500);
-        assert_eq!(small.current_size(), PhysicalSize::new(1000, 500));
-
-        // 4K 大图受 4096 单边与 16MP 面积天花板保护，不会无限放爆显存
-        let large = PinTransformState::new(
-            PhysicalPoint::new(0, 0),
-            PhysicalSize::new(3840, 2160),
-        );
-        let max_s = large.max_allowed_scale();
-        assert!((1.0..1.5).contains(&max_s));
-
-        // 透明度低于 100% 才开启 WS_EX_LAYERED
-        assert!(small.set_opacity(66));
-        assert!(small.needs_layered_alpha());
-        assert!(small.set_opacity(100));
-        assert!(!small.needs_layered_alpha());
+    fn dual_monitors() -> Vec<MonitorInfo> {
+        vec![
+            MonitorInfo {
+                name: String::from(r"\\.\DISPLAY2"),
+                bounds: PhysicalRect::new(-1920, 0, 0, 1080),
+                work_area: PhysicalRect::new(-1920, 40, 0, 1080),
+                dpi: 96,
+                is_primary: false,
+            },
+            MonitorInfo {
+                name: String::from(r"\\.\DISPLAY1"),
+                bounds: PhysicalRect::new(0, 0, 1920, 1080),
+                work_area: PhysicalRect::new(0, 0, 1920, 1040),
+                dpi: 144,
+                is_primary: true,
+            },
+        ]
     }
 
     #[test]
-    fn logarithmic_wheel_snaps_to_100_and_animator_converges_then_fades_hud() {
-        let state = PinTransformState::new(
-            PhysicalPoint::new(10, 10),
-            PhysicalSize::new(400, 300),
+    fn fixed_10_percent_step_and_10_to_500_bounds_work() {
+        let mons = dual_monitors();
+        let mut pin = PinTransformState::new(
+            PhysicalPoint::new(200, 120),
+            PhysicalSize::new(1920, 1080),
         );
-        // 从接近 100% 滚轮回拉时精准吸附至 1.0
-        let snapped = state.compute_wheel_target(1.12, -1);
-        assert!((snapped - 1.0).abs() < 1e-6);
+        // 1920x1080 支持完整 10%–500% 范围，且每次滚轮精确增减 10%
+        assert_eq!(pin.max_allowed_scale_percent(), 500);
 
-        let mut anim = ZoomAnimator::new(1.0);
-        anim.animate_to(1.0, 2.0, 1000);
-        assert!(anim.is_active());
+        let up = pin.step_zoom_top_left(1, &mons);
+        assert!(up.scale_changed && !up.origin_reset);
+        assert_eq!(pin.scale_percent(), 110);
+        assert_eq!(pin.origin, PhysicalPoint::new(200, 120));
 
-        let mid = anim.tick(1045);
-        assert!(mid.next_scale.unwrap() > 1.5 && mid.next_scale.unwrap() < 2.0);
-        assert_eq!(mid.hud_alpha, 1.0);
-        assert!(mid.keep_timer);
+        let down = pin.step_zoom_top_left(-1, &mons);
+        assert!(down.scale_changed);
+        assert_eq!(pin.scale_percent(), 100);
 
-        let settled = anim.tick(1100);
-        assert_eq!(settled.next_scale, Some(2.0));
-        assert_eq!(settled.hud_alpha, 1.0);
-        assert!(settled.keep_timer);
+        // 极限边界严格钳位在 10%..=500%
+        pin.step_zoom_top_left(100, &mons);
+        assert_eq!(pin.scale_percent(), 500);
+        pin.step_zoom_top_left(-100, &mons);
+        assert_eq!(pin.scale_percent(), 10);
+    }
 
-        // 停留 700ms 后进入 90ms 淡出，结束后自动关闭定时器
-        let fading = anim.tick(1100 + u64::from(PIN_HUD_HOLD_MS) + 45);
-        assert!(fading.hud_alpha > 0.0 && fading.hud_alpha < 1.0);
-        assert!(fading.keep_timer);
+    #[test]
+    fn shrinking_off_secondary_left_edge_resets_to_that_monitor_work_area_top_left() {
+        let mons = dual_monitors();
+        // 贴图大部分在左副屏 DISPLAY2 (-1920..0) 左侧外部，仅右侧露出 60px (x = -1920..-1860)
+        let mut pin = PinTransformState::new(
+            PhysicalPoint::new(-2460, 200),
+            PhysicalSize::new(600, 400),
+        );
+        // 缩小 10% → 宽变 540 → 右边缘退到 -1920，彻底脱离屏幕！应立刻归位到 DISPLAY2 工作区左上角 (-1920, 40)
+        let res = pin.step_zoom_top_left(-1, &mons);
+        assert!(res.scale_changed);
+        assert!(res.origin_reset);
+        assert_eq!(pin.scale_percent(), 90);
+        assert_eq!(pin.origin, PhysicalPoint::new(-1920, 40));
+    }
 
-        let done = anim.tick(1100 + u64::from(PIN_HUD_HOLD_MS + PIN_HUD_FADE_MS + 10));
-        assert_eq!(done.hud_alpha, 0.0);
-        assert!(!done.keep_timer);
-        assert!(!anim.is_active());
+    #[test]
+    fn shrinking_across_monitor_seam_does_not_false_reset_when_visible_on_left_monitor() {
+        let mons = dual_monitors();
+        // 贴图横跨 DISPLAY2 与 DISPLAY1 接缝：x = -300..+300
+        let mut pin = PinTransformState::new(
+            PhysicalPoint::new(-300, 200),
+            PhysicalSize::new(600, 400),
+        );
+        // 缩小至 50% (x = -300..0)：虽然离开主屏，但在左副屏 DISPLAY2 完全可见，绝不误重置
+        let res = pin.set_scale_percent_top_left(50, &mons);
+        assert!(res.scale_changed);
+        assert!(!res.origin_reset);
+        assert_eq!(pin.origin, PhysicalPoint::new(-300, 200));
+    }
+
+    #[test]
+    fn shrinking_into_asymmetric_multi_monitor_dead_zone_resets_to_primary() {
+        // 副屏矮且靠下 (-1920, 360..1440)，主屏高 (0, 0..1440)：(-1920..0, 0..360) 为虚拟桌面空洞
+        let asym = vec![
+            MonitorInfo {
+                name: String::from(r"\\.\DISPLAY2"),
+                bounds: PhysicalRect::new(-1920, 360, 0, 1440),
+                work_area: PhysicalRect::new(-1920, 360, 0, 1400),
+                dpi: 96,
+                is_primary: false,
+            },
+            MonitorInfo {
+                name: String::from(r"\\.\DISPLAY1"),
+                bounds: PhysicalRect::new(0, 0, 2560, 1440),
+                work_area: PhysicalRect::new(0, 0, 2560, 1400),
+                dpi: 144,
+                is_primary: true,
+            },
+        ];
+        // 贴图左上角位于虚拟空洞 (-540, 40)，仅右侧 60px 露出在主屏 (0..60)
+        let mut pin = PinTransformState::new(
+            PhysicalPoint::new(-540, 40),
+            PhysicalSize::new(600, 200),
+        );
+        // 缩小 10% 后宽 540 → 右边缘为 0，完全落入空洞！应立即归位到主屏左上角 (0, 0)
+        let res = pin.step_zoom_top_left(-1, &asym);
+        assert!(res.origin_reset);
+        assert_eq!(pin.origin, PhysicalPoint::new(0, 0));
+    }
+
+    #[test]
+    fn zoom_hud_uses_single_hold_wakeup_then_fades_and_stops_timer() {
+        let mut hud = ZoomHudState::new();
+        assert_eq!(hud.trigger(1000), PIN_HUD_HOLD_MS);
+        assert_eq!(hud.alpha(), 1.0);
+
+        let mid_hold = hud.tick(1300);
+        assert_eq!(mid_hold.alpha, 1.0);
+        assert_eq!(mid_hold.next_timer_ms, Some(400));
+
+        let start_fade = hud.tick(1700);
+        assert_eq!(start_fade.next_timer_ms, Some(16));
+
+        let mid_fade = hud.tick(1745);
+        assert!(mid_fade.alpha > 0.0 && mid_fade.alpha < 1.0);
+        assert_eq!(mid_fade.next_timer_ms, Some(16));
+
+        let done = hud.tick(1800);
+        assert_eq!(done.alpha, 0.0);
+        assert_eq!(done.next_timer_ms, None);
     }
 }

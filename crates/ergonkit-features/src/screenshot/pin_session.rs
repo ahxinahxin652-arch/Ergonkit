@@ -12,8 +12,8 @@ use ergonkit_core::common::{
     Clock, DipPoint, ErgonResult, LogDomain, LogLevel, PhysicalPoint, PhysicalRect, PhysicalSize,
 };
 use ergonkit_core::screenshot::{
-    AnnotationEditor, AnnotationTool, BgraImage, PinTransformState, ToolbarAction, ToolbarLayout,
-    ToolbarMode, ZoomAnimator,
+    AnnotationEditor, AnnotationTool, BgraImage, PinTransformState, PinZoomOutcome, ToolbarAction,
+    ToolbarLayout, ToolbarMode, ZoomHudState,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -39,7 +39,7 @@ struct PinSessionState {
     pin_id: u64,
     base_image: BgraImage,
     transform: PinTransformState,
-    zoom_anim: ZoomAnimator,
+    zoom_hud: ZoomHudState,
     clock: SystemClock,
     boot_qpc: i64,
     editor: AnnotationEditor,
@@ -65,12 +65,11 @@ impl PinSessionState {
         image.origin = PhysicalPoint::new(0, 0);
         let clock = SystemClock::new();
         let boot_qpc = clock.qpc_now();
-        let initial_scale = transform.scale();
         Self {
             pin_id,
             base_image: image,
             transform,
-            zoom_anim: ZoomAnimator::new(initial_scale),
+            zoom_hud: ZoomHudState::new(),
             clock,
             boot_qpc,
             editor,
@@ -221,20 +220,56 @@ struct PinWindowController {
 }
 
 impl PinWindowController {
-    /// 启动左上角锁定锚点平滑缩放动画并唤醒纯百分比 HUD 与 16ms 轻量定时器
-    fn start_zoom_to(&self, raw_target_scale: f64) -> PinResponse {
-        let pin_opt = {
+    /// 即时应用 Snipaste 风格缩放结果（0ms 零拖影响应、固定左上角锚点、多屏防消失自动归位与低开销纯百分比 HUD）
+    fn apply_zoom_and_hud(&self, outcome: PinZoomOutcome) -> PinResponse {
+        let (pin_opt, new_origin, new_size, hold_ms) = {
             let mut s = self.state.borrow_mut();
             let now = s.now_ms();
-            let target = s.transform.clamp_scale(raw_target_scale);
-            let current = s.transform.scale();
-            s.zoom_anim.animate_to(current, target, now);
-            s.pin_handle
+            let hold_ms = s.zoom_hud.trigger(now);
+            (
+                s.pin_handle,
+                s.transform.origin,
+                s.transform.current_size(),
+                hold_ms,
+            )
         };
+
         if let Some(pin_h) = pin_opt {
-            pin_h.set_animation_timer(true);
+            pin_h.set_hud_timer(Some(hold_ms));
+            if outcome.origin_reset {
+                pin_h.set_geometry_atomic(new_origin, new_size);
+                self.sync_toolbar_after_geometry_change();
+                return PinResponse::None;
+            }
+            if outcome.scale_changed {
+                pin_h.set_size_top_left_atomic(new_size);
+                self.sync_toolbar_after_geometry_change();
+                return PinResponse::None;
+            }
+            // 已到 10% / 500% 边界时仍亮起纯百分比 HUD 反馈极限状态
+            return PinResponse::Repaint;
         }
-        PinResponse::Repaint
+        PinResponse::None
+    }
+
+    fn zoom_by_wheel(&self, wheel_steps: i32) -> PinResponse {
+        let monitors = enumerate_monitors();
+        let outcome = self
+            .state
+            .borrow_mut()
+            .transform
+            .step_zoom_top_left(wheel_steps, &monitors);
+        self.apply_zoom_and_hud(outcome)
+    }
+
+    fn zoom_to_percent(&self, pct: u32) -> PinResponse {
+        let monitors = enumerate_monitors();
+        let outcome = self
+            .state
+            .borrow_mut()
+            .transform
+            .set_scale_percent_top_left(pct, &monitors);
+        self.apply_zoom_and_hud(outcome)
     }
 
     fn open_or_close_toolbar(&mut self) -> PinResponse {
@@ -344,14 +379,13 @@ impl PinWindowController {
             let mut s = self.state.borrow_mut();
             s.editor.commit_text_draft(1.0);
             s.editor.set_active_tool(None);
-            let cur_scale = s.transform.scale();
-            s.zoom_anim.reset_idle(cur_scale);
+            s.zoom_hud.hide();
             s.stash_on_destroy = true;
             s.toolbar_layout = None;
             (s.pin_handle, s.toolbar_handle.take())
         };
         if let Some(h) = pin_h {
-            h.set_animation_timer(false);
+            h.set_hud_timer(None);
         }
         if let Some(tb_h) = tb {
             tb_h.close();
@@ -362,12 +396,13 @@ impl PinWindowController {
     fn destroy_permanently(&mut self) -> PinResponse {
         let (pin_h, tb) = {
             let mut s = self.state.borrow_mut();
+            s.zoom_hud.hide();
             s.stash_on_destroy = false;
             s.toolbar_layout = None;
             (s.pin_handle, s.toolbar_handle.take())
         };
         if let Some(h) = pin_h {
-            h.set_animation_timer(false);
+            h.set_hud_timer(None);
         }
         if let Some(tb_h) = tb {
             tb_h.close();
@@ -474,7 +509,7 @@ impl PinWindowDelegate for PinWindowController {
         let draft = s.editor.current_draft_item(1.0);
         let show_border = s.transform.show_border;
         let toolbar_visible = s.toolbar_handle.is_some();
-        let hud_alpha = s.zoom_anim.current_hud_alpha();
+        let hud_alpha = s.zoom_hud.alpha();
         let zoom_hud = if hud_alpha > 0.01 {
             Some((s.transform.scale_percent(), hud_alpha))
         } else {
@@ -492,54 +527,21 @@ impl PinWindowDelegate for PinWindowController {
     }
 
     fn on_timer(&mut self) -> PinResponse {
-        struct TickWork {
-            pin_h: Option<PinWindowHandle>,
-            resized_to: Option<PhysicalSize>,
-            need_repaint: bool,
-            stop_timer: bool,
-        }
-
-        let work = {
+        let (pin_h, next_timer_ms, need_repaint) = {
             let mut s = self.state.borrow_mut();
-            let prev_alpha = s.zoom_anim.current_hud_alpha();
+            let prev_alpha = s.zoom_hud.alpha();
             let now = s.now_ms();
-            let tick = s.zoom_anim.tick(now);
-
-            let resized_to = if let Some(next_scale) = tick.next_scale {
-                if s.transform.set_scale(next_scale) {
-                    Some(s.transform.current_size())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let alpha_changed = (tick.hud_alpha - prev_alpha).abs() > 0.005;
-            TickWork {
-                pin_h: s.pin_handle,
-                resized_to,
-                need_repaint: alpha_changed || (!tick.keep_timer && prev_alpha > 0.0),
-                stop_timer: !tick.keep_timer,
-            }
+            let tick = s.zoom_hud.tick(now);
+            let alpha_changed = (tick.alpha - prev_alpha).abs() > 0.005
+                || (tick.next_timer_ms.is_none() && prev_alpha > 0.0);
+            (s.pin_handle, tick.next_timer_ms, alpha_changed)
         };
 
-        if work.stop_timer {
-            if let Some(h) = work.pin_h {
-                h.set_animation_timer(false);
-            }
+        if let Some(h) = pin_h {
+            h.set_hud_timer(next_timer_ms);
         }
 
-        if let Some(new_sz) = work.resized_to {
-            if let Some(h) = work.pin_h {
-                // 左上角锚点绝对不动，尺寸变更与画面重绘同帧原子提交
-                h.set_size_top_left_atomic(new_sz);
-            }
-            self.sync_toolbar_after_geometry_change();
-            return PinResponse::None;
-        }
-
-        if work.need_repaint {
+        if need_repaint {
             PinResponse::Repaint
         } else {
             PinResponse::None
@@ -699,8 +701,8 @@ impl PinWindowDelegate for PinWindowController {
                 self.state.borrow_mut().transform.toggle_border();
                 PinResponse::Repaint
             }
-            PinMenuCommand::SetScalePercent(pct) => self.start_zoom_to(f64::from(pct) / 100.0),
-            PinMenuCommand::ResetScale => self.start_zoom_to(1.0),
+            PinMenuCommand::SetScalePercent(pct) => self.zoom_to_percent(pct),
+            PinMenuCommand::ResetScale => self.zoom_to_percent(100),
             PinMenuCommand::SetOpacityPercent(pct) => {
                 let upd = {
                     let mut s = self.state.borrow_mut();
@@ -767,12 +769,7 @@ impl PinWindowDelegate for PinWindowController {
             }
             PinResponse::None
         } else {
-            let next_target = {
-                let s = self.state.borrow();
-                s.transform
-                    .compute_wheel_target(s.zoom_anim.target_scale(), steps)
-            };
-            self.start_zoom_to(next_target)
+            self.zoom_by_wheel(steps)
         }
     }
 

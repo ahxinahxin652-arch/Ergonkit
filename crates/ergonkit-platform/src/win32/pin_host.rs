@@ -58,8 +58,7 @@ use crate::graphics::{
     FontWeight, TextAlign, TextStyle,
 };
 
-const PIN_ANIM_TIMER_ID: usize = 9101;
-const PIN_ANIM_INTERVAL_MS: u32 = 16;
+const PIN_HUD_TIMER_ID: usize = 9101;
 
 // 区域 1：复制 / 另存为
 const CMD_PIN_COPY: usize = 3101;
@@ -421,6 +420,28 @@ impl PinWindowHandle {
         }
     }
 
+    /// 同步原子更新位置与尺寸（用于缩小触发多屏防消失自动归位至屏幕左上角时单帧无撕裂到位）
+    pub fn set_geometry_atomic(self, origin: PhysicalPoint, size: PhysicalSize) {
+        // SAFETY: SWP_NOREDRAW + 紧随 RedrawWindow(RDW_UPDATENOW) 在单帧内原子完成归位、缩放与绘制
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                origin.x,
+                origin.y,
+                size.width as i32,
+                size.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+            );
+        }
+    }
+
     /// 仅移动贴图窗口位置（拖拽高频零尺寸变更路径）
     pub fn set_position(self, origin: PhysicalPoint) {
         // SAFETY: 按屏幕绝对位移丝滑移动无边框贴图窗
@@ -477,14 +498,17 @@ impl PinWindowHandle {
         }
     }
 
-    /// 按需启停 16ms 缩放动画与左上角 HUD 淡出定时器（静止态立即 KillTimer 确保 0% CPU）
-    pub fn set_animation_timer(self, enabled: bool) {
+    /// 按需启停左上角百分比 HUD 定时器（停留期单次长间隔唤醒，仅淡出期 16ms 刷新，结束立即 KillTimer 归零 CPU）
+    pub fn set_hud_timer(self, interval_ms: Option<u32>) {
         // SAFETY: 定时器绑定至当前存活窗口，WM_DESTROY 自动清理
         unsafe {
-            if enabled {
-                let _ = SetTimer(Some(self.hwnd), PIN_ANIM_TIMER_ID, PIN_ANIM_INTERVAL_MS, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), PIN_ANIM_TIMER_ID);
+            match interval_ms {
+                Some(ms) => {
+                    let _ = SetTimer(Some(self.hwnd), PIN_HUD_TIMER_ID, ms.max(16), None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), PIN_HUD_TIMER_ID);
+                }
             }
         }
     }
@@ -772,7 +796,7 @@ unsafe extern "system" fn pin_wnd_proc(
     if msg == WM_DESTROY {
         // SAFETY: 停止动画定时器、解绑指针、彻底释放 Direct2D 渲染表面与位图，再通知代理收尾
         unsafe {
-            let _ = KillTimer(Some(hwnd), PIN_ANIM_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
             boxed.mosaic_bitmap = None;
@@ -814,7 +838,7 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == PIN_ANIM_TIMER_ID => {
+        WM_TIMER if wparam.0 == PIN_HUD_TIMER_ID => {
             let resp = state.delegate.on_timer();
             apply_pin_response(hwnd, resp);
             LRESULT(0)

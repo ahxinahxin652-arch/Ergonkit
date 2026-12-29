@@ -444,7 +444,7 @@ impl SettingsWindowView {
                     self.recording_hotkey = Some(slot);
                     self.shared.borrow().suspend_global_hotkeys();
                     self.status_banner = Some(format!(
-                        "正在录制「{}」快捷键，请直接按下目标按键或组合键（Esc 取消）",
+                        "请按下「{}」的新快捷键，按 Esc 取消",
                         slot.label()
                     ));
                 }
@@ -556,7 +556,7 @@ impl SettingsWindowView {
 
         let ver_text = {
             let st = self.shared.borrow();
-            format!("v{} · 原生效率集", st.app_version)
+            format!("v{}", st.app_version)
         };
         let ver_rect = DipRect::from_xywh(18.0, 42.0, sidebar_w - 36.0, 18.0);
         canvas.draw_text(
@@ -630,8 +630,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
-            "常规设置",
-            "管理全局暂停、开机自启策略与本地数据目录（关窗即自动回收 GPU 显存）",
+            "常规",
+            "启动、全局暂停与本地数据目录设置",
         );
 
         let (paused, autostart, data_dir_str, is_portable, version_line, os_line) = {
@@ -641,7 +641,7 @@ impl SettingsWindowView {
                 st.config.general.autostart,
                 st.paths.data_dir.display().to_string(),
                 st.paths.is_portable,
-                format!("Ergonkit v{} (version_code={})", st.app_version, st.version_code),
+                format!("关于 Ergonkit  v{}", st.app_version),
                 st.os_version.clone(),
             )
         };
@@ -654,8 +654,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c1,
-            "全局暂停（同步托盘顶层开关）",
-            "开启后立即挂起鼠标手势与鼠标连点器，适合玩游戏或演示屏幕",
+            "全局暂停",
+            "临时挂起鼠标手势与连点功能，适合游戏或全屏演示",
         );
         let sw1 = DipRect::from_xywh(c1.right - 58.0, c1.top + 23.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -668,21 +668,21 @@ impl SettingsWindowView {
         self.hits.push(HitRegion::new(ControlId::ToggleGlobalPause, sw1));
         cy += 80.0;
 
-        // 2. 开机自启模式卡片
+        // 2. 开机自动启动卡片
         let c2 = DipRect::from_xywh(x, cy, w, 68.0);
         draw_setting_card(
             canvas,
             theme,
             c2,
-            "开机自启权限模式",
-            "默认标准用户权限（免 UAC）；如需控制管理员窗口可按需切换任务计划提权",
+            "开机自动启动",
+            "选择随系统启动时的权限方式（如需操作管理员窗口可切换管理员启动）",
         );
         let auto_label = match autostart {
-            AutostartMode::Disabled => "已关闭",
-            AutostartMode::StandardUser => "标准权限 (免 UAC)",
-            AutostartMode::ElevatedTask => "任务计划提权",
+            AutostartMode::Disabled => "关闭",
+            AutostartMode::StandardUser => "普通启动",
+            AutostartMode::ElevatedTask => "管理员启动",
         };
-        let btn_auto = DipRect::from_xywh(c2.right - 148.0, c2.top + 19.0, 132.0, 30.0);
+        let btn_auto = DipRect::from_xywh(c2.right - 134.0, c2.top + 19.0, 118.0, 30.0);
         draw_button(
             canvas,
             theme,
@@ -694,14 +694,14 @@ impl SettingsWindowView {
         self.hits.push(HitRegion::new(ControlId::CycleAutostart, btn_auto));
         cy += 80.0;
 
-        // 3. 配置与数据目录卡片
+        // 3. 数据目录卡片
         let c3 = DipRect::from_xywh(x, cy, w, 72.0);
         let dir_desc = format!(
             "{} · {}",
-            if is_portable { "便携/开发模式" } else { "标准目录" },
+            if is_portable { "便携目录" } else { "标准目录" },
             data_dir_str
         );
-        draw_setting_card(canvas, theme, c3, "配置与数据目录", &dir_desc);
+        draw_setting_card(canvas, theme, c3, "数据目录", &dir_desc);
         let btn_dir = DipRect::from_xywh(c3.right - 116.0, c3.top + 21.0, 100.0, 30.0);
         draw_button(
             canvas,
@@ -714,17 +714,9 @@ impl SettingsWindowView {
         self.hits.push(HitRegion::new(ControlId::OpenDataDir, btn_dir));
         cy += 84.0;
 
-        // 4. 运行环境与版本卡片
-        let c4 = DipRect::from_xywh(x, cy, w, 72.0);
-        let about_desc = format!("{os_line} · 纯原生 Rust + 轻量软件 Direct2D（零 D3D11 驱动常驻）");
-        draw_setting_card_with_reserve(canvas, theme, c4, &version_line, &about_desc, 132.0);
-        draw_badge(
-            canvas,
-            theme,
-            DipRect::from_xywh(c4.right - 116.0, c4.top + 22.0, 100.0, 26.0),
-            "零 WebView2",
-            true,
-        );
+        // 4. 关于卡片（去噪：仅呈现简洁版本与系统环境）
+        let c4 = DipRect::from_xywh(x, cy, w, 68.0);
+        draw_setting_card_with_reserve(canvas, theme, c4, &version_line, &os_line, 24.0);
     }
 
     fn paint_screenshot_tab(
@@ -739,8 +731,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
-            "截图与桌面贴图",
-            "支持普通截图（标注/保存/贴图）、快速截图（松手即复制）与桌面贴图右键呼出工具栏",
+            "截图与贴图",
+            "截图模式、智能吸附与全局快捷键设置",
         );
 
         let (enabled, smart_snap, cap_hk, quick_hk, pin_hk, active_pins, closed_pins) = {
@@ -763,8 +755,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c1,
-            "启用极速截图与贴图模块",
-            "开启后注册普通截图、快速截图与桌面贴图全局热键（兼容负坐标副屏与 HDR 色调映射）",
+            "启用截图与贴图",
+            "开启后可通过下方快捷键触发截图与桌面贴图",
         );
         let sw1 = DipRect::from_xywh(c1.right - 58.0, c1.top + 21.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -783,8 +775,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c2,
-            "窗口与控件边界智能吸附",
-            "悬停实时吸附窗口矩形与异步 UI Automation 子控件边界，支持普通与快速截图",
+            "自动识别窗口与界面元素",
+            "截图时移动鼠标可自动吸附窗口与控件边缘",
         );
         let sw2 = DipRect::from_xywh(c2.right - 58.0, c2.top + 21.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -806,20 +798,20 @@ impl SettingsWindowView {
         let hk_rows: [(HotkeySlot, &str, &str, &str); 3] = [
             (
                 HotkeySlot::ScreenshotCapture,
-                "普通截图快捷键",
-                "框选后显示图像处理工具栏，支持标注、保存与原位贴图",
+                "普通截图",
+                "框选后支持标注、保存或贴图",
                 &cap_hk,
             ),
             (
                 HotkeySlot::ScreenshotQuickCapture,
-                "快速截图快捷键",
-                "选定区域松手即复制到剪贴板，便于紧接着快速原位贴图",
+                "快速截图",
+                "框选松手后立即复制到剪贴板",
                 &quick_hk,
             ),
             (
                 HotkeySlot::ScreenshotPin,
-                "桌面贴图快捷键",
-                "将剪贴板图像钉在桌面上方（贴图右键可呼出工具栏继续标注）",
+                "桌面贴图",
+                "将剪贴板图片置顶贴在桌面上",
                 &pin_hk,
             ),
         ];
@@ -878,16 +870,14 @@ impl SettingsWindowView {
         }
         cy += hk_card_h + 10.0;
 
-        // 4. 快捷操作与活跃贴图状态卡片
+        // 4. 快捷操作卡片
         let c4 = DipRect::from_xywh(x, cy, w, 68.0);
-        draw_setting_card_with_reserve(
-            canvas,
-            theme,
-            c4,
-            "快捷操作与桌面贴图",
-            &format!("活跃 {active_pins} 张 · 已关闭可恢复 {closed_pins} 张 · 右键「工具栏」可继续标注"),
-            306.0,
-        );
+        let pin_desc = if closed_pins > 0 {
+            format!("当前贴图 {active_pins} 张，已关闭可恢复 {closed_pins} 张")
+        } else {
+            format!("当前活跃贴图 {active_pins} 张")
+        };
+        draw_setting_card_with_reserve(canvas, theme, c4, "快捷操作", &pin_desc, 306.0);
         let btn_cap = DipRect::from_xywh(c4.right - 294.0, c4.top + 19.0, 88.0, 30.0);
         let btn_quick = DipRect::from_xywh(c4.right - 198.0, c4.top + 19.0, 88.0, 30.0);
         let btn_pin = DipRect::from_xywh(c4.right - 102.0, c4.top + 19.0, 86.0, 30.0);
@@ -953,8 +943,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
-            "全局鼠标手势",
-            "右键零吞噬仲裁、多段折线识别与右键滚轮扩展（完整引擎将于 v2.0.0 里程碑上线）",
+            "鼠标手势",
+            "右键手势与滚轮快捷操作（计划于 v2.0.0 正式上线）",
         );
 
         let (enabled, trail, deadzone, wheel_action) = {
@@ -973,8 +963,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c1,
-            "启用全局鼠标手势（默认右键触发）",
-            "基础方向预设暂定；移动小于死区时带防递归标记原样回放右键菜单",
+            "启用鼠标手势",
+            "按住右键滑动执行动作，短按不影响原生右键菜单",
         );
         let sw1 = DipRect::from_xywh(c1.right - 58.0, c1.top + 23.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -993,8 +983,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c2,
-            "右键按住 + 滚轮快捷扩展",
-            "按住右键期间滚动滚轮即时触发并抑制松开右键菜单",
+            "右键滚轮扩展",
+            "按住右键滚动滚轮，快速切换标签页或调节系统音量",
         );
         let wheel_label = match wheel_action {
             WheelGestureAction::SwitchTabs => "切换标签页",
@@ -1019,8 +1009,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c3,
-            "触发死区阈值（像素）",
-            "右键按下位移达到该距离后才进入手势态，范围 4 – 48 px",
+            "触发灵敏度（死区）",
+            "移动超过该距离后开始识别手势（4 – 48 px）",
         );
         let b_minus = DipRect::from_xywh(c3.right - 134.0, c3.top + 20.0, 28.0, 28.0);
         let b_val = DipRect::from_xywh(c3.right - 100.0, c3.top + 20.0, 52.0, 28.0);
@@ -1051,8 +1041,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c4,
-            "显示 DirectComposition 发光尾迹与动作 HUD",
-            "手势结束后 90 ms 快速淡出并立即释放离屏绘制缓冲",
+            "显示手势轨迹与动作提示",
+            "滑动时在屏幕上绘制轨迹并提示对应的动作名称",
         );
         let sw4 = DipRect::from_xywh(c4.right - 58.0, c4.top + 23.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -1078,8 +1068,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
-            "高精度鼠标连点器",
-            "高分辨等待计时器 + QPC 漂移补偿与 ESC/F8 双重急停（完整引擎将于 v3.0.0 里程碑上线）",
+            "鼠标连点",
+            "定时连点与急停设置（计划于 v3.0.0 正式上线）",
         );
 
         let (enabled, mini_bar, interval_ms, hk) = {
@@ -1098,8 +1088,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c1,
-            "启用鼠标连点器模块",
-            "默认开启 10 ms（100 CPS）安全间隔下限保护，所有点击带防递归标记与手势零冲突",
+            "启用鼠标连点",
+            "支持定时连续点击，内置 10 ms 最小安全间隔保护",
         );
         let sw1 = DipRect::from_xywh(c1.right - 58.0, c1.top + 23.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -1118,8 +1108,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c2,
-            "运行期自动浮现极简迷你状态条",
-            "仅在连点激活期间浮现实时计数与一键急停按钮，停止后自动隐藏销毁",
+            "运行时显示悬浮状态条",
+            "连点期间显示计数与停止按钮，停止后自动隐藏",
         );
         let sw2 = DipRect::from_xywh(c2.right - 58.0, c2.top + 23.0, 42.0, 22.0);
         draw_toggle_switch(
@@ -1138,8 +1128,8 @@ impl SettingsWindowView {
             canvas,
             theme,
             c3,
-            "当前默认热键与点击间隔",
-            "按 ESC 或连点热键可在 5 ms 内紧急中断并自动补发弹起防卡键",
+            "启停热键与默认间隔",
+            "运行期间按热键或 Esc 可立即急停",
             184.0,
         );
         draw_badge(
@@ -1171,22 +1161,22 @@ impl SettingsWindowView {
             theme,
             DipRect::from_xywh(x, y, w, 56.0),
             "诊断与日志",
-            "实时监控内存、句柄、Hook P99 与 UIPI 权限；支持日志级别热切换与一键快照导出",
+            "实时运行指标监控、日志级别切换与诊断报告导出",
         );
 
-        let (active_level, dropped, is_elevated, hook_stats) = {
+        let (active_level, dropped, is_elevated, hook_stats, build_label) = {
             let st = self.shared.borrow();
             (
                 st.logger.level(),
                 st.logger.dropped_count(),
                 st.is_elevated,
                 st.hook_histogram.snapshot(),
+                format!("v{} (build {})", st.app_version, st.version_code),
             )
         };
         let health = self.cached_health;
         let pws_mb = health.private_working_set_mb();
         let total_ws_mb = health.working_set_mb();
-        // 开窗期专用工作集 < 16 MB 为绿色健康态（托盘静默态自动回落 < 2 MB）
         let ws_color = if pws_mb < 16.0 {
             theme.status_ok
         } else if pws_mb < 25.0 {
@@ -1207,23 +1197,23 @@ impl SettingsWindowView {
         let row1_y = y + 70.0;
         let card_h = 88.0;
 
-        // 第一行：3 项指标卡（主值对齐任务管理器专用工作集）
+        // 第一行：内存与钩子延迟核心调试指标
         draw_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x, row1_y, col3_w, card_h),
-            "专用工作集内存 (任务管理器)",
+            "专用内存 (工作集)",
             &format!("{pws_mb:.2} MB"),
-            &format!("总工作集 {total_ws_mb:.1} MB · 关窗即回落"),
+            &format!("总工作集 {total_ws_mb:.1} MB"),
             ws_color,
         );
         draw_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x + col3_w + gap, row1_y, col3_w, card_h),
-            "私有提交字节",
+            "私有提交内存",
             &format!("{:.2} MB", health.private_bytes_mb()),
-            &format!("{} KB · 零 WebView2", health.private_bytes_kb),
+            &format!("{} KB", health.private_bytes_kb),
             theme.accent,
         );
         let hook_val = if hook_stats.samples == 0 {
@@ -1232,7 +1222,7 @@ impl SettingsWindowView {
             format!("{} µs", hook_stats.p99_us)
         };
         let hook_sub = if hook_stats.samples == 0 {
-            String::from("Hook 线程待命（预算 < 50 µs）")
+            String::from("待命")
         } else {
             format!("样本 {} · >500µs: {}", hook_stats.samples, hook_stats.slow_events_over_500us)
         };
@@ -1246,29 +1236,25 @@ impl SettingsWindowView {
             hook_color,
         );
 
-        // 第二行：2 项指标卡（共 5 项健康卡片）
+        // 第二行：句柄泄露监控与进程权限/构建版本
         let col2_w = (w - gap) / 2.0;
         let row2_y = row1_y + card_h + gap;
         draw_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x, row2_y, col2_w, card_h),
-            "GDI & USER 句柄数",
+            "GDI / USER 句柄",
             &format!("{} / {}", health.gdi_objects, health.user_objects),
-            &format!("内核句柄总数 {} · 关窗自动检测泄露", health.handle_count),
+            &format!("总内核句柄 {}", health.handle_count),
             theme.status_ok,
         );
         draw_metric_card(
             canvas,
             theme,
             DipRect::from_xywh(x + col2_w + gap, row2_y, col2_w, card_h),
-            "UIPI 进程权限状态",
-            if is_elevated { "管理员提权" } else { "标准用户权限" },
-            if is_elevated {
-                "High IL · 可响应管理员窗口"
-            } else {
-                "Medium IL · 免 UAC 弹窗"
-            },
+            "进程权限与构建",
+            if is_elevated { "管理员 (High IL)" } else { "标准用户 (Medium IL)" },
+            &build_label,
             if is_elevated {
                 theme.status_ok
             } else {
@@ -1276,15 +1262,15 @@ impl SettingsWindowView {
             },
         );
 
-        // 第三行：日志级别热切换卡片（右侧 3 枚按钮，预留 236 DIP）
+        // 第三行：日志级别切换
         let row3_y = row2_y + card_h + 16.0;
         let log_card = DipRect::from_xywh(x, row3_y, w, 68.0);
         draw_setting_card_with_reserve(
             canvas,
             theme,
             log_card,
-            "异步日志级别热切换",
-            &format!("5 MB × 5 自动轮转 · 已丢弃低级日志 {dropped} 条"),
+            "日志级别",
+            &format!("5 MB × 5 轮转 · 已丢弃低级日志 {dropped} 条"),
             236.0,
         );
         let levels = [LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
@@ -1309,15 +1295,15 @@ impl SettingsWindowView {
             self.hits.push(HitRegion::new(cid, rect));
         }
 
-        // 第四行：诊断快照与打开 .logs/（右侧双按钮共宽 252 DIP，预留 272 DIP 彻底杜绝重叠）
+        // 第四行：诊断报告与日志目录
         let row4_y = row3_y + 80.0;
         let act_card = DipRect::from_xywh(x, row4_y, w, 72.0);
         draw_setting_card_with_reserve(
             canvas,
             theme,
             act_card,
-            "诊断快照与本地日志目录",
-            "一键汇总内存、句柄、显示器拓扑与近期运行日志导出至 .logs/",
+            "诊断报告与日志",
+            "导出内存、句柄、多屏拓扑与近期运行日志用于排查问题",
             272.0,
         );
         let btn_export = DipRect::from_xywh(act_card.right - 252.0, act_card.top + 19.0, 126.0, 30.0);
@@ -1334,7 +1320,7 @@ impl SettingsWindowView {
             canvas,
             theme,
             btn_logs,
-            "打开 .logs/",
+            "打开日志目录",
             false,
             self.hovered == Some(ControlId::OpenLogsDir),
         );

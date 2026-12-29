@@ -4,6 +4,23 @@
 
 ---
 
+## v1.1.1（2026-12-29）· 小迭代（Snipaste 风格即时 10% 缩放、多屏防出屏自动归位与设置页去噪）
+### 优化（Changed）
+- **贴图缩放对齐 Snipaste 即时固定 ±10% 步长与零拖影效率优化（`ergonkit-core::screenshot::pin_state` / `ergonkit-features::screenshot::pin_session` / `ergonkit-platform::win32::pin_host`）**：
+  - 将滚轮缩放调整为固定每次 `±10%` 增长/减少，完整支持 `10%–500%` 缩放范围（单边硬件防爆安全上限放宽至 `12288 px`，确保 1080p/2K 全屏图亦可直达 `500%`）；
+  - 移除中间插值帧，改为硬件 Direct2D 同帧零延迟原子缩放提交，手感如 Snipaste 般干脆跟手且将连续滚轮期间的 GPU/DWM 表面重分配次数降低约 6 倍；
+  - 将左上角纯百分比 HUD 定时器优化为 `ZoomHudState`（700 ms 停留期仅 1 次单发定时唤醒，仅最后 90 ms 淡出期 16 ms 刷新，结束后立刻 `KillTimer` 归零 CPU）。
+- **设置界面用户视角去噪并保留全部重要调试指标（`ergonkit-features::settings::window`）**：
+  - 精简常规、截图与贴图、鼠标手势、鼠标连点 4 个配置页的底层技术术语、营销角标（移除「零 WebView2」「轻量软件 Direct2D」「异步 UI Automation」「DirectComposition 离屏缓冲」等开发者噪音），让配置文案清爽直观；
+  - 在「诊断与日志」页完整保留专用内存、私有提交内存、Hook P99 延迟、GDI/USER 句柄数、进程权限与构建号（`build`）、日志级别热切换、诊断快照导出与打开日志目录等全部核心调试信息。
+
+### 修复（Fixed）
+- **修复贴图移出屏幕左/上边缘后继续缩小导致整图消失在屏幕外的问题（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host`）**：
+  - 缩小时逐块校验贴图与全部在线显示器的安全可见交集（`>= 32 px`，完整兼容负坐标副屏、顶部任务栏及异形分辨率多屏虚拟空洞）；
+  - 一旦因缩小即将脱离所有屏幕可见区，立即通过 `set_geometry_atomic` 将图片左上角锚点单帧原子归位至缩小前所在显示器的工作区左上角，同时跨屏缩小时若仍在另一屏清晰可见则绝不误重置；补充 5 项纯逻辑单测覆盖全多屏拓扑。
+
+---
+
 ## v1.1.0（2026-12-29）· 中迭代（贴图丝滑硬件缩放、平滑采样防高亮、四分区右键菜单与便携目录打包）
 ### 新增（Added）
 - **贴图左上角固定锚点丝滑缩放动画与纯百分比 HUD（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
