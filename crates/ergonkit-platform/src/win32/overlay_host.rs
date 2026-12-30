@@ -57,11 +57,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::Vector2;
 
 use super::raii::{as_pcwstr, to_wide_null};
-use crate::diagnostics::{trim_working_set_if_idle, VisibleWindowLease};
+use crate::diagnostics::{trim_after_heavy_session, VisibleWindowLease};
 use crate::graphics::d2d::{D2dRtCanvas, TextFormatCache};
 use crate::graphics::{
-    bind_swap_chain_target, draw_annotation_item_on_rt, Canvas2D, ColorRgba, SharedDCompLease,
-    TextStyle,
+    bind_swap_chain_target, draw_annotation_item_on_rt, shared_dcomp_active_refs, Canvas2D,
+    ColorRgba, SharedDCompLease, TextStyle,
 };
 use crate::win32::AsyncUiaProber;
 
@@ -533,23 +533,42 @@ impl OverlayWindowHandle {
 
 struct HardwareDCompOverlay {
     mosaic_bmp: Option<(u64, PhysicalRect, ID2D1Bitmap)>,
-    desktop_bmp: ID2D1Bitmap,
+    desktop_bmp: Option<ID2D1Bitmap>,
     dashed_stroke: Option<ID2D1StrokeStyle>,
-    brush: ID2D1SolidColorBrush,
-    _target_bmp: ID2D1Bitmap1,
-    d2d_ctx: ID2D1DeviceContext,
-    _dcomp_visual: IDCompositionVisual,
-    _dcomp_target: IDCompositionTarget,
-    swap_chain: IDXGISwapChain1,
+    brush: Option<ID2D1SolidColorBrush>,
+    target_bmp: Option<ID2D1Bitmap1>,
+    d2d_ctx: Option<ID2D1DeviceContext>,
+    dcomp_visual: Option<IDCompositionVisual>,
+    dcomp_target: Option<IDCompositionTarget>,
+    swap_chain: Option<IDXGISwapChain1>,
     lease: SharedDCompLease,
 }
 
 impl Drop for HardwareDCompOverlay {
     fn drop(&mut self) {
-        // SAFETY: 释放前解绑当前 D2D 渲染目标确保 SwapChain 引用完整归零
+        // SAFETY: 严格按「解绑 D2D 目标 → 解绑 DComp 视觉树 → 销毁全屏 SwapChain 与位图 → 冲洗 DWM/D3D11」顺序释放，
+        // 迫使显卡驱动与 DWM 当帧立即归还 51 MB 全屏交换链与纹理，杜绝 3–5 秒延迟滞留阶梯
         unsafe {
-            self.d2d_ctx.SetTarget(None);
+            if let Some(ctx) = self.d2d_ctx.as_ref() {
+                ctx.SetTarget(None);
+            }
+            if let Some(vis) = self.dcomp_visual.as_ref() {
+                let _ = vis.SetContent(None);
+            }
+            if let Some(tgt) = self.dcomp_target.as_ref() {
+                let _ = tgt.SetRoot(None);
+            }
         }
+        self.mosaic_bmp = None;
+        self.desktop_bmp = None;
+        self.dashed_stroke = None;
+        self.brush = None;
+        self.target_bmp = None;
+        self.d2d_ctx = None;
+        self.dcomp_visual = None;
+        self.dcomp_target = None;
+        self.swap_chain = None;
+        self.lease.flush_after_surface_release();
     }
 }
 
@@ -616,12 +635,12 @@ fn init_hardware_overlay(
             Flags: 0,
         };
         let swap_chain = lease
-            .dxgi_factory
-            .CreateSwapChainForComposition(&lease.dxgi_device, &sc_desc, None)
+            .dxgi_factory()
+            .CreateSwapChainForComposition(lease.dxgi_device(), &sc_desc, None)
             .map_err(|e| ErgonError::Graphics(format!("Overlay SwapChain 失败: {e}")))?;
 
         let d2d_ctx = lease
-            .d2d_device
+            .d2d_device()
             .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
             .map_err(|e| ErgonError::Graphics(format!("Overlay DeviceContext 失败: {e}")))?;
         d2d_ctx.SetDpi(96.0, 96.0);
@@ -661,15 +680,15 @@ fn init_hardware_overlay(
             )
             .map_err(|e| ErgonError::Graphics(format!("上传冻结桌面 GPU 位图失败: {e}")))?;
 
-        let factory_base: &ID2D1Factory = &lease.d2d_factory;
+        let factory_base: &ID2D1Factory = lease.d2d_factory();
         let dashed_stroke = create_dashed_stroke(factory_base);
 
         let dcomp_target = lease
-            .dcomp_device
+            .dcomp_device()
             .CreateTargetForHwnd(hwnd, true)
             .map_err(|e| ErgonError::Graphics(format!("Overlay CreateTargetForHwnd 失败: {e}")))?;
         let dcomp_visual = lease
-            .dcomp_device
+            .dcomp_device()
             .CreateVisual()
             .map_err(|e| ErgonError::Graphics(format!("Overlay CreateVisual 失败: {e}")))?;
         dcomp_visual
@@ -678,18 +697,18 @@ fn init_hardware_overlay(
         dcomp_target
             .SetRoot(&dcomp_visual)
             .map_err(|e| ErgonError::Graphics(format!("Overlay SetRoot 失败: {e}")))?;
-        let _ = lease.dcomp_device.Commit();
+        let _ = lease.dcomp_device().Commit();
 
         Ok(HardwareDCompOverlay {
             mosaic_bmp: None,
-            desktop_bmp,
+            desktop_bmp: Some(desktop_bmp),
             dashed_stroke,
-            brush,
-            _target_bmp: target_bmp,
-            d2d_ctx,
-            _dcomp_visual: dcomp_visual,
-            _dcomp_target: dcomp_target,
-            swap_chain,
+            brush: Some(brush),
+            target_bmp: Some(target_bmp),
+            d2d_ctx: Some(d2d_ctx),
+            dcomp_visual: Some(dcomp_visual),
+            dcomp_target: Some(dcomp_target),
+            swap_chain: Some(swap_chain),
             lease,
         })
     }
@@ -921,29 +940,37 @@ fn paint_overlay_frame(state: &mut OverlayWindowInner) {
 
     match active_backend {
         OverlayRenderBackend::HardwareDComp(hw) => {
-            let factory_base: &ID2D1Factory = &hw.lease.d2d_factory;
-            let rt_base: &ID2D1RenderTarget = &hw.d2d_ctx;
+            let (Some(d2d_ctx), Some(brush), Some(desktop_bmp), Some(swap_chain)) = (
+                hw.d2d_ctx.as_ref(),
+                hw.brush.as_ref(),
+                hw.desktop_bmp.as_ref(),
+                hw.swap_chain.as_ref(),
+            ) else {
+                return;
+            };
+            let factory_base: &ID2D1Factory = hw.lease.d2d_factory();
+            let rt_base: &ID2D1RenderTarget = d2d_ctx;
             // SAFETY: 在 GPU DirectComposition SwapChain 上渲染一帧并立刻提交合成
             unsafe {
-                hw.d2d_ctx.BeginDraw();
+                d2d_ctx.BeginDraw();
                 {
                     let mut canvas = OverlayCanvas {
                         origin: *origin,
                         factory: factory_base,
-                        dwrite: &hw.lease.dwrite,
+                        dwrite: hw.lease.dwrite(),
                         rt: rt_base,
-                        brush: &hw.brush,
+                        brush,
                         dashed_stroke: hw.dashed_stroke.as_ref(),
-                        desktop_bmp: &hw.desktop_bmp,
+                        desktop_bmp,
                         mosaic_bmp: &mut hw.mosaic_bmp,
                         desktop_size: *desktop_size,
                         text_formats,
                     };
                     delegate.on_paint(&mut canvas);
                 }
-                if hw.d2d_ctx.EndDraw(None, None).is_ok() {
-                    let _ = hw.swap_chain.Present(0, Default::default());
-                    let _ = hw.lease.dcomp_device.Commit();
+                if d2d_ctx.EndDraw(None, None).is_ok() {
+                    let _ = swap_chain.Present(0, Default::default());
+                    let _ = hw.lease.dcomp_device().Commit();
                 }
             }
         }
@@ -998,15 +1025,16 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 先解绑指针、彻底释放全屏 GPU/D2D 渲染后端（归零时自动 Trim 并释放共享设备），
-        // 再回调 delegate.on_closed() 释放 frozen 像素缓冲与窗口租约；仅当真正回归托盘静默态时执行单次工作集修剪
+        // SAFETY: 先解绑指针、彻底冲洗并释放全屏 GPU/D2D 渲染后端，再回调 delegate.on_closed() 执行错峰导出并释放 frozen/UIA；
+        // 最后归还窗口租约并在共享 GPU 归零时触发进程堆压缩 + 冷页精准回收（活跃设置窗即时温和保活 ~10 MB 热页）
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
             boxed.backend = None;
             boxed.delegate.on_closed();
             boxed.window_lease = None;
-            let _ = trim_working_set_if_idle();
+            drop(boxed);
+            let _ = trim_after_heavy_session(shared_dcomp_active_refs() == 0);
         }
         return LRESULT(0);
     }

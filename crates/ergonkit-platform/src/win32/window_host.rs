@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW,
     CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, HTCLOSE, IDC_ARROW, IDC_HAND, IDC_NO, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
@@ -447,7 +447,7 @@ pub trait FluentWindowDelegate {
 }
 
 const FLUENT_TIMER_ID: usize = 9001;
-const WM_FLUENT_INVALIDATE: u32 = WM_APP + 42;
+const WM_FLUENT_INVALIDATE: u32 = crate::diagnostics::mem_guard::WM_LIGHTWEIGHT_UI_WARM_REPAINT;
 
 /// 按需创建的原生 Win32 + Direct2D 窗口句柄包装
 pub struct FluentWindowHandle {
@@ -694,6 +694,8 @@ pub fn create_fluent_window(
             let _ = SetTimer(Some(hwnd), FLUENT_TIMER_ID, interval.max(200), None);
         }
 
+        crate::diagnostics::mem_guard::register_lightweight_ui_hwnd(hwnd.0 as isize);
+
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -759,8 +761,9 @@ unsafe extern "system" fn fluent_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 先清零 GWLP_USERDATA，停止定时器，调用 on_closed，释放 Direct2D/DComp（触发 IDXGIDevice3::Trim）并回收 Box
+        // SAFETY: 先注销轻量 UI 句柄、清零 GWLP_USERDATA、停止定时器，释放表面与租约后再触发静默工作集修剪与 on_closed
         unsafe {
+            crate::diagnostics::mem_guard::unregister_lightweight_ui_hwnd(hwnd.0 as isize);
             let _ = KillTimer(Some(hwnd), FLUENT_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);

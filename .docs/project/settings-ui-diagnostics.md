@@ -18,7 +18,7 @@
 - **日志与诊断采集层（`crates/ergonkit-platform/src/diagnostics/`）**：
   - `async_logger.rs`：`AsyncLogger`（无锁有界 MPSC 环形缓冲 + 独立低优先级 `LogWriterThread` + `5 MB × 5` 自动轮转 + 动态原子 `AtomicU8` 日志级别热切换）
   - `perf_metrics.rs`：`PerfMetricsRegistry`（Hook 延迟对数分桶直方图 `P50/P95/P99`、抓屏耗时、连点漂移统计）
-  - `mem_guard.rs`：`sample_resource_health`（调用 `GetProcessMemoryInfo` / `GetGuiResources` / `GetProcessHandleCount` 采集专用工作集、私有字节、GDI/USER 对象数与句柄数）+ `VisibleWindowLease` / `trim_working_set_if_idle`（原子统计存活可见窗口，仅在全部可见窗关闭真正回归托盘静默态时触发单次 `EmptyWorkingSet`，避免误逐出正在使用的设置 UI 热页导致软缺页抖动）
+  - `mem_guard.rs`：`sample_resource_health`（调用 `GetProcessMemoryInfo` / `GetGuiResources` / `GetProcessHandleCount` 采集专用工作集、私有字节、GDI/USER 对象数与句柄数）+ `VisibleWindowLease` / `compact_process_heap` / `trim_working_set_if_idle` / `trim_after_heavy_session`（静默托盘态单次堆压缩+工作集修剪维持 `< 1.5 MB`；重型 GPU 截图/贴图会话归零时同样压缩堆并扫除驱动/WIC/UIA/LFH 死冷页，若轻量设置窗仍打开则自动投递保活重绘在 `< 1 ms` 仅拉回设置窗自身 ~10 MB 热页，彻底避免开窗态永久滞留 +5–10 MB 冷残骸）
   - `snapshot_exporter.rs`：`DiagnosticsExporter`（输出 `.logs/ergonkit_diagnostics_YYYYMMDD_HHMMSS.txt`）
 
 ## 核心状态流转与跨组件链路

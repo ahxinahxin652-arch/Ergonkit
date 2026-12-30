@@ -4,6 +4,18 @@
 
 ---
 
+## v1.2.6（2026-12-30）· 小迭代（消灭 GPU 销毁 3–5 秒阶梯回落与开 UI 稳态死冷页滞留：严格逆序 GPU 冲洗、堆压缩与热页保活回收）
+### 修复（Fixed）
+- **修复 `SharedDCompLease` Rust 字段 `Drop` 顺序陷阱与 D3D11/DComp 销毁未冲洗问题，消灭「45→20 MB / 22→15 MB」数秒延迟阶梯（`ergonkit-platform::graphics::dcomp_shared` / `win32::{overlay_host,pin_host}`）**：
+  - 将 `SharedDCompLease` 由克隆持有 6 份 COM 句柄重构为 `Rc<SharedDCompBackend>` 零克隆借用，并在 `SharedDCompBackend` 持有 `ID3D11DeviceContext`；
+  - 销毁截图遮罩与贴图表面时先显式 `SetTarget(None)` / `SetContent(None)` / `SetRoot(None)` 并清空全部表面对象，再触发 `flush_after_surface_release()`（`dcomp.Commit()` + `d3d_ctx.ClearState()` + `d3d_ctx.Flush()` + `IDXGIDevice3::Trim()`）；
+  - 最后一个 GPU 租约释放时在 `SharedDCompBackend::drop` 中严格按「`dcomp.Commit()` → 释放 DComp/DWrite/D2D → `d3d_ctx.ClearState() + Flush()` → 释放 Context/Factory → 所有子对象归零后最终调用 `IDXGIDevice3::Trim()` → 释放设备」逆序同步回收，彻底消除驱动 3–5 秒异步延迟滞留。
+- **优化 `AsyncUiaProber` 空闲态同步退出与重型会话后的精准冷页回收，解决打开设置 UI 时稳态卡在 15–20 MB 问题（`ergonkit-platform::diagnostics::mem_guard` / `graphics::window_probe` / `win32::window_host`）**：
+  - `AsyncUiaProber` 新增 `in_probe` 标志：空闲等待态关闭时毫秒级同步 `join()` 确保 `IUIAutomation` 与 `CoUninitialize()` 在工作集修剪前释放（正处于慢跨进程探测时仍不阻塞 UI）；
+  - 新增 `compact_process_heap()`（`HeapCompact`）与 `trim_after_heavy_session(gpu_backend_idle)`：当截屏遮罩或最后一张贴图销毁且 `shared_dcomp_active_refs() == 0` 时，执行堆压缩 + 冷页扫除将驱动/WIC/UIA/COM RPC/LFH 死冷页全部移出工作集，若轻量设置窗仍打开则自动投递 `WM_LIGHTWEIGHT_UI_WARM_REPAINT`（`< 1 ms` 从 Standby 仅拉回设置窗 ~10 MB 热页，彻底告别 +5–10 MB 死冷页永久滞留，同时关闭多张贴图中的一张时绝不干扰其余存活贴图）；补充 `trim_after_heavy_session` 门控单测。
+
+---
+
 ## v1.2.5（2026-12-30）· 小迭代（削平截屏导出 77 MB 峰值：零中间拷贝直写剪贴板与先毁 GPU 遮罩再错峰导出/贴图）
 ### 优化（Changed）
 - **剪贴板双格式导出升级为零中间裁剪、零中间 DIB `Vec` 直写架构（`ergonkit-platform::graphics::clipboard_io`）**：

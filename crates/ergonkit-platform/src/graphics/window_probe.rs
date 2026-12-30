@@ -408,6 +408,7 @@ unsafe extern "system" fn enum_child_window(hwnd: HWND, lparam: LPARAM) -> BOOL 
 struct UiaSharedSlot {
     pending_request: Option<(isize, PhysicalPoint)>,
     latest_chain: Option<(isize, Vec<PhysicalRect>)>,
+    in_probe: bool,
     shutdown: bool,
 }
 
@@ -460,12 +461,19 @@ impl AsyncUiaProber {
 impl Drop for AsyncUiaProber {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
+        let mut can_join_fast = false;
         if let Ok(mut guard) = lock.lock() {
             guard.shutdown = true;
+            can_join_fast = !guard.in_probe;
             cvar.notify_all();
         }
-        // 不阻塞主 UI 消息泵死等跨进程慢 UIA 响应：线程收到 shutdown 后即刻自行退出回收
-        let _ = self.worker.take();
+        // 当探测线程处于空闲等待态（!in_probe）时毫秒级同步 join 确保 COM/UIA 资源在工作集回收前彻底释放；
+        // 若正处于慢跨进程 COM 调用中则不阻塞主 UI 消息泵，由后台线程自行退出回收
+        if let Some(worker) = self.worker.take() {
+            if can_join_fast {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
@@ -504,7 +512,11 @@ fn run_uia_worker(
                 if guard.shutdown {
                     break;
                 }
-                guard.pending_request.take()
+                let req = guard.pending_request.take();
+                if req.is_some() {
+                    guard.in_probe = true;
+                }
+                req
             };
 
             let Some((target_hwnd, pt)) = target_req else {
@@ -520,6 +532,7 @@ fn run_uia_worker(
             };
 
             if let Ok(mut guard) = lock.lock() {
+                guard.in_probe = false;
                 if guard.shutdown {
                     break;
                 }

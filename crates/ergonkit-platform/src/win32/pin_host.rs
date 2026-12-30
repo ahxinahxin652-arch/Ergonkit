@@ -72,7 +72,8 @@ use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
 use crate::graphics::d2d::TextFormatCache;
 use crate::graphics::{
     bind_swap_chain_target, draw_annotation_item_on_rt, prompt_and_save_png,
-    write_image_to_clipboard, ColorRgba, FontWeight, SharedDCompLease, TextAlign, TextStyle,
+    shared_dcomp_active_refs, write_image_to_clipboard, ColorRgba, FontWeight, SharedDCompLease,
+    TextAlign, TextStyle,
 };
 
 const PIN_HUD_TIMER_ID: usize = 9101;
@@ -894,7 +895,7 @@ impl PinWindowHandle {
             r.opacity_f32 = opacity;
             if let (Some(effect), Some(lease)) = (r.dcomp_effect.as_ref(), r.dcomp_lease.as_ref()) {
                 let _ = effect.SetOpacity2(opacity);
-                let _ = lease.dcomp_device.Commit();
+                let _ = lease.dcomp_device().Commit();
             }
         }
     }
@@ -1017,10 +1018,10 @@ impl PinRenderState {
         let Some(lease) = self.dcomp_lease.as_ref() else {
             return Err(ErgonError::Graphics(String::from("Pin GPU 后端缺失")));
         };
-        let dxgi_device = &lease.dxgi_device;
-        let dxgi_factory = &lease.dxgi_factory;
-        let d2d_device = &lease.d2d_device;
-        let dcomp_device = &lease.dcomp_device;
+        let dxgi_device = lease.dxgi_device();
+        let dxgi_factory = lease.dxgi_factory();
+        let d2d_device = lease.d2d_device();
+        let dcomp_device = lease.dcomp_device();
 
         // SAFETY: 创建预乘 Alpha DirectComposition SwapChain、Direct2D DeviceContext、底图与 Visual 树
         unsafe {
@@ -1174,10 +1175,17 @@ impl PinRenderState {
     }
 
     fn release_gpu_resources(&mut self, invalidate_backend: bool) {
-        if let Some(ctx) = self.d2d_ctx.as_ref() {
-            // SAFETY: 释放前解绑当前渲染目标避免 COM 引用残留
-            unsafe {
+        // SAFETY: 销毁前先解绑 D2D 渲染目标及 DirectComposition 视觉树，确保 SwapChain 跨进程与驱动引用立即归零
+        unsafe {
+            if let Some(ctx) = self.d2d_ctx.as_ref() {
                 ctx.SetTarget(None);
+            }
+            if let Some(vis) = self.dcomp_visual.as_ref() {
+                let _ = vis.SetContent(None);
+                let _ = vis.SetEffect(None);
+            }
+            if let Some(tgt) = self.dcomp_target.as_ref() {
+                let _ = tgt.SetRoot(None);
             }
         }
         self.mosaic_bitmap = None;
@@ -1193,6 +1201,10 @@ impl PinRenderState {
         if let Some(lease) = self.dcomp_lease.take() {
             if invalidate_backend {
                 lease.invalidate_and_release();
+            } else {
+                // 通知 DWM 立刻提交解绑并冲洗 D3D11 延迟销毁队列，随后 Drop 租约（归零时按严格逆序彻底释设备并 Trim）
+                lease.flush_after_surface_release();
+                drop(lease);
             }
         }
     }
@@ -1244,7 +1256,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
             base_bitmap.as_ref(),
             swap_chain.as_ref(),
         ) {
-            let factory_base: &ID2D1Factory = &lease.d2d_factory;
+            let factory_base: &ID2D1Factory = lease.d2d_factory();
             let rt_base: &ID2D1RenderTarget = ctx;
             // SAFETY: 在预乘 Alpha DirectComposition SwapChain 上绘制单帧并立即提交
             unsafe {
@@ -1257,7 +1269,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
                         base_w: base_size.0,
                         base_h: base_size.1,
                         factory: factory_base,
-                        dwrite: &lease.dwrite,
+                        dwrite: lease.dwrite(),
                         rt: rt_base,
                         brush: br,
                         base_bitmap: base_bmp,
@@ -1269,7 +1281,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
                 }
                 if ctx.EndDraw(None, None).is_err()
                     || sc.Present(0, Default::default()).is_err()
-                    || lease.dcomp_device.Commit().is_err()
+                    || lease.dcomp_device().Commit().is_err()
                 {
                     need_recreate = true;
                 }
@@ -1454,8 +1466,8 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 停止定时器、解绑指针、彻底释放 GPU 资源与业务快照并归还窗口租约；
-        // 仅当所有可见窗（含设置窗、其它贴图与悬浮工具栏）均关闭归零时触发单次静默工作集修剪，避免误逐出在用 UI 热页
+        // SAFETY: 停止定时器、解绑指针、彻底冲洗释放 GPU 资源与业务快照并归还窗口租约；
+        // 当最后一张贴图销毁且共享 GPU 归零时压缩堆并扫除驱动/WIC 死冷页（若有打开的设置窗则自动保活 ~10 MB 热页）
         unsafe {
             let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
             let _ = KillTimer(Some(hwnd), PIN_DRAG_FLUSH_TIMER_ID);
@@ -1465,7 +1477,7 @@ unsafe extern "system" fn pin_wnd_proc(
             boxed.delegate.borrow_mut().on_destroyed();
             *boxed.window_lease.borrow_mut() = None;
             drop(boxed);
-            let _ = crate::diagnostics::trim_working_set_if_idle();
+            let _ = crate::diagnostics::trim_after_heavy_session(shared_dcomp_active_refs() == 0);
         }
         return LRESULT(0);
     }
