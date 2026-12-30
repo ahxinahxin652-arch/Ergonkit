@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
-use super::capture_gdi::capture_virtual_desktop_gdi;
+use super::capture_gdi::capture_monitors_gdi;
 use crate::diagnostics::AsyncLogger;
 use crate::win32::SystemClock;
 
@@ -113,7 +113,7 @@ pub fn capture_virtual_desktop(
         }
     }
 
-    let image = capture_virtual_desktop_gdi(vbounds)?;
+    let image = capture_monitors_gdi(monitors, vbounds)?;
     let elapsed_ms = clock.elapsed_us(start_qpc, clock.qpc_now()) as f64 / 1000.0;
     let lvl = if elapsed_ms > 80.0 {
         LogLevel::Warn

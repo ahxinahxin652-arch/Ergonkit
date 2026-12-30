@@ -167,10 +167,14 @@ impl BgraImage {
                 src_bytes.get(src_off..src_off + copy_bytes),
                 self.pixels.get_mut(dst_off..dst_off + copy_bytes),
             ) {
-                d_row.copy_from_slice(s_row);
-                // 强制桌面捕获底图 Alpha 为 255 不透明，避免部分驱动写 0 导致剪贴板 PNG 透明丢失
-                for px in d_row.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
+                // 单趟融合拷贝与强制 Alpha=255（便于编译器自动向量化，消除二次内存遍历带宽开销）
+                for (dst, src) in d_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(s_row.as_chunks::<4>().0)
+                {
+                    *dst = [src[0], src[1], src[2], 255];
                 }
             }
         }

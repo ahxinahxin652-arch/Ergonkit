@@ -13,7 +13,7 @@ pub mod dcomp_shared;
 pub mod window_probe;
 
 pub use capture_dxgi::{capture_virtual_desktop, CaptureOutcome};
-pub use capture_gdi::capture_virtual_desktop_gdi;
+pub use capture_gdi::{capture_monitors_gdi, capture_virtual_desktop_gdi};
 pub use clipboard_io::{
     clipboard_sequence_number, encode_png_bytes, prompt_and_save_png, read_image_from_clipboard,
     write_image_to_clipboard, write_text_to_clipboard,

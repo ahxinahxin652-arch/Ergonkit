@@ -4,6 +4,14 @@
 
 ---
 
+## v1.2.2（2026-12-30）· 小迭代（内存优化阶段 3：多屏分块复用地块 GDI 抓屏与单趟融合 Alpha 写入）
+### 优化（Changed）
+- **升级 GDI 抓屏为按在线显示器分块复用地块模式并融合单趟 Alpha 写入（`ergonkit-platform::graphics::capture_gdi` / `capture_dxgi` / `ergonkit-core::screenshot::image_buffer`）**：
+  - 新增 `capture_monitors_gdi`：多屏环境下仅按最大单屏分辨率创建 1 枚可复用 `CreateDIBSection`（双/三屏瞬时临时 DIB 峰值直降 `50%–67%`），逐屏执行单屏内零撕裂的原子 `BitBlt`，彻底跳过异形多屏虚拟桌面空洞像素；
+  - 将 `BgraImage::blit_sub_image` 与 `capture_virtual_desktop_gdi` 原先「整行拷贝 + 独立二次循环刷 `alpha = 255`」重构为基于 `as_chunks::<4>` 的单趟融合写入，减少一次全屏内存带宽遍历；新增 `tiled_monitor_gdi_capture_produces_opaque_full_virtual_bounds` 实机单测。
+
+---
+
 ## v1.2.1（2026-12-30）· 小迭代（内存优化阶段 2：纯 Rust QOI 无损压缩活跃贴图底图与有界暂存队列）
 ### 优化（Changed）
 - **新增零依赖纯 Rust QOI 无损极速图像压缩（`ergonkit-core::screenshot::compact_image` / `ergonkit-features::screenshot::pin_session` / `pin_manager`）**：
