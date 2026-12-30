@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["Ahxin"]
 license = "MIT"
@@ -22,7 +22,7 @@ publish = false
 
 [workspace.metadata.ergonkit]
 # 每次迭代严格递增 +1（对标 Nuntia versionCode，同步写入 PE FileVersion 第 4 位）
-version_code = 17
+version_code = 18
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
