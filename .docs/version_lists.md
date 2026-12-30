@@ -4,6 +4,18 @@
 
 ---
 
+## v1.2.4（2026-12-30）· 小迭代（彻底根治贴图拖动掉帧卡顿：常规/全屏零 ResizeBuffers 直通位移、9-Slice 零 Overdraw 外围阴影与高回报率鼠标节拍合并）
+### 优化（Changed）
+- **根除全屏/碰边贴图拖动时每像素 `IDXGISwapChain1::ResizeBuffers()` 与跨异形双屏视口抖动（`ergonkit-core::screenshot::pin_state`）**：
+  - 升级 `compute_pin_viewport`：所有常规及任意单屏 `100%` 全屏贴图（逻辑宽高均 ≤ 系统最大单屏尺寸）保持恒定窗口尺寸直通交由 DWM 硬件裁切，拖出屏边或跨异形双屏接缝全程 **0 次 `ResizeBuffers`、0 次 GPU 重绘**；仅在放大超单屏尺寸（如 `200%–500%`）时启用视口裁剪封顶显存；补充 `100%` 全屏拖边与跨双屏恒定尺寸单测。
+- **将贴图外围柔光阴影升级为预烘焙 `60×60` 9-Slice 纹理，GPU 像素填充开销直降 99.6%+（`ergonkit-platform::win32::pin_host`）**：
+  - 使用解析圆角矩形 SDF 在初始化时一次性烘焙 `60×60`（14.4 KB）预乘 Alpha 人因双层柔光阴影贴图（中心 `32×32` 严格全透明零侵入），单帧仅绘制 4 条纯外围窄边 + 最多 4 个外角，彻底消除原 `12×` 全屏实心圆角 Overdraw（1080p 单帧阴影填充面积从 ~2,590 万像素降至 ~8.8 万像素）；补充 9-Slice 中心零侵入与平滑衰减单测。
+- **拖拽消息管线丝滑化，彻底消除 1000Hz+ 高回报率鼠标轰炸 DWM 掉帧（`ergonkit-platform::win32::{pin_host,toolbar_host}` / `ergonkit-features::screenshot::pin_session`）**：
+  - 拖拽模式启用 `PeekMessageW(WM_MOUSEMOVE, PM_REMOVE)` 队列合并 + 按当前显示器刷新率自适应计算的奈奎斯特半帧节拍（60Hz→8ms / 144Hz→3.5ms / 240Hz→2.1ms）与停手 8ms/松手末像素补齐；
+  - 统一附加 `SWP_NOSENDCHANGING` 跳过冗余同步消息往返，带工具栏拖拽改走 `BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos` 单帧原子批移；超屏放大图平移/拖边重绘交由 `WM_PAINT` 合并提交，避免高频 `Present(0)` 塞爆双缓冲交换链。
+
+---
+
 ## v1.2.3（2026-12-30）· 小迭代（内存优化阶段 4：活跃可见窗原子计数与静默态单次工作集修剪，消除开窗软缺页抖动）
 ### 优化（Changed）
 - **统一进程工作集修剪策略并消除重复 `EmptyWorkingSet` 与开窗态热页误逐出（`ergonkit-platform::diagnostics::mem_guard` / `win32::{window_host,overlay_host,pin_host,toolbar_host}` / `ergonkit-features::screenshot::pin_manager` / `ergonkit-app`）**：

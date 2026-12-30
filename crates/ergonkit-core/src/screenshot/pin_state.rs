@@ -261,19 +261,33 @@ impl PinTransformState {
     }
 }
 
-/// 计算逻辑贴图矩形在全部在线显示器上的可视视口包围盒（视口裁剪核心算法）
+/// 计算逻辑贴图矩形在全部在线显示器上的可视视口包围盒（常规/全屏直通零重建 + 超屏放大视口裁剪）
 ///
-/// @description 仅对与 `logical_rect` 实际相交的显示器求裁剪并集：
-///              1) 单屏放大 500% 时（如 9600×5400），视口严格封顶于该屏分辨率（1920×1080 ≈ 8.3 MB），零无用离屏像素分配；
-///              2) 跨双屏拖拽时自动平滑覆盖两屏可见交集，零接缝截断；
-///              3) 拖拽暂时完全离屏时退回最小 16×16 占位矩形保障 Win32 HWND 有效且持续捕获拖拽消息
+/// @description 兼顾拖动手感丝滑度与 500% 放大防显存爆炸：
+///              1) 常规及 100% 全屏贴图（逻辑宽高均 ≤ 当前系统最大单屏物理尺寸）直接返回完整 `logical_rect`：
+///                 Windows DWM 硬件原生支持窗口平滑移出屏边与跨异形双屏接缝，全程 0 次 `ResizeBuffers`、0 次 GPU 重绘；
+///              2) 放大超单屏尺寸的巨型贴图（如 1080p 放大至 500% = 9600×5400）自动与在线显示器求交集裁剪，
+///                 显存严格封顶于屏幕可视面积，杜绝 200+ MB 离屏表面分配；
+///              3) 超屏大图暂时完全移出全部显示器时退回最小 16×16 占位矩形保障 Win32 HWND 有效且持续捕获拖拽消息
 /// @author Ahxin
-/// @date 2026-12-29
+/// @date 2026-12-30
 pub fn compute_pin_viewport(
     logical_rect: PhysicalRect,
     monitors: &[MonitorInfo],
 ) -> PhysicalRect {
     if monitors.is_empty() {
+        return logical_rect;
+    }
+
+    let mut max_mon_w = 0i32;
+    let mut max_mon_h = 0i32;
+    for m in monitors {
+        max_mon_w = max_mon_w.max(m.bounds.width());
+        max_mon_h = max_mon_h.max(m.bounds.height());
+    }
+
+    // 常规尺寸及任意单屏 100% 全屏贴图不按屏幕边缘裁剪窗口大小，彻底消除拖动碰边/跨双屏时每像素 SwapChain 重建卡顿
+    if logical_rect.width() <= max_mon_w && logical_rect.height() <= max_mon_h {
         return logical_rect;
     }
 
@@ -632,7 +646,20 @@ mod tests {
         let small = PinTransformState::new(PhysicalPoint::new(100, 100), PhysicalSize::new(400, 300));
         assert_eq!(small.viewport_bounds(&mons), small.bounds());
 
-        // 拖拽完全移出全部显示器时退回合法非空最小占位矩形，绝不触发 0x0 窗口异常
+        // 100% 全屏贴图拖出屏幕边缘或跨异形双屏接缝时保持恒定完整尺寸，绝不缩减视口触发拖动期 SwapChain 重建
+        let mut fullscreen_100 =
+            PinTransformState::new(PhysicalPoint::new(1, 1), PhysicalSize::new(1920, 1080));
+        assert_eq!(
+            fullscreen_100.viewport_bounds(&mons),
+            PhysicalRect::new(1, 1, 1921, 1081)
+        );
+        fullscreen_100.origin = PhysicalPoint::new(-800, 120);
+        assert_eq!(
+            fullscreen_100.viewport_bounds(&mons),
+            PhysicalRect::new(-800, 120, 1120, 1200)
+        );
+
+        // 超大贴图拖拽完全移出全部显示器时退回合法非空最小占位矩形，绝不触发 0x0 窗口异常
         let offscreen = PhysicalRect::new(5000, 5000, 9000, 8000);
         let fb = compute_pin_viewport(offscreen, &mons);
         assert_eq!(fb.width(), 16);

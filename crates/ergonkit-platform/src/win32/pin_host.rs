@@ -16,7 +16,10 @@ use std::rc::Rc;
 use ergonkit_core::common::{
     ErgonError, ErgonResult, LocaleCatalog, PhysicalPoint, PhysicalRect, TextKey,
 };
-use ergonkit_core::screenshot::{AnnotationItem, BgraImage, PinShadowInsets};
+use ergonkit_core::screenshot::{
+    AnnotationItem, BgraImage, PinShadowInsets, PIN_SHADOW_BOTTOM_PX, PIN_SHADOW_SIDE_PX,
+    PIN_SHADOW_TOP_PX,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -40,25 +43,30 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, EnumDisplaySettingsW, InvalidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DeferWindowPos,
+    DefWindowProcW, DestroyWindow, EndDeferWindowPos, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PeekMessageW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
+    GWLP_USERDATA, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WHEEL_DELTA, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::Matrix3x2;
 
+use super::clock::SystemClock;
 use super::overlay_host::{read_current_key_modifiers, KeyModifiers, OverlayCursor};
 use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
 use crate::graphics::d2d::TextFormatCache;
@@ -68,6 +76,13 @@ use crate::graphics::{
 };
 
 const PIN_HUD_TIMER_ID: usize = 9101;
+const PIN_DRAG_FLUSH_TIMER_ID: usize = 9102;
+
+const SHADOW_TEX_CORE: usize = 32;
+const SHADOW_CORNER_INSET: f32 = 14.0;
+const SHADOW_TEX_W: usize = (PIN_SHADOW_SIDE_PX as usize) * 2 + SHADOW_TEX_CORE;
+const SHADOW_TEX_H: usize =
+    (PIN_SHADOW_TOP_PX as usize) + SHADOW_TEX_CORE + (PIN_SHADOW_BOTTOM_PX as usize);
 
 // 区域 1：复制 / 另存为
 const CMD_PIN_COPY: usize = 3101;
@@ -140,6 +155,7 @@ pub struct PinRenderContext<'a> {
     rt: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     base_bitmap: &'a ID2D1Bitmap,
+    shadow_bitmap: Option<&'a ID2D1Bitmap>,
     mosaic_bitmap: &'a mut Option<(u64, ID2D1Bitmap)>,
     text_formats: &'a mut TextFormatCache,
 }
@@ -233,9 +249,11 @@ impl PinRenderContext<'_> {
                 a: 0.0,
             }));
 
-            // 2. 人因视觉科学双层外围阴影轮廓（接触影抓取瞬时图底分离注意力 + 环境柔光影建立克制悬浮层深，0px 侵占图片内部）
+            // 2. 人因视觉科学预烘焙 9-Slice 纯外围柔光阴影（零中心 Overdraw、GPU 填充开销直降 >99%、0px 侵入图片内部）
             if show_border && !self.shadow_insets.is_zero() {
-                draw_perceptual_outer_shadow(self.rt, self.brush, img_dst, self.shadow_insets);
+                if let Some(shadow_bmp) = self.shadow_bitmap {
+                    draw_nine_slice_outer_shadow(self.rt, shadow_bmp, img_dst, self.shadow_insets);
+                }
             }
 
             // 3. 在图片真实像素矩形上不透明 1:1 覆绘底图（彻底遮蔽内部阴影，不绘任何内边框，保持画面 100% 原始纯净）
@@ -368,28 +386,27 @@ impl PinRenderContext<'_> {
     }
 }
 
-/// 基于人眼视觉科学（视网膜中心-周边对比敏感度 + 韦伯-费希纳平滑衰减 + 顶光微下偏物理悬浮层深）绘制纯外围柔光阴影
+/// 圆角矩形解析符号距离场（SDF，内部为负、边界为 0、外部为正，用于亚像素无阶梯抗锯齿烘焙）
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, l: f32, t: f32, r: f32, b: f32, radius: f32) -> f32 {
+    let cx = (l + r) * 0.5;
+    let cy = (t + b) * 0.5;
+    let half_w = ((r - l) * 0.5).max(0.0);
+    let half_h = ((b - t) * 0.5).max(0.0);
+    let rad = radius.min(half_w).min(half_h);
+    let qx = (px - cx).abs() - (half_w - rad);
+    let qy = (py - cy).abs() - (half_h - rad);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+}
+
+/// 一次性在 CPU 烘焙 60×60（仅 14.4 KB）预乘 Alpha 9-Slice 人因双层外围柔光阴影纹理
 ///
-/// - **环境柔光扩散影（9 层平滑衰减，`3.2..13.8px`、`dy = +1.8px`）**：建立克制优雅的浮层高度感，零色阶马赫带，无夸张黑圈；
-/// - **紧贴边缘接触影（3 层锐利微扩散，`0.85..2.4px`、`dy = +0.5px`）**：在白底文档与深色 IDE 上都能一眼完成图底分离（总峰值 α ≈ 0.31）；
-/// - 仅在 `insets > 0` 的未裁切外露边外扩，被屏幕裁切的一侧自动贴边收零，且紧随其后的不透明底图绘制保证 0px 侵入图片内部。
-unsafe fn draw_perceptual_outer_shadow(
-    rt: &ID2D1RenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    img: D2D_RECT_F,
-    insets: PinShadowInsets,
-) {
-    // 冷墨色基底（rgb(8, 12, 20)），在浅色背景上比纯黑更通透干净
-    const R: f32 = 8.0 / 255.0;
-    const G: f32 = 12.0 / 255.0;
-    const B: f32 = 20.0 / 255.0;
-
-    let l_scale = if insets.left > 0 { 1.0 } else { 0.0 };
-    let t_scale = if insets.top > 0 { 1.0 } else { 0.0 };
-    let r_scale = if insets.right > 0 { 1.0 } else { 0.0 };
-    let b_scale = if insets.bottom > 0 { 1.0 } else { 0.0 };
-
-    // 1. 环境柔光扩散层（从最外圈由浅入深叠加，平滑收敛至 0 杜绝硬切边与马赫带）
+/// @description 精确复现「9 层环境柔光扩散影 + 3 层紧贴边缘接触影」视觉层次，并通过解析 SDF 亚像素抗锯齿消除马赫带；
+///              中心 32×32 图片占位区严格写入全透明 `[0, 0, 0, 0]`，配合 9-Slice 仅绘制 4 条外围窄边与 4 个小角，
+///              彻底消灭原 12× 全屏实心圆角 Overdraw（1080p 单帧阴影像素填充从 2,590 万降至 8.8 万，降低 99.6%+）
+/// @author Ahxin
+/// @date 2026-12-30
+fn bake_perceptual_shadow_9slice_bgra() -> Vec<u8> {
     const AMBIENT_SHELLS: [(f32, f32); 9] = [
         (13.8, 0.004),
         (12.4, 0.006),
@@ -401,57 +418,274 @@ unsafe fn draw_perceptual_outer_shadow(
         (4.3, 0.036),
         (3.2, 0.042),
     ];
-    for (spread, alpha) in AMBIENT_SHELLS {
-        let dy = 1.8 * b_scale;
-        let top_exp = (spread - 1.8).max(0.5) * t_scale;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: img.left - spread * l_scale,
-                top: img.top - top_exp,
-                right: img.right + spread * r_scale,
-                bottom: img.bottom + (spread + dy) * b_scale,
-            },
-            radiusX: spread * 0.78,
-            radiusY: spread * 0.78,
-        };
-        // SAFETY: 处于 BeginDraw / EndDraw 之间，复用单画刷设置颜色并填充柔光阴影壳
-        unsafe {
-            brush.SetColor(&D2D1_COLOR_F {
-                r: R,
-                g: G,
-                b: B,
-                a: alpha,
-            });
-            rt.FillRoundedRectangle(&rr, brush);
-        }
-    }
-
-    // 2. 近距接触影（0..3px 紧贴图片外缘，提供预注意级别的清晰图底边界而不形成生硬边框）
     const CONTACT_SHELLS: [(f32, f32, f32); 3] = [
         (2.4, 0.5, 0.052),
         (1.5, 0.35, 0.075),
         (0.85, 0.2, 0.115),
     ];
-    for (spread, dy, alpha) in CONTACT_SHELLS {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: img.left - spread * l_scale,
-                top: img.top - (spread - dy * 0.5).max(0.4) * t_scale,
-                right: img.right + spread * r_scale,
-                bottom: img.bottom + (spread + dy) * b_scale,
+
+    let img_l = PIN_SHADOW_SIDE_PX as f32;
+    let img_t = PIN_SHADOW_TOP_PX as f32;
+    let img_r = img_l + SHADOW_TEX_CORE as f32;
+    let img_b = img_t + SHADOW_TEX_CORE as f32;
+
+    let mut buf = vec![0u8; SHADOW_TEX_W * SHADOW_TEX_H * 4];
+    for py in 0..SHADOW_TEX_H {
+        let y = py as f32 + 0.5;
+        for px in 0..SHADOW_TEX_W {
+            let x = px as f32 + 0.5;
+            // 中心虚拟图片区保持 100% 透明，严禁侵入图片内部 1 像素
+            if x >= img_l && x <= img_r && y >= img_t && y <= img_b {
+                continue;
+            }
+
+            let mut acc_alpha = 0.0f32;
+            for (spread, alpha) in AMBIENT_SHELLS {
+                let top_exp = (spread - 1.8).max(0.5);
+                let sdf = rounded_rect_sdf(
+                    x,
+                    y,
+                    img_l - spread,
+                    img_t - top_exp,
+                    img_r + spread,
+                    img_b + spread + 1.8,
+                    spread * 0.78,
+                );
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let la = alpha * cov;
+                    acc_alpha = la + acc_alpha * (1.0 - la);
+                }
+            }
+            for (spread, dy, alpha) in CONTACT_SHELLS {
+                let top_exp = (spread - dy * 0.5).max(0.4);
+                let sdf = rounded_rect_sdf(
+                    x,
+                    y,
+                    img_l - spread,
+                    img_t - top_exp,
+                    img_r + spread,
+                    img_b + spread + dy,
+                    spread + 0.5,
+                );
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let la = alpha * cov;
+                    acc_alpha = la + acc_alpha * (1.0 - la);
+                }
+            }
+
+            let a_u8 = (acc_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            if a_u8 == 0 {
+                continue;
+            }
+            // 冷墨色基底 rgb(8, 12, 20) 转预乘 Alpha BGRA
+            let a_norm = f32::from(a_u8) / 255.0;
+            let b = (20.0 * a_norm).round().clamp(0.0, f32::from(a_u8)) as u8;
+            let g = (12.0 * a_norm).round().clamp(0.0, f32::from(a_u8)) as u8;
+            let r = (8.0 * a_norm).round().clamp(0.0, f32::from(a_u8)) as u8;
+            let off = (py * SHADOW_TEX_W + px) * 4;
+            buf[off] = b;
+            buf[off + 1] = g;
+            buf[off + 2] = r;
+            buf[off + 3] = a_u8;
+        }
+    }
+    buf
+}
+
+/// 仅对图片真实外露的四边窄带与对应外角执行 9-Slice GPU 纹理贴片绘制（零中心 Overdraw、离屏裁切边无缝平直收口）
+unsafe fn draw_nine_slice_outer_shadow(
+    rt: &ID2D1RenderTarget,
+    shadow_bmp: &ID2D1Bitmap,
+    img: D2D_RECT_F,
+    insets: PinShadowInsets,
+) {
+    let w = (img.right - img.left).max(0.0);
+    let h = (img.bottom - img.top).max(0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    let sl = PIN_SHADOW_SIDE_PX as f32;
+    let st = PIN_SHADOW_TOP_PX as f32;
+    let sr = PIN_SHADOW_SIDE_PX as f32;
+    let sb = PIN_SHADOW_BOTTOM_PX as f32;
+    let core = SHADOW_TEX_CORE as f32;
+    let tw = SHADOW_TEX_W as f32;
+    let th = SHADOW_TEX_H as f32;
+
+    let cx = SHADOW_CORNER_INSET.min(w * 0.5);
+    let cy = SHADOW_CORNER_INSET.min(h * 0.5);
+
+    let has_l = insets.left > 0;
+    let has_t = insets.top > 0;
+    let has_r = insets.right > 0;
+    let has_b = insets.bottom > 0;
+
+    let il = insets.left as f32;
+    let it = insets.top as f32;
+    let ir = insets.right as f32;
+    let ib = insets.bottom as f32;
+
+    let blit = |src: D2D_RECT_F, dst: D2D_RECT_F| {
+        if dst.right > dst.left && dst.bottom > dst.top && src.right > src.left && src.bottom > src.top
+        {
+            // SAFETY: 处于 BeginDraw / EndDraw 之间，使用线性过滤贴绘预烘焙 9-Slice 阴影切片
+            unsafe {
+                rt.DrawBitmap(
+                    shadow_bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            }
+        }
+    };
+
+    // 1. 四条纯外围直边带（采样纹理正中 2px 平直不变段拉伸，若相邻边被裁切则直边平直延伸至裁切端点）
+    let mid_x0 = sl + 15.0;
+    let mid_x1 = sl + 17.0;
+    let mid_y0 = st + 15.0;
+    let mid_y1 = st + 17.0;
+
+    if has_t {
+        let dl = if has_l { img.left + cx } else { img.left };
+        let dr = if has_r { img.right - cx } else { img.right };
+        blit(
+            D2D_RECT_F { left: mid_x0, top: 0.0, right: mid_x1, bottom: st },
+            D2D_RECT_F { left: dl, top: img.top - it, right: dr, bottom: img.top },
+        );
+    }
+    if has_b {
+        let dl = if has_l { img.left + cx } else { img.left };
+        let dr = if has_r { img.right - cx } else { img.right };
+        blit(
+            D2D_RECT_F { left: mid_x0, top: st + core, right: mid_x1, bottom: st + core + sb },
+            D2D_RECT_F { left: dl, top: img.bottom, right: dr, bottom: img.bottom + ib },
+        );
+    }
+    if has_l {
+        let dt = if has_t { img.top + cy } else { img.top };
+        let db = if has_b { img.bottom - cy } else { img.bottom };
+        blit(
+            D2D_RECT_F { left: 0.0, top: mid_y0, right: sl, bottom: mid_y1 },
+            D2D_RECT_F { left: img.left - il, top: dt, right: img.left, bottom: db },
+        );
+    }
+    if has_r {
+        let dt = if has_t { img.top + cy } else { img.top };
+        let db = if has_b { img.bottom - cy } else { img.bottom };
+        blit(
+            D2D_RECT_F { left: sl + core, top: mid_y0, right: sl + core + sr, bottom: mid_y1 },
+            D2D_RECT_F { left: img.right, top: dt, right: img.right + ir, bottom: db },
+        );
+    }
+
+    // 2. 四个柔和外角（仅当相邻两边均未裁切外露时绘制，单角仅 28×26 像素且内角在纹理中已全透明）
+    if has_l && has_t {
+        blit(
+            D2D_RECT_F { left: 0.0, top: 0.0, right: sl + cx, bottom: st + cy },
+            D2D_RECT_F {
+                left: img.left - il,
+                top: img.top - it,
+                right: img.left + cx,
+                bottom: img.top + cy,
             },
-            radiusX: spread + 0.5,
-            radiusY: spread + 0.5,
-        };
-        // SAFETY: 绘制紧贴图片外围的细腻接触影
+        );
+    }
+    if has_r && has_t {
+        blit(
+            D2D_RECT_F { left: sl + core - cx, top: 0.0, right: tw, bottom: st + cy },
+            D2D_RECT_F {
+                left: img.right - cx,
+                top: img.top - it,
+                right: img.right + ir,
+                bottom: img.top + cy,
+            },
+        );
+    }
+    if has_l && has_b {
+        blit(
+            D2D_RECT_F { left: 0.0, top: st + core - cy, right: sl + cx, bottom: th },
+            D2D_RECT_F {
+                left: img.left - il,
+                top: img.bottom - cy,
+                right: img.left + cx,
+                bottom: img.bottom + ib,
+            },
+        );
+    }
+    if has_r && has_b {
+        blit(
+            D2D_RECT_F { left: sl + core - cx, top: st + core - cy, right: tw, bottom: th },
+            D2D_RECT_F {
+                left: img.right - cx,
+                top: img.bottom - cy,
+                right: img.right + ir,
+                bottom: img.bottom + ib,
+            },
+        );
+    }
+}
+
+/// 查询当前主显示器的实时垂直刷新率（Hz），用于计算拖拽位移节拍上限（半个 VSync 周期）
+fn query_current_display_refresh_hz() -> u32 {
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: 读取当前显示模式刷新率（只读无副作用，耗时 < 0.05 ms）
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() };
+    if ok && (30..=500).contains(&dm.dmDisplayFrequency) {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    }
+}
+
+/// 根据显示器刷新率计算奈奎斯特半帧拖拽节拍（微秒）：既保证 60/120/144/240Hz 满帧丝滑，又杜绝 1000Hz+ 鼠标轰炸 DWM
+#[inline]
+fn drag_min_interval_us_for_hz(hz: u32) -> u64 {
+    let clamped = u64::from(hz.clamp(60, 240));
+    (1_000_000 / (clamped * 2)).clamp(2_000, 8_000)
+}
+
+#[derive(Clone, Copy)]
+struct PendingDragMove {
+    hwnd_x: i32,
+    hwnd_y: i32,
+    toolbar: Option<(isize, i32, i32)>,
+}
+
+/// 使用 `SWP_NOSENDCHANGING`（并在带工具栏时通过 `DeferWindowPos` 单帧原子批处理）移动窗口，最小化 DWM 重排开销
+unsafe fn commit_batched_window_move(hwnd: HWND, mv: PendingDragMove) {
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+    if let Some((tb_raw, tb_x, tb_y)) = mv.toolbar {
+        // SAFETY: 原子批提交贴图与同尺寸浮动工具栏位置，单次通知 DWM 避免两窗错位撕裂
+        if let Ok(hdwp) = unsafe { BeginDeferWindowPos(2) } {
+            let tb_hwnd = HWND(tb_raw as *mut c_void);
+            if let Ok(hdwp) =
+                unsafe { DeferWindowPos(hdwp, hwnd, None, mv.hwnd_x, mv.hwnd_y, 0, 0, flags) }
+            {
+                if let Ok(hdwp) =
+                    unsafe { DeferWindowPos(hdwp, tb_hwnd, None, tb_x, tb_y, 0, 0, flags) }
+                {
+                    let _ = unsafe { EndDeferWindowPos(hdwp) };
+                    return;
+                }
+            }
+        }
+        // SAFETY: DeferWindowPos 异常兜底逐个移动
         unsafe {
-            brush.SetColor(&D2D1_COLOR_F {
-                r: R,
-                g: G,
-                b: B,
-                a: alpha,
-            });
-            rt.FillRoundedRectangle(&rr, brush);
+            let _ = SetWindowPos(hwnd, None, mv.hwnd_x, mv.hwnd_y, 0, 0, flags);
+            let _ = SetWindowPos(HWND(tb_raw as *mut c_void), None, tb_x, tb_y, 0, 0, flags);
+        }
+    } else {
+        // SAFETY: 单窗高频纯位移（带 SWP_NOSENDCHANGING 省去同步 WM_WINDOWPOSCHANGING 往返）
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, mv.hwnd_x, mv.hwnd_y, 0, 0, flags);
         }
     }
 }
@@ -516,15 +750,18 @@ impl PinWindowHandle {
                 return;
             }
             let inner = &*ptr;
-            {
+            let drag_mode = {
                 let mut r = inner.render.borrow_mut();
                 r.viewport_size = (vp_w, vp_h);
                 r.shadow_insets = shadow_insets;
+                r.last_hwnd_pos = Some((hwnd_rect.left, hwnd_rect.top));
+                r.pending_drag_move = None;
                 if r.swap_size != (sw_w, sw_h) {
                     let _ = r.resize_swap_chain(sw_w, sw_h);
                 }
                 r.needs_present = true;
-            }
+                r.drag_mode_active
+            };
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
@@ -532,29 +769,115 @@ impl PinWindowHandle {
                 hwnd_rect.top,
                 sw_w as i32,
                 sw_h as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
             );
-            // 若当前不在 delegate 回调栈内（如外部调用），立即同步渲染；否则由回调返回处立即同帧提交
-            if inner.delegate.try_borrow_mut().is_ok() {
+            // 拖拽超屏大图边缘时交由 WM_PAINT 合并提交防止 1000Hz Present(0) 阻塞；缩放/切换轮廓则同帧立即渲染
+            if drag_mode {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            } else if inner.delegate.try_borrow_mut().is_ok() {
                 render_and_present(self.hwnd, inner);
             }
         }
     }
 
-    /// 仅移动贴图窗口位置（屏内高频拖拽零尺寸/阴影变更路径，零 GPU 重绘）
-    pub fn set_position(self, viewport_origin: PhysicalPoint, shadow_insets: PinShadowInsets) {
-        // SAFETY: 按屏幕绝对位移丝滑移动无边框贴图窗（扣除左/上外围阴影偏移使图片精准跟随鼠标）
+    /// 切换窗口高速拖拽模式：起手同步显示器刷新率计算半帧节拍，松手立即补齐挂起的末像素落点
+    pub fn set_drag_mode(self, active: bool) {
+        // SAFETY: 主 UI 线程管理拖拽节拍与补帧定时器
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                viewport_origin.x - shadow_insets.left,
-                viewport_origin.y - shadow_insets.top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const PinWindowInner;
+            if ptr.is_null() {
+                return;
+            }
+            let inner = &*ptr;
+            let flush_move = {
+                let mut r = inner.render.borrow_mut();
+                r.drag_mode_active = active;
+                if active {
+                    let hz = query_current_display_refresh_hz();
+                    r.drag_min_interval_us = drag_min_interval_us_for_hz(hz);
+                    r.last_drag_move_qpc = 0;
+                    r.pending_drag_move = None;
+                    None
+                } else {
+                    r.pending_drag_move.take()
+                }
+            };
+            if !active {
+                let _ = KillTimer(Some(self.hwnd), PIN_DRAG_FLUSH_TIMER_ID);
+                if let Some(mv) = flush_move {
+                    commit_batched_window_move(self.hwnd, mv);
+                    inner.render.borrow_mut().last_hwnd_pos = Some((mv.hwnd_x, mv.hwnd_y));
+                }
+            }
         }
+    }
+
+    /// 节拍化原子移动贴图（及可选同尺寸浮动工具栏）：零 GPU 重绘、队列去重、半 VSync 节拍防 1000Hz 鼠标卡死 DWM
+    pub fn set_position_batched(
+        self,
+        viewport_origin: PhysicalPoint,
+        shadow_insets: PinShadowInsets,
+        toolbar_move: Option<(isize, PhysicalPoint)>,
+    ) {
+        let hwnd_x = viewport_origin.x - shadow_insets.left;
+        let hwnd_y = viewport_origin.y - shadow_insets.top;
+        let mv = PendingDragMove {
+            hwnd_x,
+            hwnd_y,
+            toolbar: toolbar_move.map(|(h, pt)| (h, pt.x, pt.y)),
+        };
+
+        // SAFETY: 在主 UI 线程按显示器刷新率半帧节拍提交 DeferWindowPos/SetWindowPos，未到节拍时挂起并由 8ms 补帧定时器兜底
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const PinWindowInner;
+            if ptr.is_null() {
+                commit_batched_window_move(self.hwnd, mv);
+                return;
+            }
+            let inner = &*ptr;
+            let should_commit_now = {
+                let mut r = inner.render.borrow_mut();
+                if r.last_hwnd_pos == Some((hwnd_x, hwnd_y))
+                    && r.pending_drag_move.is_none()
+                    && mv.toolbar.is_none()
+                {
+                    return;
+                }
+                if r.drag_mode_active {
+                    let now_qpc = r.drag_clock.qpc_now();
+                    let elapsed_us = if r.last_drag_move_qpc == 0 {
+                        u64::MAX
+                    } else {
+                        r.drag_clock.elapsed_us(r.last_drag_move_qpc, now_qpc)
+                    };
+                    if elapsed_us >= r.drag_min_interval_us {
+                        r.last_drag_move_qpc = now_qpc;
+                        r.last_hwnd_pos = Some((hwnd_x, hwnd_y));
+                        r.pending_drag_move = None;
+                        true
+                    } else {
+                        r.pending_drag_move = Some(mv);
+                        false
+                    }
+                } else {
+                    r.last_hwnd_pos = Some((hwnd_x, hwnd_y));
+                    r.pending_drag_move = None;
+                    true
+                }
+            };
+
+            if should_commit_now {
+                let _ = KillTimer(Some(self.hwnd), PIN_DRAG_FLUSH_TIMER_ID);
+                commit_batched_window_move(self.hwnd, mv);
+            } else {
+                let _ = SetTimer(Some(self.hwnd), PIN_DRAG_FLUSH_TIMER_ID, 8, None);
+            }
+        }
+    }
+
+    /// 仅移动贴图窗口位置（屏内与全屏高频拖拽零尺寸/阴影变更路径，零 GPU 重绘）
+    pub fn set_position(self, viewport_origin: PhysicalPoint, shadow_insets: PinShadowInsets) {
+        self.set_position_batched(viewport_origin, shadow_insets, None);
     }
 
     /// 通过 DirectComposition EffectGroup 零闪烁 GPU 实时更新整窗不透明度（图片与外围阴影同步淡化，无需 WS_EX_LAYERED）
@@ -659,6 +982,7 @@ struct PinRenderState {
     target_bmp: Option<ID2D1Bitmap1>,
     brush: Option<ID2D1SolidColorBrush>,
     base_bitmap: Option<ID2D1Bitmap>,
+    shadow_bitmap: Option<ID2D1Bitmap>,
     mosaic_bitmap: Option<(u64, ID2D1Bitmap)>,
     dcomp_target: Option<IDCompositionTarget>,
     dcomp_visual: Option<IDCompositionVisual>,
@@ -667,6 +991,12 @@ struct PinRenderState {
     text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
     middle_down_inside: bool,
+    drag_mode_active: bool,
+    drag_clock: SystemClock,
+    drag_min_interval_us: u64,
+    last_drag_move_qpc: i64,
+    last_hwnd_pos: Option<(i32, i32)>,
+    pending_drag_move: Option<PendingDragMove>,
 }
 
 impl PinRenderState {
@@ -764,6 +1094,28 @@ impl PinRenderState {
             let base_bitmap =
                 bmp_res.ok_or_else(|| ErgonError::Graphics(String::from("Pin 底图未提供")))??;
 
+            // 一次性烘焙 60×60 9-Slice 预乘 Alpha 外围阴影贴图（14.4 KB），彻底消除 12× 全屏 Overdraw
+            let shadow_pixels = bake_perceptual_shadow_9slice_bgra();
+            let shadow_props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let shadow_bitmap = rt_ref
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: SHADOW_TEX_W as u32,
+                        height: SHADOW_TEX_H as u32,
+                    },
+                    Some(shadow_pixels.as_ptr().cast::<c_void>()),
+                    (SHADOW_TEX_W * 4) as u32,
+                    &shadow_props,
+                )
+                .ok();
+
             let dcomp_target = dcomp_device
                 .CreateTargetForHwnd(hwnd, true)
                 .map_err(|e| ErgonError::Graphics(format!("Pin CreateTargetForHwnd 失败: {e}")))?;
@@ -793,6 +1145,7 @@ impl PinRenderState {
             self.target_bmp = Some(target_bmp);
             self.brush = Some(brush);
             self.base_bitmap = Some(base_bitmap);
+            self.shadow_bitmap = shadow_bitmap;
             self.mosaic_bitmap = None;
             self.dcomp_target = Some(dcomp_target);
             self.dcomp_visual = Some(dcomp_visual);
@@ -828,6 +1181,7 @@ impl PinRenderState {
             }
         }
         self.mosaic_bitmap = None;
+        self.shadow_bitmap = None;
         self.base_bitmap = None;
         self.brush = None;
         self.target_bmp = None;
@@ -876,6 +1230,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
             d2d_ctx,
             brush,
             base_bitmap,
+            shadow_bitmap,
             mosaic_bitmap,
             text_formats,
             swap_chain,
@@ -906,6 +1261,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
                         rt: rt_base,
                         brush: br,
                         base_bitmap: base_bmp,
+                        shadow_bitmap: shadow_bitmap.as_ref(),
                         mosaic_bitmap,
                         text_formats,
                     };
@@ -988,6 +1344,7 @@ pub fn create_pin_window(
             target_bmp: None,
             brush: None,
             base_bitmap: None,
+            shadow_bitmap: None,
             mosaic_bitmap: None,
             dcomp_target: None,
             dcomp_visual: None,
@@ -996,6 +1353,12 @@ pub fn create_pin_window(
             text_formats: TextFormatCache::new(),
             current_cursor: OverlayCursor::Arrow,
             middle_down_inside: false,
+            drag_mode_active: false,
+            drag_clock: SystemClock::new(),
+            drag_min_interval_us: drag_min_interval_us_for_hz(query_current_display_refresh_hz()),
+            last_drag_move_qpc: 0,
+            last_hwnd_pos: Some((hwnd_rect.left, hwnd_rect.top)),
+            pending_drag_move: None,
         }),
         delegate: RefCell::new(delegate),
         locale,
@@ -1095,6 +1458,7 @@ unsafe extern "system" fn pin_wnd_proc(
         // 仅当所有可见窗（含设置窗、其它贴图与悬浮工具栏）均关闭归零时触发单次静默工作集修剪，避免误逐出在用 UI 热页
         unsafe {
             let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), PIN_DRAG_FLUSH_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
             boxed.render.borrow_mut().release_gpu_resources(false);
@@ -1126,6 +1490,29 @@ unsafe extern "system" fn pin_wnd_proc(
             apply_pin_response(hwnd, inner, resp);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == PIN_DRAG_FLUSH_TIMER_ID => {
+            // SAFETY: 停手补帧定时器触发后立刻关闭并将挂起的末像素位置精准提交
+            unsafe {
+                let _ = KillTimer(Some(hwnd), PIN_DRAG_FLUSH_TIMER_ID);
+            }
+            let pending = {
+                let mut r = inner.render.borrow_mut();
+                if let Some(mv) = r.pending_drag_move.take() {
+                    r.last_drag_move_qpc = r.drag_clock.qpc_now();
+                    r.last_hwnd_pos = Some((mv.hwnd_x, mv.hwnd_y));
+                    Some(mv)
+                } else {
+                    None
+                }
+            };
+            if let Some(mv) = pending {
+                // SAFETY: 主 UI 线程原子提交最后一次拖拽位移
+                unsafe {
+                    commit_batched_window_move(hwnd, mv);
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let raw_client = lparam_to_client(lparam);
             let (vp_pt, inside) = inner.render.borrow().client_to_image_viewport(raw_client);
@@ -1148,12 +1535,31 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut latest_lparam = lparam;
+            if inner.render.borrow().drag_mode_active {
+                // 拖拽窗口态吞并队列中积压的陈旧 WM_MOUSEMOVE（高回报率 1000Hz+ 鼠标零排队滞后），不影响自由绘线采样
+                let mut next_msg = MSG::default();
+                // SAFETY: 仅合并属于当前贴图窗口的排队 WM_MOUSEMOVE
+                unsafe {
+                    while PeekMessageW(
+                        &mut next_msg,
+                        Some(hwnd),
+                        WM_MOUSEMOVE,
+                        WM_MOUSEMOVE,
+                        PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        latest_lparam = next_msg.lParam;
+                    }
+                }
+            }
             let mut screen = POINT::default();
             // SAFETY: 读取屏幕物理坐标供窗口无漂移拖拽
             unsafe {
                 let _ = GetCursorPos(&mut screen);
             }
-            let raw_client = lparam_to_client(lparam);
+            let raw_client = lparam_to_client(latest_lparam);
             let (vp_pt, _) = inner.render.borrow().client_to_image_viewport(raw_client);
             let (resp, cursor) = inner
                 .delegate
@@ -1606,5 +2012,57 @@ fn append_submenu(parent: &OwnedMenu, child: OwnedMenu, title: &str) {
     };
     if ok {
         forget(child);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baked_nine_slice_shadow_has_transparent_core_and_smooth_perceptual_falloff() {
+        let buf = bake_perceptual_shadow_9slice_bgra();
+        assert_eq!(buf.len(), SHADOW_TEX_W * SHADOW_TEX_H * 4);
+
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * SHADOW_TEX_W + x) * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        // 1. 中心 32×32 图片占位区严格全透明，确保 0px 侵占图片像素
+        let l = PIN_SHADOW_SIDE_PX as usize;
+        let t = PIN_SHADOW_TOP_PX as usize;
+        for y in t..(t + SHADOW_TEX_CORE) {
+            for x in l..(l + SHADOW_TEX_CORE) {
+                assert_eq!(
+                    pixel(x, y),
+                    [0, 0, 0, 0],
+                    "中心图片区 ({x}, {y}) 存在阴影侵入"
+                );
+            }
+        }
+
+        // 2. 紧贴底边外缘 1px 处具备人因接触影峰值（α 约 0.25–0.40 抓眼不夸张），并随距离单调平滑衰减至极淡
+        let mid_x = l + SHADOW_TEX_CORE / 2;
+        let near_bottom = pixel(mid_x, t + SHADOW_TEX_CORE)[3];
+        let mid_bottom = pixel(mid_x, t + SHADOW_TEX_CORE + 6)[3];
+        let far_bottom = pixel(mid_x, SHADOW_TEX_H - 1)[3];
+        assert!(
+            (60..=105).contains(&near_bottom),
+            "底边接触影峰值 alpha={near_bottom} 偏离人因克制区间"
+        );
+        assert!(near_bottom > mid_bottom && mid_bottom > far_bottom);
+        assert!(far_bottom <= 8, "最外沿 alpha={far_bottom} 过大易产生硬切边");
+
+        // 3. 预乘 Alpha 合法性校验（B/G/R 均 ≤ A）
+        for px in buf.as_chunks::<4>().0 {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+
+        // 4. 刷新率半帧节拍换算校验
+        assert_eq!(drag_min_interval_us_for_hz(60), 8_000);
+        assert_eq!(drag_min_interval_us_for_hz(144), 3_472);
+        assert_eq!(drag_min_interval_us_for_hz(240), 2_083);
     }
 }

@@ -41,8 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW,
     RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    GWLP_USERDATA, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    GWLP_USERDATA, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_SETCURSOR,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -108,9 +108,30 @@ impl FloatingToolbarHandle {
                     bounds.top,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
                 );
             }
+        }
+    }
+
+    /// 若新包围盒与当前工具栏尺寸完全一致，则原地同步缓存原点并返回原始 HWND 供 `DeferWindowPos` 与贴图单帧原子平移；
+    /// 若工具栏尺寸变化，返回 `None` 交由调用方走 `set_bounds` 重建表面
+    pub fn prepare_same_size_move(self, bounds: PhysicalRect) -> Option<isize> {
+        let w = bounds.width().max(1) as u32;
+        let h = bounds.height().max(1) as u32;
+        // SAFETY: 在主 UI 线程读写当前有效工具栏状态
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut FloatingToolbarInner;
+            if ptr.is_null() {
+                return None;
+            }
+            let state = &mut *ptr;
+            if state.width != w || state.height != h {
+                return None;
+            }
+            state.origin_x = bounds.left;
+            state.origin_y = bounds.top;
+            Some(self.hwnd.0 as isize)
         }
     }
 

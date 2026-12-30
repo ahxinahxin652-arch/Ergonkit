@@ -776,17 +776,28 @@ impl PinWindowDelegate for PinWindowController {
                 insets,
                 toolbar,
             } => {
-                handle.set_position(new_vp_origin, insets);
                 if let Some((tb, bounds, shape_changed)) = toolbar {
-                    tb.set_bounds(bounds);
+                    if let Some(tb_hwnd) = tb.prepare_same_size_move(bounds) {
+                        handle.set_position_batched(
+                            new_vp_origin,
+                            insets,
+                            Some((tb_hwnd, PhysicalPoint::new(bounds.left, bounds.top))),
+                        );
+                    } else {
+                        handle.set_position_batched(new_vp_origin, insets, None);
+                        tb.set_bounds(bounds);
+                    }
                     if shape_changed {
                         tb.request_repaint();
                     }
+                } else {
+                    handle.set_position_batched(new_vp_origin, insets, None);
                 }
                 (PinResponse::None, OverlayCursor::Arrow)
             }
             MoveAction::DragPanViewport { handle, toolbar } => {
-                handle.repaint_now();
+                // 超屏放大图平移走 WM_PAINT 合并提交，杜绝高回报率鼠标下同步 Present(0) 阻塞双缓冲队列
+                handle.repaint();
                 if let Some((tb, bounds, shape_changed)) = toolbar {
                     tb.set_bounds(bounds);
                     if shape_changed {
@@ -816,6 +827,7 @@ impl PinWindowDelegate for PinWindowController {
 
     fn on_left_down(&mut self, client_pt: PhysicalPoint, screen_pt: PhysicalPoint) -> PinResponse {
         let mut need_tb_sync = false;
+        let mut enter_drag_handle: Option<PinWindowHandle> = None;
         let resp = {
             let mut s = self.state.borrow_mut();
             if s.toolbar_handle.is_some() && s.editor.active_tool().is_some() {
@@ -830,9 +842,13 @@ impl PinWindowDelegate for PinWindowController {
                 // 起手拖拽前刷新一次多屏拓扑缓存，后续高频 WM_MOUSEMOVE 零系统调用
                 s.monitors = enumerate_monitors();
                 s.dragging_window = Some((screen_pt, s.transform.origin));
+                enter_drag_handle = s.pin_handle;
                 PinResponse::None
             }
         };
+        if let Some(pin_h) = enter_drag_handle {
+            pin_h.set_drag_mode(true);
+        }
         if need_tb_sync {
             self.sync_toolbar_after_editor_change();
         }
@@ -840,15 +856,19 @@ impl PinWindowDelegate for PinWindowController {
     }
 
     fn on_left_up(&mut self, _client_pt: PhysicalPoint, _screen_pt: PhysicalPoint) -> PinResponse {
-        let (resp, need_tb_sync) = {
+        let (resp, need_tb_sync, leave_drag_handle) = {
             let mut s = self.state.borrow_mut();
-            s.dragging_window = None;
+            let was_dragging = s.dragging_window.take().is_some();
+            let leave_h = if was_dragging { s.pin_handle } else { None };
             if s.editor.end_pointer(1.0) {
-                (PinResponse::Repaint, true)
+                (PinResponse::Repaint, true, leave_h)
             } else {
-                (PinResponse::None, false)
+                (PinResponse::None, false, leave_h)
             }
         };
+        if let Some(pin_h) = leave_drag_handle {
+            pin_h.set_drag_mode(false);
+        }
         if need_tb_sync {
             self.sync_toolbar_after_editor_change();
         }
