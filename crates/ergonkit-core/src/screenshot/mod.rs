@@ -35,13 +35,16 @@ pub use image_buffer::{
     f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb, ScRgbF16ToSrgbLut,
 };
 pub use pin_state::{
-    compute_pin_viewport, HudTickOutput, PinTransformState, PinZoomOutcome, ZoomHudState,
-    PIN_HUD_FADE_MS, PIN_HUD_HOLD_MS, PIN_HW_MAX_EDGE_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT,
-    PIN_MIN_OPACITY_PCT, PIN_MIN_SCALE_PCT, PIN_MIN_VISIBLE_PX, PIN_ZOOM_STEP_PCT,
+    compute_pin_shadow_insets, compute_pin_viewport, HudTickOutput, PinShadowInsets,
+    PinTransformState, PinZoomOutcome, ZoomHudState, PIN_HUD_FADE_MS, PIN_HUD_HOLD_MS,
+    PIN_HW_MAX_EDGE_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT, PIN_MIN_OPACITY_PCT,
+    PIN_MIN_SCALE_PCT, PIN_MIN_VISIBLE_PX, PIN_SHADOW_BOTTOM_PX, PIN_SHADOW_SIDE_PX,
+    PIN_SHADOW_TOP_PX, PIN_ZOOM_STEP_PCT,
 };
 pub use selection::{
-    compute_magnifier_rect, compute_toolbar_rect, pick_smallest_containing_rect, ResizeHandle,
-    SelectionHit, SelectionModel, SelectionPhase,
+    compute_magnifier_rect, compute_toolbar_rect, pick_smallest_containing_rect,
+    pick_z_ordered_snap_rect, refine_layered_window_bounds, ResizeHandle, SelectionHit,
+    SelectionModel, SelectionPhase, WindowSnapNode,
 };
 pub use toolbar_model::{
     ToolbarAction, ToolbarButtonSpec, ToolbarColorSpec, ToolbarLayout, ToolbarMode,

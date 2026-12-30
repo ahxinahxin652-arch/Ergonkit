@@ -6,6 +6,23 @@
 //! @date 2026-12-28
 
 use crate::common::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use super::image_buffer::BgraImage;
+
+/// 顶层窗口 Z-Order 智能吸附节点（严格按从前到后遮挡顺序排列）
+///
+/// @description 记录每个可见顶层窗口的真实视觉边框、自定义阴影分层标志与严格裁剪于窗体内的子控件列表，
+///              供 `SelectionModel` 执行前景优先遮挡判定与精准贴边吸附
+/// @author Ahxin
+/// @date 2026-12-30
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSnapNode {
+    pub hwnd: isize,
+    pub frame_rect: PhysicalRect,
+    /// 是否为 `WS_EX_LAYERED` 且 DWM 边界与窗口外框一致的自定义阴影窗（如微信/QQ/Qt/Electron 无边框窗）
+    pub is_layered_custom_shadow: bool,
+    /// 已裁剪在 `frame_rect` 内部的可见子窗口/客户区候选矩形
+    pub children: Vec<PhysicalRect>,
+}
 
 /// 选区边框 8 方向缩放控制柄
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +147,30 @@ impl SelectionModel {
         if self.phase == SelectionPhase::HoveringCandidate {
             self.hovered_candidate =
                 pick_smallest_containing_rect(candidates, cursor, self.virtual_bounds);
+        }
+    }
+
+    /// 在悬停态下按严格 Z-Order 窗口树命中当前光标（前景窗优先遮挡背景窗，子控件与 UIA 严格限制在前景窗内）
+    ///
+    /// 返回命中的最顶层窗口 `hwnd`（供后台异步 UIA 精确绑定 `ElementFromHandle` 探测子元素）。
+    pub fn update_hover_hierarchy(
+        &mut self,
+        nodes: &[WindowSnapNode],
+        cursor: PhysicalPoint,
+        uia_for_frontmost: Option<(isize, PhysicalRect)>,
+    ) -> Option<isize> {
+        if self.phase != SelectionPhase::HoveringCandidate {
+            return None;
+        }
+        match pick_z_ordered_snap_rect(nodes, cursor, self.virtual_bounds, uia_for_frontmost) {
+            Some((hwnd, rect)) => {
+                self.hovered_candidate = Some(rect);
+                Some(hwnd)
+            }
+            None => {
+                self.hovered_candidate = None;
+                None
+            }
         }
     }
 
@@ -332,6 +373,198 @@ impl SelectionModel {
         } else {
             SelectionHit::Outside
         }
+    }
+}
+
+/// 按严格 Z-Order 窗口树命中光标所在的最佳吸附区域：
+/// 1) 沿从前到后顺序定位首个包含光标的顶层窗口（前景遮挡背景，绝不穿透误选底层小窗）；
+/// 2) 仅在该前景窗内部子控件与同源 UIA 控件中挑选最小包含框，且所有子框严格裁剪于父窗 `frame_rect` 之内。
+pub fn pick_z_ordered_snap_rect(
+    nodes: &[WindowSnapNode],
+    cursor: PhysicalPoint,
+    clamp_bounds: PhysicalRect,
+    uia_for_frontmost: Option<(isize, PhysicalRect)>,
+) -> Option<(isize, PhysicalRect)> {
+    for node in nodes {
+        let frame = intersect_rect(node.frame_rect, clamp_bounds);
+        if frame.width() < 4 || frame.height() < 4 || !frame.contains(cursor) {
+            continue;
+        }
+
+        let mut best = frame;
+        let mut best_area = i64::from(frame.width()) * i64::from(frame.height());
+
+        for child in &node.children {
+            let clipped = intersect_rect(*child, frame);
+            if clipped.width() < 8 || clipped.height() < 8 || !clipped.contains(cursor) {
+                continue;
+            }
+            let area = i64::from(clipped.width()) * i64::from(clipped.height());
+            if area < best_area {
+                best_area = area;
+                best = clipped;
+            }
+        }
+
+        if let Some((uia_hwnd, uia_raw)) = uia_for_frontmost {
+            if uia_hwnd == node.hwnd {
+                let clipped = intersect_rect(uia_raw, frame);
+                if clipped.width() >= 8 && clipped.height() >= 8 && clipped.contains(cursor) {
+                    let area = i64::from(clipped.width()) * i64::from(clipped.height());
+                    if area < best_area {
+                        best = clipped;
+                    }
+                }
+            }
+        }
+
+        return Some((node.hwnd, best));
+    }
+    None
+}
+
+/// 针对自带外围透明阴影的 `WS_EX_LAYERED` 窗口（如微信/QQ/Qt/Electron 无边框窗），
+/// 基于已冻结 1:1 物理像素底图沿四边向内做直线一致性梯度阶跃检测，精准剥离 2..=max_trim_px 的透明阴影留白。
+///
+/// - 若 `d = 0`（窗口原边界）本身已是清晰阶跃边，立即返回 0 裁切，绝不误裁正常内容；
+/// - 仅在中部 60% 直线跨度（避开圆角）上 ≥ 72% 采样点同时跃变且平均色差 ≥ 16 时才收紧该边。
+pub fn refine_layered_window_bounds(
+    frozen: &BgraImage,
+    rect: PhysicalRect,
+    max_trim_px: i32,
+) -> PhysicalRect {
+    let img_bounds = frozen.bounds();
+    let clipped = intersect_rect(rect, img_bounds);
+    let max_trim = max_trim_px.clamp(0, 20);
+    if max_trim < 2 || clipped.width() < 64 || clipped.height() < 64 {
+        return clipped;
+    }
+
+    let trim_left = detect_edge_shadow_trim(frozen, clipped, EdgeSide::Left, max_trim);
+    let trim_right = detect_edge_shadow_trim(frozen, clipped, EdgeSide::Right, max_trim);
+    let trim_top = detect_edge_shadow_trim(frozen, clipped, EdgeSide::Top, max_trim);
+    let trim_bottom = detect_edge_shadow_trim(frozen, clipped, EdgeSide::Bottom, max_trim);
+
+    let next = PhysicalRect::new(
+        clipped.left + trim_left,
+        clipped.top + trim_top,
+        clipped.right - trim_right,
+        clipped.bottom - trim_bottom,
+    );
+    if next.width() >= 32 && next.height() >= 32 {
+        next
+    } else {
+        clipped
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EdgeSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+fn detect_edge_shadow_trim(
+    frozen: &BgraImage,
+    rect: PhysicalRect,
+    side: EdgeSide,
+    max_trim: i32,
+) -> i32 {
+    const SAMPLES: i32 = 32;
+    const STEP_THRESH: i32 = 14;
+    const FLUSH_RATIO: f32 = 0.65;
+    const EDGE_RATIO: f32 = 0.72;
+    const MIN_MEAN_DIFF: f32 = 16.0;
+
+    let (span_start, span_len) = match side {
+        EdgeSide::Left | EdgeSide::Right => {
+            let margin = (rect.height() / 5).max(8);
+            let len = (rect.height() - margin * 2).max(1);
+            (rect.top + margin, len)
+        }
+        EdgeSide::Top | EdgeSide::Bottom => {
+            let margin = (rect.width() / 5).max(8);
+            let len = (rect.width() - margin * 2).max(1);
+            (rect.left + margin, len)
+        }
+    };
+
+    let sample_edge_jump = |inset: i32| -> (f32, f32) {
+        let mut valid = 0i32;
+        let mut strong = 0i32;
+        let mut sum_diff = 0i32;
+        for i in 0..SAMPLES {
+            let along = span_start + (span_len * i) / SAMPLES.max(1);
+            let (out_pt, in_pt) = match side {
+                EdgeSide::Left => (
+                    PhysicalPoint::new(rect.left + inset - 1, along),
+                    PhysicalPoint::new(rect.left + inset, along),
+                ),
+                EdgeSide::Right => (
+                    PhysicalPoint::new(rect.right - inset, along),
+                    PhysicalPoint::new(rect.right - inset - 1, along),
+                ),
+                EdgeSide::Top => (
+                    PhysicalPoint::new(along, rect.top + inset - 1),
+                    PhysicalPoint::new(along, rect.top + inset),
+                ),
+                EdgeSide::Bottom => (
+                    PhysicalPoint::new(along, rect.bottom - inset),
+                    PhysicalPoint::new(along, rect.bottom - inset - 1),
+                ),
+            };
+            let (Some(a), Some(b)) = (
+                frozen.pixel_at_virtual(out_pt),
+                frozen.pixel_at_virtual(in_pt),
+            ) else {
+                continue;
+            };
+            let diff = (i32::from(a.r) - i32::from(b.r))
+                .abs()
+                .max((i32::from(a.g) - i32::from(b.g)).abs())
+                .max((i32::from(a.b) - i32::from(b.b)).abs());
+            valid += 1;
+            sum_diff += diff;
+            if diff >= STEP_THRESH {
+                strong += 1;
+            }
+        }
+        if valid == 0 {
+            return (0.0, 0.0);
+        }
+        (strong as f32 / valid as f32, sum_diff as f32 / valid as f32)
+    };
+
+    // d = 0 若已存在清晰窗体阶跃边界，说明本边无外围透明阴影，直接返回 0 防误裁
+    let (r0, m0) = sample_edge_jump(0);
+    if r0 >= FLUSH_RATIO && m0 >= MIN_MEAN_DIFF {
+        return 0;
+    }
+
+    let mut outer_max_mean = m0;
+    for d in 1..=max_trim {
+        let (ratio, mean) = sample_edge_jump(d);
+        if d >= 2 && ratio >= EDGE_RATIO && mean >= MIN_MEAN_DIFF && mean >= outer_max_mean * 1.4 {
+            return d;
+        }
+        if mean > outer_max_mean {
+            outer_max_mean = mean;
+        }
+    }
+    0
+}
+
+fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        PhysicalRect::new(left, top, right, bottom)
+    } else {
+        PhysicalRect::default()
     }
 }
 
@@ -599,5 +832,85 @@ mod tests {
             model.locked_selection(),
             Some(PhysicalRect::new(-50, 0, 150, 150))
         );
+    }
+
+    #[test]
+    fn z_order_snap_blocks_background_windows_and_clips_children_and_uia() {
+        let desktop = PhysicalRect::new(0, 0, 1920, 1080);
+        let front = WindowSnapNode {
+            hwnd: 101,
+            frame_rect: PhysicalRect::new(100, 100, 900, 700),
+            is_layered_custom_shadow: false,
+            children: vec![
+                // 故意超出父窗 10px，验证必须被严格裁剪回父窗边框
+                PhysicalRect::new(90, 90, 300, 250),
+            ],
+        };
+        let buried_small = WindowSnapNode {
+            hwnd: 202,
+            frame_rect: PhysicalRect::new(400, 300, 520, 400),
+            is_layered_custom_shadow: false,
+            children: Vec::new(),
+        };
+        let nodes = [front, buried_small];
+
+        // 悬停在前景窗内部且被背景小窗重叠的位置：必须命中前景窗(101)，绝不被背景小窗(202)抢占
+        let hit_front =
+            pick_z_ordered_snap_rect(&nodes, PhysicalPoint::new(450, 350), desktop, None).unwrap();
+        assert_eq!(hit_front, (101, PhysicalRect::new(100, 100, 900, 700)));
+
+        // 悬停在前景窗的子控件上：命中子控件且严格裁剪在父窗 [100,100..900,700] 之内
+        let hit_child =
+            pick_z_ordered_snap_rect(&nodes, PhysicalPoint::new(150, 150), desktop, None).unwrap();
+        assert_eq!(hit_child, (101, PhysicalRect::new(100, 100, 300, 250)));
+
+        // 同源 UIA 控件若越出父窗外 8px，必须被父窗 frame_rect 精确裁平
+        let oversized_uia = Some((101, PhysicalRect::new(92, 92, 908, 708)));
+        let hit_uia = pick_z_ordered_snap_rect(
+            &nodes,
+            PhysicalPoint::new(600, 500),
+            desktop,
+            oversized_uia,
+        )
+        .unwrap();
+        assert_eq!(hit_uia, (101, PhysicalRect::new(100, 100, 900, 700)));
+    }
+
+    #[test]
+    fn refine_layered_window_bounds_strips_transparent_shadow_and_keeps_flush_windows() {
+        // 构造 300x240 浅灰桌面背景，其中 [50..250, 40..200] 为带有 8px 外围柔和阴影的实体白窗 [58..242, 48..192]
+        let mut img = BgraImage::new_opaque_black(PhysicalPoint::new(0, 0), 300, 240).unwrap();
+        for y in 0..240u32 {
+            for x in 0..300u32 {
+                let idx = ((y * 300 + x) * 4) as usize;
+                let (b, g, r) = if (58..242).contains(&x) && (48..192).contains(&y) {
+                    (250u8, 250u8, 250u8)
+                } else if (50..250).contains(&x) && (40..200).contains(&y) {
+                    // 模拟平滑外围阴影渐变（每步衰减 ~3 灰阶）
+                    let dist = (58i32 - x as i32)
+                        .max(x as i32 - 241)
+                        .max(48 - y as i32)
+                        .max(y as i32 - 191)
+                        .clamp(1, 8);
+                    let v = (180 + dist * 3) as u8;
+                    (v, v, v)
+                } else {
+                    (205u8, 205u8, 205u8)
+                };
+                img.pixels[idx] = b;
+                img.pixels[idx + 1] = g;
+                img.pixels[idx + 2] = r;
+                img.pixels[idx + 3] = 255;
+            }
+        }
+
+        // 含 8px 透明阴影的窗口外框 [50, 40, 250, 200] 应精准收紧至实体边界 [58, 48, 242, 192]
+        let refined =
+            refine_layered_window_bounds(&img, PhysicalRect::new(50, 40, 250, 200), 16);
+        assert_eq!(refined, PhysicalRect::new(58, 48, 242, 192));
+
+        // 对已经贴合的窗体 [58, 48, 242, 192] 再次精修必须零误裁
+        let flush = refine_layered_window_bounds(&img, PhysicalRect::new(58, 48, 242, 192), 16);
+        assert_eq!(flush, PhysicalRect::new(58, 48, 242, 192));
     }
 }

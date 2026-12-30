@@ -14,13 +14,14 @@ use ergonkit_core::common::{
     PhysicalSize, TextKey, STANDARD_DPI,
 };
 use ergonkit_core::screenshot::{
-    compute_magnifier_rect, AnnotationEditor, AnnotationTool, BgraImage, CaptureMode, ResizeHandle,
-    SelectionHit, SelectionModel, SelectionPhase, ToolbarAction,
+    compute_magnifier_rect, refine_layered_window_bounds, AnnotationEditor, AnnotationTool,
+    BgraImage, CaptureMode, ResizeHandle, SelectionHit, SelectionModel, SelectionPhase,
+    ToolbarAction, WindowSnapNode,
 };
 use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
     capture_virtual_desktop, clipboard_sequence_number, compose_selection_image,
-    prompt_and_save_png, snapshot_visible_window_bounds, write_image_to_clipboard,
+    prompt_and_save_png, snapshot_visible_window_hierarchy, write_image_to_clipboard,
     write_text_to_clipboard, ColorRgba, FontWeight, TextAlign, TextStyle,
 };
 use ergonkit_platform::win32::{
@@ -87,8 +88,8 @@ impl ScreenshotCoordinator {
         }
 
         let monitors = enumerate_monitors();
-        let window_candidates = if smart_window_snap {
-            snapshot_visible_window_bounds(None)
+        let mut window_nodes = if smart_window_snap {
+            snapshot_visible_window_hierarchy(None)
         } else {
             Vec::new()
         };
@@ -105,6 +106,28 @@ impl ScreenshotCoordinator {
             }
         };
 
+        // 针对自带外围透明阴影的 WS_EX_LAYERED 窗口（如微信/QQ/Electron/Qt），利用已冻结 1:1 底图一次收紧 2..16px 阴影留白
+        for node in &mut window_nodes {
+            if node.is_layered_custom_shadow {
+                let refined = refine_layered_window_bounds(&outcome.image, node.frame_rect, 16);
+                if refined != node.frame_rect {
+                    node.frame_rect = refined;
+                    node.children.retain_mut(|c| {
+                        let l = c.left.max(refined.left);
+                        let t = c.top.max(refined.top);
+                        let r = c.right.min(refined.right);
+                        let b = c.bottom.min(refined.bottom);
+                        if r - l >= 12 && b - t >= 12 {
+                            *c = PhysicalRect::new(l, t, r, b);
+                            *c != refined
+                        } else {
+                            false
+                        }
+                    });
+                }
+            }
+        }
+
         let active_slot = Rc::clone(&self.active_overlay);
         // 所有权直接移交至视图，宿主通过 frozen_image() 借用上传位图，消除整屏 ~20-30MB 冗余克隆
         let view = Box::new(ScreenshotOverlayView::new(
@@ -112,7 +135,7 @@ impl ScreenshotCoordinator {
             pin_hotkey,
             outcome.image,
             monitors,
-            window_candidates,
+            window_nodes,
             smart_window_snap,
             Rc::clone(&self.pin_manager),
             Rc::clone(&active_slot),
@@ -162,9 +185,10 @@ struct ScreenshotOverlayView {
     pin_hotkey: HotkeySpec,
     frozen: BgraImage,
     monitors: Vec<MonitorInfo>,
-    base_window_candidates: Vec<PhysicalRect>,
+    window_nodes: Vec<WindowSnapNode>,
     uia_prober: Option<AsyncUiaProber>,
-    latest_uia_rect: Option<PhysicalRect>,
+    latest_uia_rect: Option<(isize, PhysicalRect)>,
+    last_frontmost_hwnd: Option<isize>,
     selection: SelectionModel,
     toolbar: AnnotationToolbar,
     editor: AnnotationEditor,
@@ -189,7 +213,7 @@ impl ScreenshotOverlayView {
         pin_hotkey: HotkeySpec,
         frozen: BgraImage,
         monitors: Vec<MonitorInfo>,
-        base_window_candidates: Vec<PhysicalRect>,
+        window_nodes: Vec<WindowSnapNode>,
         smart_snap: bool,
         pin_manager: Rc<RefCell<PinWindowManager>>,
         active_slot: Rc<RefCell<Option<OverlayWindowHandle>>>,
@@ -205,9 +229,10 @@ impl ScreenshotOverlayView {
             pin_hotkey,
             frozen,
             monitors,
-            base_window_candidates,
+            window_nodes,
             uia_prober: None,
             latest_uia_rect: None,
+            last_frontmost_hwnd: None,
             selection: SelectionModel::new(vbounds),
             toolbar: AnnotationToolbar::new(),
             editor: AnnotationEditor::new(),
@@ -247,14 +272,19 @@ impl ScreenshotOverlayView {
         if !self.smart_snap || self.selection.phase() != SelectionPhase::HoveringCandidate {
             return;
         }
-        if let Some(uia_rect) = self.latest_uia_rect {
-            let mut combined = Vec::with_capacity(self.base_window_candidates.len() + 1);
-            combined.push(uia_rect);
-            combined.extend_from_slice(&self.base_window_candidates);
-            self.selection.update_hover(&combined, self.cursor_virtual);
-        } else {
-            self.selection
-                .update_hover(&self.base_window_candidates, self.cursor_virtual);
+        let front_hwnd = self.selection.update_hover_hierarchy(
+            &self.window_nodes,
+            self.cursor_virtual,
+            self.latest_uia_rect,
+        );
+        if front_hwnd != self.last_frontmost_hwnd {
+            if self
+                .latest_uia_rect
+                .is_some_and(|(uia_hwnd, _)| Some(uia_hwnd) != front_hwnd)
+            {
+                self.latest_uia_rect = None;
+            }
+            self.last_frontmost_hwnd = front_hwnd;
         }
     }
 
@@ -1022,10 +1052,12 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         }
 
         if self.selection.phase() == SelectionPhase::HoveringCandidate {
-            if let Some(prober) = self.uia_prober.as_ref() {
-                prober.request_probe(virtual_pt);
-            }
             self.refresh_hover_candidates();
+            if let (Some(prober), Some(target_hwnd)) =
+                (self.uia_prober.as_ref(), self.last_frontmost_hwnd)
+            {
+                prober.request_probe(target_hwnd, virtual_pt);
+            }
             return (OverlayResponse::Repaint, OverlayCursor::Cross);
         }
 

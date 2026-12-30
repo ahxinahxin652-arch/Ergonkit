@@ -4,6 +4,22 @@
 
 ---
 
+## v1.1.8（2026-12-30）· 小迭代（贴图重构为 DirectComposition 零毛玻璃纯外围柔光阴影、截图自动选区 Z-Order 贴边精准升级）
+### 优化（Changed）
+- **贴图视觉与底层合成管线重构：移除内边框与毛玻璃激活边，改用人因视觉科学纯外围柔光阴影（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 回退 `v1.1.7` 贴图引入的 `WS_THICKFRAME` + `DwmExtendFrameIntoClientArea` 非客户区玻璃扩展与 2px 逆光内边，彻底消除点击贴图出现毛玻璃边缘、以及小贴图/缩小态触发系统 `SM_CXMINTRACK` 拉伸畸变的问题；
+  - 升级为纯净 `WS_POPUP | WS_EX_NOREDIRECTIONBITMAP` + UI 线程懒加载共享的 D3D11 / Direct2D 1.1 / DirectComposition 预乘 Alpha 单窗管线（最后一张贴图关闭即刻 `IDXGIDevice3::Trim()` 并彻底释放，完整保留视口裁剪 `O(screen)` 恒定内存架构）；
+  - 在图片真实像素严格外围（`0px` 侵入画面、无任何蓝色或白色内边框，离屏裁切边自动归零 `compute_pin_shadow_insets`）绘制 3 层紧贴接触影 + 9 层立方衰减环境柔光影（冷墨色 `rgb(8,12,20)`、总峰值 α ≈ 0.31、顶光微下偏，兼顾图底分离抓取注意力与克制自然感），右键菜单「轮廓」直接控制该外围阴影显隐；
+  - 透明度（`Ctrl+滚轮`）改为 `IDCompositionEffectGroup::SetOpacity2` 全 GPU 无闪烁同步淡化图片与阴影；保留标准箭头指针 `IDC_ARROW` 与鼠标中键一键复位 100% 缩放，并将中键重置升级为 `WM_MBUTTONUP` 且在拖拽/标注/文字输入期间防误触；补充 `compute_pin_shadow_insets` 单测。
+
+### 修复（Fixed）
+- **彻底修复截图自动选区落在窗口外 3–10px 与穿透误选底层窗口的问题（`ergonkit-core::screenshot::selection` / `ergonkit-platform::graphics::window_probe` / `ergonkit-features::screenshot::session`）**：
+  - 重构 `window_probe` 同步快扫为严格按 `EnumWindows` 从前到后 Z-Order 排列的 `WindowSnapNode` 窗口树：过滤零透明分层窗、壁纸窗与纯阴影辅助类；读取 `DWMWA_EXTENDED_FRAME_BOUNDS` 与 `GetWindowRgnBox` 收紧边界，对最大化窗口（`IsZoomed`）自动裁剪至所在显示器工作区消除 7–8px 溢出，并同步收集严格裁剪于父窗内的 `EnumChildWindows` 子控件；
+  - 针对微信、QQ、钉钉、Electron / Qt 等自带 4–16px 外围透明阴影的 `WS_EX_LAYERED` 无边框窗口，在 `ergonkit-core` 新增零 `unsafe` 的 `refine_layered_window_bounds` 冻结底图四边梯度阶跃收紧算法（含 `d = 0` 贴合零误裁保护），精准剥离外围阴影留白；
+  - 修复后台 `AsyncUiaProber` 原先调用 `ElementFromPoint` 被全屏置顶截图遮罩阻挡及返回未裁剪 `GetWindowRect` 的缺陷，改为根据 Z-Order 命中的最顶层 `target_hwnd` 执行 `ElementFromHandle` + `ControlViewWalker` 有界下探，并与父窗精修边框求交确保永不外扩；补充 Z-Order 遮挡优先与分层窗阴影收紧 2 项核心单测。
+
+---
+
 ## v1.1.7（2026-12-29）· 小迭代（快速截屏虚线剪影重设计、贴图 Snipaste 逆光边缘与零内存 DWM 阴影、Fluent 取景器截屏交互全面升级）
 ### 新增（Added）
 - **截屏界面升级「Fluent 取景器美学流（方案 B）」与多项高阶效率交互（`ergonkit-core::screenshot::selection` / `ergonkit-platform::win32::overlay_host` / `ergonkit-ui::widgets::toolbar` / `ergonkit-features::screenshot::session`）**：

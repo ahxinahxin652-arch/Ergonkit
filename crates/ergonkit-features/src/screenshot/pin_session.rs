@@ -13,8 +13,9 @@ use ergonkit_core::common::{
     PhysicalRect, PhysicalSize,
 };
 use ergonkit_core::screenshot::{
-    compute_pin_viewport, AnnotationEditor, AnnotationTool, BgraImage, PinTransformState,
-    PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode, ZoomHudState,
+    compute_pin_shadow_insets, compute_pin_viewport, AnnotationEditor, AnnotationTool, BgraImage,
+    PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode,
+    ZoomHudState,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -42,8 +43,10 @@ struct PinSessionState {
     transform: PinTransformState,
     /// 最近一次采样的在线显示器拓扑（拖拽起手与缩放时刷新，避免每帧 WM_MOUSEMOVE 系统调用）
     monitors: Vec<MonitorInfo>,
-    /// 与多屏交集裁剪后的当前可视视口窗口矩形（HWND 实际位置与尺寸，严格封顶屏幕面积）
+    /// 与多屏交集裁剪后的当前可视视口窗口矩形（图片真实显示区域，严格封顶屏幕面积）
     viewport: PhysicalRect,
+    /// 当前 DirectComposition 外围阴影扩展边距（仅对未遭屏幕裁切的图片外露边生效）
+    shadow_insets: PinShadowInsets,
     zoom_hud: ZoomHudState,
     clock: SystemClock,
     boot_qpc: i64,
@@ -72,6 +75,8 @@ impl PinSessionState {
         image.origin = PhysicalPoint::new(0, 0);
         let monitors = enumerate_monitors();
         let viewport = transform.viewport_bounds(&monitors);
+        let shadow_insets =
+            compute_pin_shadow_insets(transform.bounds(), viewport, transform.show_border);
         let clock = SystemClock::new();
         let boot_qpc = clock.qpc_now();
         Self {
@@ -80,6 +85,7 @@ impl PinSessionState {
             transform,
             monitors,
             viewport,
+            shadow_insets,
             zoom_hud: ZoomHudState::new(),
             clock,
             boot_qpc,
@@ -258,37 +264,36 @@ impl PinWindowController {
         outcome: PinZoomOutcome,
         monitors: Vec<MonitorInfo>,
     ) -> PinResponse {
-        let (pin_opt, old_vp, new_vp, hold_ms) = {
+        let (pin_opt, old_vp, old_insets, new_vp, new_insets, hold_ms) = {
             let mut s = self.state.borrow_mut();
             s.monitors = monitors;
             let old_vp = s.viewport;
+            let old_insets = s.shadow_insets;
             let new_vp = s.transform.viewport_bounds(&s.monitors);
+            let new_insets = compute_pin_shadow_insets(
+                s.transform.bounds(),
+                new_vp,
+                s.transform.show_border,
+            );
             s.viewport = new_vp;
+            s.shadow_insets = new_insets;
             let now = s.now_ms();
             let hold_ms = s.zoom_hud.trigger(now);
-            (s.pin_handle, old_vp, new_vp, hold_ms)
+            (s.pin_handle, old_vp, old_insets, new_vp, new_insets, hold_ms)
         };
 
         if let Some(pin_h) = pin_opt {
             pin_h.set_hud_timer(Some(hold_ms));
             if outcome.origin_reset || outcome.scale_changed {
-                let pos_changed = new_vp.left != old_vp.left || new_vp.top != old_vp.top;
-                let size_changed =
-                    new_vp.width() != old_vp.width() || new_vp.height() != old_vp.height();
-                let new_origin = PhysicalPoint::new(new_vp.left, new_vp.top);
-                let new_size = PhysicalSize::new(
-                    new_vp.width().max(1) as u32,
-                    new_vp.height().max(1) as u32,
-                );
+                let old_hwnd = old_insets.expand_rect(old_vp);
+                let new_hwnd = new_insets.expand_rect(new_vp);
+                let hwnd_changed = old_hwnd != new_hwnd || old_insets != new_insets;
 
-                if !pos_changed && !size_changed {
-                    // 视口已被屏幕封顶（如全屏图 100%→500%）：零 SetWindowPos、零 rt.Resize()、零新增显存分配！
+                if !hwnd_changed {
+                    // 视口与外围阴影均已被屏幕封顶（如全屏图 100%→500%）：零 SetWindowPos、零 SwapChain 重建！
                     pin_h.repaint_now();
-                } else if !pos_changed {
-                    pin_h.set_size_top_left_atomic(new_size);
-                    self.sync_toolbar_after_geometry_change();
                 } else {
-                    pin_h.set_geometry_atomic(new_origin, new_size);
+                    pin_h.set_viewport_and_shadow_atomic(new_vp, new_insets);
                     self.sync_toolbar_after_geometry_change();
                 }
                 return PinResponse::None;
@@ -539,16 +544,9 @@ impl PinWindowDelegate for PinWindowController {
         f(&s.base_image);
     }
 
-    fn initial_geometry(&self) -> (PhysicalPoint, PhysicalSize, u8) {
+    fn initial_geometry(&self) -> (PhysicalRect, PinShadowInsets, u8) {
         let s = self.state.borrow();
-        (
-            PhysicalPoint::new(s.viewport.left, s.viewport.top),
-            PhysicalSize::new(
-                s.viewport.width().max(1) as u32,
-                s.viewport.height().max(1) as u32,
-            ),
-            s.transform.opacity_percent,
-        )
+        (s.viewport, s.shadow_insets, s.transform.opacity_percent)
     }
 
     fn on_attached(&mut self, handle: PinWindowHandle) {
@@ -614,6 +612,7 @@ impl PinWindowDelegate for PinWindowController {
             DragMoveOnly {
                 handle: PinWindowHandle,
                 new_vp_origin: PhysicalPoint,
+                insets: PinShadowInsets,
                 toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
             },
             DragPanViewport {
@@ -622,8 +621,8 @@ impl PinWindowDelegate for PinWindowController {
             },
             DragGeometryAtomic {
                 handle: PinWindowHandle,
-                new_vp_origin: PhysicalPoint,
-                new_vp_size: PhysicalSize,
+                new_vp: PhysicalRect,
+                insets: PinShadowInsets,
                 toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
             },
             Idle(OverlayCursor),
@@ -642,19 +641,26 @@ impl PinWindowDelegate for PinWindowController {
             } else if let Some((start_cur, start_origin)) = s.dragging_window {
                 let old_logical = s.transform.bounds();
                 let old_vp = s.viewport;
+                let old_insets = s.shadow_insets;
                 let nx = start_origin.x + (screen_pt.x - start_cur.x);
                 let ny = start_origin.y + (screen_pt.y - start_cur.y);
                 s.transform.origin = PhysicalPoint::new(nx, ny);
                 let new_logical = s.transform.bounds();
                 let new_vp = compute_pin_viewport(new_logical, &s.monitors);
+                let new_insets =
+                    compute_pin_shadow_insets(new_logical, new_vp, s.transform.show_border);
                 s.viewport = new_vp;
+                s.shadow_insets = new_insets;
 
                 let old_offset = (old_vp.left - old_logical.left, old_vp.top - old_logical.top);
                 let new_offset = (new_vp.left - new_logical.left, new_vp.top - new_logical.top);
-                let vp_pos_changed = new_vp.left != old_vp.left || new_vp.top != old_vp.top;
-                let vp_size_changed =
-                    new_vp.width() != old_vp.width() || new_vp.height() != old_vp.height();
-                let content_offset_changed = new_offset != old_offset;
+                let old_hwnd = old_insets.expand_rect(old_vp);
+                let new_hwnd = new_insets.expand_rect(new_vp);
+                let hwnd_pos_changed =
+                    new_hwnd.left != old_hwnd.left || new_hwnd.top != old_hwnd.top;
+                let hwnd_size_changed =
+                    new_hwnd.width() != old_hwnd.width() || new_hwnd.height() != old_hwnd.height();
+                let content_offset_changed = new_offset != old_offset || new_insets != old_insets;
 
                 let toolbar = if let Some(tb) = s.toolbar_handle {
                     s.recompute_toolbar_layout().map(|(b, ch)| (tb, b, ch))
@@ -662,25 +668,23 @@ impl PinWindowDelegate for PinWindowController {
                     None
                 };
                 if let Some(handle) = s.pin_handle {
-                    if !vp_size_changed && !content_offset_changed {
-                        // 普通屏内小图拖拽：纯位置位移，零 WM_PAINT 重绘
+                    if !hwnd_size_changed && !content_offset_changed {
+                        // 普通屏内小图拖拽：纯位置位移，零 GPU 重绘
                         MoveAction::DragMoveOnly {
                             handle,
                             new_vp_origin: PhysicalPoint::new(new_vp.left, new_vp.top),
+                            insets: new_insets,
                             toolbar,
                         }
-                    } else if !vp_pos_changed && !vp_size_changed {
-                        // 超屏放大图拖入视野：视口窗口纹丝不动，仅 GPU 瞬时更新 UV 偏移（< 0.5ms，彻底消除边缘加载动画）
+                    } else if !hwnd_pos_changed && !hwnd_size_changed {
+                        // 超屏放大图拖入视野：视口与阴影窗口纹丝不动，仅 GPU 瞬时更新 UV 偏移（< 0.5ms）
                         MoveAction::DragPanViewport { handle, toolbar }
                     } else {
-                        // 跨越屏幕边缘时单帧原子同步视口位置、尺寸与重绘
+                        // 跨越屏幕边缘时单帧原子同步视口位置、阴影边距与重绘
                         MoveAction::DragGeometryAtomic {
                             handle,
-                            new_vp_origin: PhysicalPoint::new(new_vp.left, new_vp.top),
-                            new_vp_size: PhysicalSize::new(
-                                new_vp.width().max(1) as u32,
-                                new_vp.height().max(1) as u32,
-                            ),
+                            new_vp,
+                            insets: new_insets,
                             toolbar,
                         }
                     }
@@ -697,9 +701,10 @@ impl PinWindowDelegate for PinWindowController {
             MoveAction::DragMoveOnly {
                 handle,
                 new_vp_origin,
+                insets,
                 toolbar,
             } => {
-                handle.set_position(new_vp_origin);
+                handle.set_position(new_vp_origin, insets);
                 if let Some((tb, bounds, shape_changed)) = toolbar {
                     tb.set_bounds(bounds);
                     if shape_changed {
@@ -720,11 +725,11 @@ impl PinWindowDelegate for PinWindowController {
             }
             MoveAction::DragGeometryAtomic {
                 handle,
-                new_vp_origin,
-                new_vp_size,
+                new_vp,
+                insets,
                 toolbar,
             } => {
-                handle.set_geometry_atomic(new_vp_origin, new_vp_size);
+                handle.set_viewport_and_shadow_atomic(new_vp, insets);
                 if let Some((tb, bounds, shape_changed)) = toolbar {
                     tb.set_bounds(bounds);
                     if shape_changed {
@@ -788,8 +793,17 @@ impl PinWindowDelegate for PinWindowController {
         }
     }
 
-    fn on_middle_down(&mut self) -> PinResponse {
-        // 鼠标中键一键重置缩放率至 100% 并弹出百分比 HUD
+    fn on_middle_up(&mut self) -> PinResponse {
+        // 拖拽贴图或正在标注绘制/编辑文字期间屏蔽中键误触，其余情况一键复位 100% 缩放并弹出百分比 HUD
+        let busy = {
+            let s = self.state.borrow();
+            s.dragging_window.is_some()
+                || s.editor.is_drawing_pointer()
+                || s.editor.is_text_editing()
+        };
+        if busy {
+            return PinResponse::None;
+        }
         self.zoom_to_percent(100)
     }
 
@@ -825,8 +839,21 @@ impl PinWindowDelegate for PinWindowController {
             }
             PinMenuCommand::ToggleToolbar => self.open_or_close_toolbar(),
             PinMenuCommand::ToggleBorder => {
-                self.state.borrow_mut().transform.toggle_border();
-                PinResponse::Repaint
+                let upd = {
+                    let mut s = self.state.borrow_mut();
+                    s.transform.toggle_border();
+                    let next_insets = compute_pin_shadow_insets(
+                        s.transform.bounds(),
+                        s.viewport,
+                        s.transform.show_border,
+                    );
+                    s.shadow_insets = next_insets;
+                    s.pin_handle.map(|h| (h, s.viewport, next_insets))
+                };
+                if let Some((h, vp, insets)) = upd {
+                    h.set_viewport_and_shadow_atomic(vp, insets);
+                }
+                PinResponse::None
             }
             PinMenuCommand::SetScalePercent(pct) => self.zoom_to_percent(pct),
             PinMenuCommand::ResetScale => self.zoom_to_percent(100),

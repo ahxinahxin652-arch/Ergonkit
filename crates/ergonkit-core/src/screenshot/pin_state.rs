@@ -22,6 +22,84 @@ pub const PIN_MAX_OPACITY_PCT: u8 = 100;
 pub const PIN_HW_MAX_EDGE_PX: u32 = 32_768;
 /// 缩小时判定贴图即将脱离屏幕的最小可见露边阈值（物理像素）
 pub const PIN_MIN_VISIBLE_PX: i32 = 32;
+/// 贴图外围阴影左右扩散留白（物理像素，结合人眼边缘对比敏感度与自然悬浮感设计）
+pub const PIN_SHADOW_SIDE_PX: i32 = 14;
+/// 贴图外围阴影顶部扩散留白（物理像素，顶光源微下偏视觉自然）
+pub const PIN_SHADOW_TOP_PX: i32 = 12;
+/// 贴图外围阴影底部扩散留白（物理像素，轻微下沉强化悬浮层深）
+pub const PIN_SHADOW_BOTTOM_PX: i32 = 16;
+
+/// 贴图窗口四边外围阴影扩展边距（仅对未遭屏幕裁切的真实图片外露边扩展，严格不侵占图片像素）
+///
+/// @description 将逻辑图片视口矩形与 DirectComposition 透明阴影扩展区精确解耦，离屏裁切边自动归零
+/// @author Ahxin
+/// @date 2026-12-30
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PinShadowInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PinShadowInsets {
+    pub const ZERO: Self = Self {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+
+    pub const fn is_zero(self) -> bool {
+        self.left == 0 && self.top == 0 && self.right == 0 && self.bottom == 0
+    }
+
+    /// 将图片视口矩形按外围阴影留白外扩为完整 DirectComposition 窗口物理矩形
+    pub const fn expand_rect(self, viewport: PhysicalRect) -> PhysicalRect {
+        PhysicalRect::new(
+            viewport.left - self.left,
+            viewport.top - self.top,
+            viewport.right + self.right,
+            viewport.bottom + self.bottom,
+        )
+    }
+}
+
+/// 根据逻辑图片范围、屏幕裁剪后视口与「阴影轮廓」开关计算四边外围阴影扩展像素
+///
+/// 仅在逻辑边与视口边重合（即真实外露的图片边界）时扩展外围阴影；放大超屏被裁切的一侧不画伪阴影。
+pub fn compute_pin_shadow_insets(
+    logical_rect: PhysicalRect,
+    viewport_rect: PhysicalRect,
+    show_shadow: bool,
+) -> PinShadowInsets {
+    if !show_shadow {
+        return PinShadowInsets::ZERO;
+    }
+    PinShadowInsets {
+        left: if viewport_rect.left == logical_rect.left {
+            PIN_SHADOW_SIDE_PX
+        } else {
+            0
+        },
+        top: if viewport_rect.top == logical_rect.top {
+            PIN_SHADOW_TOP_PX
+        } else {
+            0
+        },
+        right: if viewport_rect.right == logical_rect.right {
+            PIN_SHADOW_SIDE_PX
+        } else {
+            0
+        },
+        bottom: if viewport_rect.bottom == logical_rect.bottom {
+            PIN_SHADOW_BOTTOM_PX
+        } else {
+            0
+        },
+    }
+}
+
 /// 缩放后左上角纯百分比 HUD 清晰停留时长（毫秒）
 pub const PIN_HUD_HOLD_MS: u32 = 700;
 /// 左上角纯百分比 HUD 淡出时长（毫秒，对齐 MotionConfig）
@@ -559,5 +637,50 @@ mod tests {
         let fb = compute_pin_viewport(offscreen, &mons);
         assert_eq!(fb.width(), 16);
         assert_eq!(fb.height(), 16);
+    }
+
+    #[test]
+    fn shadow_insets_only_expand_unclipped_edges_and_respect_toggle() {
+        let logical = PhysicalRect::new(100, 100, 500, 400);
+        // 完整屏内小图：四边均为真实外露边，扩展完整外围阴影
+        let full = compute_pin_shadow_insets(logical, logical, true);
+        assert_eq!(
+            full,
+            PinShadowInsets {
+                left: PIN_SHADOW_SIDE_PX,
+                top: PIN_SHADOW_TOP_PX,
+                right: PIN_SHADOW_SIDE_PX,
+                bottom: PIN_SHADOW_BOTTOM_PX,
+            }
+        );
+        assert_eq!(
+            full.expand_rect(logical),
+            PhysicalRect::new(
+                100 - PIN_SHADOW_SIDE_PX,
+                100 - PIN_SHADOW_TOP_PX,
+                500 + PIN_SHADOW_SIDE_PX,
+                400 + PIN_SHADOW_BOTTOM_PX
+            )
+        );
+
+        // 关闭轮廓阴影时严格归零
+        assert_eq!(
+            compute_pin_shadow_insets(logical, logical, false),
+            PinShadowInsets::ZERO
+        );
+
+        // 500% 放大超屏（右/下边被屏边裁切）：仅左/上真实外露边扩展阴影，裁切边严格归零
+        let zoomed_logical = PhysicalRect::new(0, 0, 9600, 5400);
+        let clipped_vp = PhysicalRect::new(0, 0, 1920, 1080);
+        let partial = compute_pin_shadow_insets(zoomed_logical, clipped_vp, true);
+        assert_eq!(
+            partial,
+            PinShadowInsets {
+                left: PIN_SHADOW_SIDE_PX,
+                top: PIN_SHADOW_TOP_PX,
+                right: 0,
+                bottom: 0,
+            }
+        );
     }
 }
