@@ -4,6 +4,15 @@
 
 ---
 
+## v1.2.5（2026-12-30）· 小迭代（削平截屏导出 77 MB 峰值：零中间拷贝直写剪贴板与先毁 GPU 遮罩再错峰导出/贴图）
+### 优化（Changed）
+- **剪贴板双格式导出升级为零中间裁剪、零中间 DIB `Vec` 直写架构（`ergonkit-platform::graphics::clipboard_io`）**：
+  - 新增 `write_region_to_clipboard`、`encode_region_png_bytes` 与 `prompt_and_save_region_png`：直接在单一 `GMEM_MOVEABLE` `HGLOBAL` 中顺序写入 `BITMAPV5HEADER` 与自底向上选区行（消除原先 `build_bottom_up_dibv5_bytes` 的 `~8 MB` 中间 `Vec` 与二次全屏拷贝）；PNG 编码改为按选区行切片流式直喂 WIC `WritePixels`，彻底省去无标注场景的 `~8 MB` `crop_virtual` 克隆（单次导出削峰 `~16 MB`）；新增负坐标边界选区 PNG/DIBV5 逐像素精确往返单测。
+- **截屏确认复制与转贴图改为「先毁全屏 GPU 遮罩 → 再错峰执行导出/建贴图」（`ergonkit-features::screenshot::session`）**：
+  - 确认复制或转贴图时不再于全屏遮罩（双缓冲 `3840×1171` SwapChain + GPU 底图 `~51 MB`）仍存活时执行剪贴板编码与贴图创建：先通过 `CloseSession` 立刻隐藏并销毁全屏 GPU 遮罩表面与探测线程，再在 `on_closed` 错峰完成剪贴板直写（有标注时合成完立刻释放 `17 MB` `frozen` 再编码）或持轻量 `SharedDCompLease` 零重启交接至新贴图窗口（先释 `frozen` 再建贴图），显著削平截屏结束瞬时内存尖峰并实现松手 0 ms 瞬时收起遮罩。
+
+---
+
 ## v1.2.4（2026-12-30）· 小迭代（彻底根治贴图拖动掉帧卡顿：常规/全屏零 ResizeBuffers 直通位移、9-Slice 零 Overdraw 外围阴影与高回报率鼠标节拍合并）
 ### 优化（Changed）
 - **根除全屏/碰边贴图拖动时每像素 `IDXGISwapChain1::ResizeBuffers()` 与跨异形双屏视口抖动（`ergonkit-core::screenshot::pin_state`）**：

@@ -21,8 +21,9 @@ use ergonkit_core::screenshot::{
 use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
     capture_virtual_desktop, clipboard_sequence_number, compose_selection_image,
-    current_cursor_position, prompt_and_save_png, snapshot_visible_window_hierarchy,
-    write_image_to_clipboard, write_text_to_clipboard, ColorRgba, FontWeight, TextAlign, TextStyle,
+    current_cursor_position, prompt_and_save_png, prompt_and_save_region_png,
+    snapshot_visible_window_hierarchy, write_image_to_clipboard, write_region_to_clipboard,
+    write_text_to_clipboard, ColorRgba, FontWeight, SharedDCompLease, TextAlign, TextStyle,
 };
 use ergonkit_platform::win32::{
     create_screenshot_overlay_window, enumerate_monitors, AsyncUiaProber, KeyModifiers,
@@ -182,6 +183,18 @@ impl ScreenshotCoordinator {
     }
 }
 
+/// 延迟至遮罩窗口 GPU 表面销毁后再执行的导出/贴图动作（错峰避开 51 MB 全屏 SwapChain 并发内存峰值）
+enum PendingOverlayExport {
+    CopyClipboard {
+        selection: PhysicalRect,
+    },
+    PinSelection {
+        selection: PhysicalRect,
+        /// 仅保持共享 D3D11/D2D/DComp 设备常热，让 51 MB 全屏遮罩表面先彻底销毁再建贴图
+        _gpu_handoff: Option<SharedDCompLease>,
+    },
+}
+
 struct ScreenshotOverlayView {
     mode: CaptureMode,
     pin_hotkey: HotkeySpec,
@@ -200,6 +213,7 @@ struct ScreenshotOverlayView {
     color_format_rgb: bool,
     show_locked_hint: bool,
     cached_mosaic_preview: Option<(PhysicalRect, u64, BgraImage)>,
+    pending_export: Option<PendingOverlayExport>,
     cursor_virtual: PhysicalPoint,
     copied_hex_toast: Option<String>,
     smart_snap: bool,
@@ -247,6 +261,7 @@ impl ScreenshotOverlayView {
             color_format_rgb: false,
             show_locked_hint: true,
             cached_mosaic_preview: None,
+            pending_export: None,
             cursor_virtual: init_pt,
             copied_hex_toast: None,
             smart_snap,
@@ -307,45 +322,9 @@ impl ScreenshotOverlayView {
         let Some(sel) = self.selection.locked_selection() else {
             return OverlayResponse::None;
         };
-        match compose_selection_image(&self.frozen, sel, self.editor.items()) {
-            Ok(img) => {
-                if let Err(e) = write_image_to_clipboard(None, &img) {
-                    self.logger.log(
-                        LogLevel::Error,
-                        LogDomain::Capture,
-                        &format!("clipboard_write_failed err={e}"),
-                    );
-                    return OverlayResponse::Repaint;
-                }
-                let seq = clipboard_sequence_number();
-                self.pin_manager
-                    .borrow_mut()
-                    .record_copied_capture(seq, PhysicalPoint::new(sel.left, sel.top));
-                let mode_tag = match self.mode {
-                    CaptureMode::Normal => "normal",
-                    CaptureMode::Quick => "quick",
-                };
-                self.logger.log(
-                    LogLevel::Info,
-                    LogDomain::Capture,
-                    &format!(
-                        "copied_to_clipboard mode={mode_tag} size={}x{} annotations={}",
-                        img.width,
-                        img.height,
-                        self.editor.items().len()
-                    ),
-                );
-                OverlayResponse::CloseSession
-            }
-            Err(e) => {
-                self.logger.log(
-                    LogLevel::Error,
-                    LogDomain::Capture,
-                    &format!("compose_failed err={e}"),
-                );
-                OverlayResponse::Repaint
-            }
-        }
+        // 错峰导出：先关闭销毁 51 MB 全屏遮罩 GPU SwapChain，再在 on_closed 中零中间拷贝直写剪贴板
+        self.pending_export = Some(PendingOverlayExport::CopyClipboard { selection: sel });
+        OverlayResponse::CloseSession
     }
 
     fn finish_and_pin_selection(&mut self) -> OverlayResponse {
@@ -354,28 +333,12 @@ impl ScreenshotOverlayView {
         let Some(sel) = self.selection.locked_selection() else {
             return OverlayResponse::None;
         };
-        match compose_selection_image(&self.frozen, sel, self.editor.items()) {
-            Ok(img) => {
-                let origin = PhysicalPoint::new(sel.left, sel.top);
-                if let Err(e) = PinWindowManager::create_pin_at(&self.pin_manager, img, origin) {
-                    self.logger.log(
-                        LogLevel::Error,
-                        LogDomain::Pin,
-                        &format!("pin_selection_failed err={e}"),
-                    );
-                    return OverlayResponse::Repaint;
-                }
-                OverlayResponse::CloseSession
-            }
-            Err(e) => {
-                self.logger.log(
-                    LogLevel::Error,
-                    LogDomain::Pin,
-                    &format!("compose_for_pin_failed err={e}"),
-                );
-                OverlayResponse::Repaint
-            }
-        }
+        // 先持有轻量共享设备租约再关闭遮罩：释放 51 MB 全屏 SwapChain 与 17 MB frozen 后再零初始化创建贴图
+        self.pending_export = Some(PendingOverlayExport::PinSelection {
+            selection: sel,
+            _gpu_handoff: SharedDCompLease::acquire().ok(),
+        });
+        OverlayResponse::CloseSession
     }
 
     fn finish_and_save_png(&mut self) -> OverlayResponse {
@@ -384,12 +347,18 @@ impl ScreenshotOverlayView {
         let Some(sel) = self.selection.locked_selection() else {
             return OverlayResponse::None;
         };
-        let Ok(img) = compose_selection_image(&self.frozen, sel, self.editor.items()) else {
-            return OverlayResponse::Repaint;
-        };
         let stamp = SystemClock::new().local_datetime().format_file_stamp();
         let default_name = format!("Ergonkit_{stamp}.png");
-        match prompt_and_save_png(None, &default_name, &img) {
+        // 无标注时直接按选区行切片编码 PNG（零 8 MB crop_virtual 分配）；取消另存为时仍保持遮罩可继续编辑
+        let save_res = if self.editor.items().is_empty() {
+            prompt_and_save_region_png(None, &default_name, &self.frozen, sel)
+        } else {
+            let Ok(img) = compose_selection_image(&self.frozen, sel, self.editor.items()) else {
+                return OverlayResponse::Repaint;
+            };
+            prompt_and_save_png(None, &default_name, &img)
+        };
+        match save_res {
             Ok(Some(saved_path)) => {
                 self.logger.log(
                     LogLevel::Info,
@@ -407,6 +376,93 @@ impl ScreenshotOverlayView {
                 );
                 OverlayResponse::Repaint
             }
+        }
+    }
+
+    fn release_frozen_pixels(&mut self) {
+        self.frozen.pixels.clear();
+        self.frozen.pixels.shrink_to_fit();
+    }
+
+    fn run_deferred_export(&mut self, pending: PendingOverlayExport) {
+        match pending {
+            PendingOverlayExport::CopyClipboard { selection: sel } => {
+                let ann_count = self.editor.items().len();
+                let write_res = if ann_count == 0 {
+                    // 无标注快速直通路径：零 crop_virtual、零中间 DIB Vec，直接从 frozen 选区直写剪贴板
+                    write_region_to_clipboard(None, &self.frozen, sel)
+                } else {
+                    match compose_selection_image(&self.frozen, sel, self.editor.items()) {
+                        Ok(img) => {
+                            // 标注合成完毕立刻先释放 17 MB 全虚拟桌面 frozen，再执行剪贴板编码写盘
+                            self.release_frozen_pixels();
+                            write_image_to_clipboard(None, &img)
+                        }
+                        Err(e) => {
+                            self.logger.log(
+                                LogLevel::Error,
+                                LogDomain::Capture,
+                                &format!("compose_failed err={e}"),
+                            );
+                            return;
+                        }
+                    }
+                };
+                match write_res {
+                    Ok(()) => {
+                        let seq = clipboard_sequence_number();
+                        self.pin_manager
+                            .borrow_mut()
+                            .record_copied_capture(seq, PhysicalPoint::new(sel.left, sel.top));
+                        let mode_tag = match self.mode {
+                            CaptureMode::Normal => "normal",
+                            CaptureMode::Quick => "quick",
+                        };
+                        self.logger.log(
+                            LogLevel::Info,
+                            LogDomain::Capture,
+                            &format!(
+                                "copied_to_clipboard mode={mode_tag} size={}x{} annotations={ann_count}",
+                                sel.width(),
+                                sel.height()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        self.logger.log(
+                            LogLevel::Error,
+                            LogDomain::Capture,
+                            &format!("clipboard_write_failed err={e}"),
+                        );
+                    }
+                }
+            }
+            PendingOverlayExport::PinSelection {
+                selection: sel,
+                _gpu_handoff,
+            } => match compose_selection_image(&self.frozen, sel, self.editor.items()) {
+                Ok(img) => {
+                    // 先彻底释放 17 MB 全虚拟桌面 frozen，再创建新贴图窗口，杜绝冻结全屏与贴图 GPU 缓冲重叠
+                    self.release_frozen_pixels();
+                    let origin = PhysicalPoint::new(sel.left, sel.top);
+                    if let Err(e) = PinWindowManager::create_pin_at(&self.pin_manager, img, origin)
+                    {
+                        self.logger.log(
+                            LogLevel::Error,
+                            LogDomain::Pin,
+                            &format!("pin_selection_failed err={e}"),
+                        );
+                    }
+                    drop(_gpu_handoff);
+                }
+                Err(e) => {
+                    self.logger.log(
+                        LogLevel::Error,
+                        LogDomain::Pin,
+                        &format!("compose_for_pin_failed err={e}"),
+                    );
+                }
+            },
         }
     }
 
@@ -1356,14 +1412,19 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     }
 
     fn on_closed(&mut self) {
+        // 先彻底释放非导出必需的探测线程、马赛克缓存与窗口树（此时 51 MB GPU 遮罩表面已由宿主先一步释放）
         self.uia_prober = None;
         self.cached_mosaic_preview = None;
         self.window_nodes.clear();
         self.window_nodes.shrink_to_fit();
         self.latest_uia_chain = None;
-        self.frozen.pixels.clear();
-        self.frozen.pixels.shrink_to_fit();
         *self.active_slot.borrow_mut() = None;
+
+        if let Some(pending) = self.pending_export.take() {
+            self.run_deferred_export(pending);
+        }
+
+        self.release_frozen_pixels();
 
         let health = sample_resource_health();
         self.logger.log(
