@@ -19,7 +19,8 @@
   - `window_probe.rs`：`snapshot_visible_window_hierarchy`（沿 `EnumWindows` 严格从前到后 Z-Order 采集顶层窗口、`DWMWA_EXTENDED_FRAME_BOUNDS` + Win11 `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS` 1px 轮廓剥离、最大化窗口工作区裁剪、`GetWindowRgnBox`、过滤幽灵/阴影辅助窗及 `EnumChildWindows` 子控件树）+ `AsyncUiaProber`（基于 `ElementFromHandle(target_hwnd)` + `ControlViewWalker` 逆序前景绘制序有界 DFS、过滤离屏元素与空透明浮层，输出由深到浅候选链交由冻结底图视觉边界校验）
   - `composer.rs`：`draw_annotation_item_on_rt`、`compose_annotated_image` 与 `compose_selection_image`（WIC + 软件 Direct2D 离屏 1:1 像素合成）
   - `clipboard_io.rs`：`write_image_to_clipboard`（`CF_DIBV5` + `PNG`）、`read_image_from_clipboard`、`clipboard_sequence_number` 与 `prompt_and_save_png`
-  - `overlay_host.rs`：`OverlayWindow`（全虚拟桌面 96 DPI 软件 Direct2D 遮罩，零克隆借用上传底图、会话期缓存虚线 `ID2D1StrokeStyle`、`WM_KEYUP` 转发与 `Canvas2D` 偏移适配）
+  - `dcomp_shared.rs`：`SharedDCompLease`（UI 线程按需懒加载、引用计数共享的 D3D11 / Direct2D 1.1 / DirectComposition GPU 后端，硬件优先自动降级 WARP，供截图遮罩与全部桌面贴图复用，最后一个租约释放时立即 `IDXGIDevice3::Trim()` 并彻底销毁设备）
+  - `overlay_host.rs`：`OverlayWindow`（优先使用共享 DirectComposition + `WS_EX_NOREDIRECTIONBITMAP` 硬件管线消除软件 D2D 三份全屏 CPU 冗余拷贝，超最大纹理尺寸自动降级软件 D2D；内置按 `mosaic_revision` 复用的马赛克 GPU 位图缓存、会话期缓存虚线 `ID2D1StrokeStyle`、`WM_KEYUP` 转发与 `Canvas2D` 偏移适配）
   - `pin_host.rs`：`PinWindowDelegate` 代理驱动的 DirectComposition 预乘 Alpha 贴图窗口宿主（纯净 `WS_POPUP | WS_EX_NOREDIRECTIONBITMAP` 零 `WS_THICKFRAME`/零毛玻璃、共享按需 D3D11/Direct2D 1.1/DirectComposition 后端并在全部贴图关闭时 `IDXGIDevice3::Trim()` 归零回收、全程 `LINEAR` 亚像素 UV 视口裁剪采样、基于人眼视觉敏感度的双层外围柔光阴影且零内边框、GPU `IDCompositionEffectGroup::SetOpacity2` 无闪烁透明度、标准箭头指针、防误触 `WM_MBUTTONUP` 重置 100% 缩放、视口尺寸不变时零重分配同步提交、可视区左上角纯百分比 HUD、设备丢失自动重建与四分区二级 `MF_POPUP` 右键菜单）
   - `toolbar_host.rs`：`FloatingToolbarWindow`（`WS_EX_LAYERED | WS_EX_NOACTIVATE` + 软件 WIC 32bppPBGRA + `UpdateLayeredWindow`，逐像素抗锯齿透明缝隙穿透且不抢贴图焦点）
 - **共享 UI 与业务编排层（`crates/ergonkit-ui/src/widgets/toolbar.rs` & `crates/ergonkit-features/src/screenshot/`）**：

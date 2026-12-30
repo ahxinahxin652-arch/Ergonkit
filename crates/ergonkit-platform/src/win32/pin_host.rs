@@ -17,39 +17,27 @@ use ergonkit_core::common::{
     ErgonError, ErgonResult, LocaleCatalog, PhysicalPoint, PhysicalRect, TextKey,
 };
 use ergonkit_core::screenshot::{AnnotationItem, BgraImage, PinShadowInsets};
-use windows::core::{Interface, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
-};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffectGroup, IDCompositionTarget,
-    IDCompositionVisual,
+    IDCompositionEffectGroup, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
-};
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -75,8 +63,8 @@ use super::overlay_host::{read_current_key_modifiers, KeyModifiers, OverlayCurso
 use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
 use crate::graphics::d2d::TextFormatCache;
 use crate::graphics::{
-    draw_annotation_item_on_rt, prompt_and_save_png, write_image_to_clipboard, ColorRgba,
-    FontWeight, TextAlign, TextStyle,
+    bind_swap_chain_target, draw_annotation_item_on_rt, prompt_and_save_png,
+    write_image_to_clipboard, ColorRgba, FontWeight, SharedDCompLease, TextAlign, TextStyle,
 };
 
 const PIN_HUD_TIMER_ID: usize = 9101;
@@ -99,143 +87,6 @@ const CMD_PIN_OPACITY_RESET: usize = 3133;
 // 区域 3：关闭 / 销毁
 const CMD_PIN_CLOSE: usize = 3140;
 const CMD_PIN_DESTROY: usize = 3141;
-
-/// UI 线程按需懒加载共享的 Direct3D 11 / Direct2D 1.1 / DirectComposition 后端
-///
-/// 多张贴图同时存活时复用同一套 GPU 设备零重复开销；最后一张贴图销毁时立刻 Trim 并彻底释放，确保托盘静默态 < 10 MB。
-struct SharedDCompBackend {
-    _d3d_device: ID3D11Device,
-    dxgi_device: IDXGIDevice,
-    dxgi_factory: IDXGIFactory2,
-    d2d_factory: ID2D1Factory1,
-    d2d_device: ID2D1Device,
-    dwrite: IDWriteFactory,
-    dcomp_device: IDCompositionDevice,
-    active_pins: usize,
-}
-
-impl SharedDCompBackend {
-    fn create() -> ErgonResult<Self> {
-        // SAFETY: 优先创建硬件 D3D11 设备（BGRA 支持），无 GPU/RDP 环境自动无缝回退 WARP
-        unsafe {
-            let create_d3d = |driver: D3D_DRIVER_TYPE| -> windows::core::Result<ID3D11Device> {
-                let mut dev = None;
-                D3D11CreateDevice(
-                    None,
-                    driver,
-                    Default::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut dev),
-                    None,
-                    None,
-                )?;
-                dev.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-1)))
-            };
-
-            let d3d_device = create_d3d(D3D_DRIVER_TYPE_HARDWARE)
-                .or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))
-                .map_err(|e| ErgonError::Graphics(format!("Pin D3D11 设备初始化失败: {e}")))?;
-
-            let dxgi_device: IDXGIDevice = d3d_device
-                .cast()
-                .map_err(|e| ErgonError::Graphics(format!("Pin IDXGIDevice 转换失败: {e}")))?;
-            let adapter = dxgi_device
-                .GetAdapter()
-                .map_err(|e| ErgonError::Graphics(format!("Pin GetAdapter 失败: {e}")))?;
-            let dxgi_factory: IDXGIFactory2 = adapter
-                .GetParent()
-                .map_err(|e| ErgonError::Graphics(format!("Pin IDXGIFactory2 获取失败: {e}")))?;
-
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                    .map_err(|e| ErgonError::Graphics(format!("Pin D2D1Factory1 失败: {e}")))?;
-            let d2d_device = d2d_factory
-                .CreateDevice(&dxgi_device)
-                .map_err(|e| ErgonError::Graphics(format!("Pin ID2D1Device 失败: {e}")))?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .map_err(|e| ErgonError::Graphics(format!("Pin DirectWrite 失败: {e}")))?;
-            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
-                .map_err(|e| ErgonError::Graphics(format!("Pin DirectComposition 失败: {e}")))?;
-
-            Ok(Self {
-                _d3d_device: d3d_device,
-                dxgi_device,
-                dxgi_factory,
-                d2d_factory,
-                d2d_device,
-                dwrite,
-                dcomp_device,
-                active_pins: 0,
-            })
-        }
-    }
-
-    fn trim_gpu(&self) {
-        // SAFETY: 通知 DXGI 驱动立即释放闲置临时显存表面
-        unsafe {
-            if let Ok(dev3) = self.dxgi_device.cast::<IDXGIDevice3>() {
-                dev3.Trim();
-            }
-        }
-    }
-}
-
-thread_local! {
-    static SHARED_DCOMP: RefCell<Option<SharedDCompBackend>> = const { RefCell::new(None) };
-}
-
-fn acquire_shared_backend() -> ErgonResult<(
-    IDXGIDevice,
-    IDXGIFactory2,
-    ID2D1Factory1,
-    ID2D1Device,
-    IDWriteFactory,
-    IDCompositionDevice,
-)> {
-    SHARED_DCOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(SharedDCompBackend::create()?);
-        }
-        let Some(b) = slot.as_mut() else {
-            return Err(ErgonError::Graphics(String::from("Pin 共享 GPU 后端未就绪")));
-        };
-        b.active_pins = b.active_pins.saturating_add(1);
-        Ok((
-            b.dxgi_device.clone(),
-            b.dxgi_factory.clone(),
-            b.d2d_factory.clone(),
-            b.d2d_device.clone(),
-            b.dwrite.clone(),
-            b.dcomp_device.clone(),
-        ))
-    })
-}
-
-fn release_shared_backend() {
-    SHARED_DCOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if let Some(b) = slot.as_mut() {
-            b.active_pins = b.active_pins.saturating_sub(1);
-            b.trim_gpu();
-            if b.active_pins == 0 {
-                *slot = None;
-            }
-        }
-    });
-}
-
-fn invalidate_shared_backend() {
-    SHARED_DCOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if let Some(b) = slot.as_ref() {
-            b.trim_gpu();
-        }
-        *slot = None;
-    });
-}
 
 /// 贴图窗口消息处理响应
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,9 +569,9 @@ impl PinWindowHandle {
             let inner = &*ptr;
             let mut r = inner.render.borrow_mut();
             r.opacity_f32 = opacity;
-            if let (Some(effect), Some(dcomp)) = (r.dcomp_effect.as_ref(), r.dcomp_device.as_ref()) {
+            if let (Some(effect), Some(lease)) = (r.dcomp_effect.as_ref(), r.dcomp_lease.as_ref()) {
                 let _ = effect.SetOpacity2(opacity);
-                let _ = dcomp.Commit();
+                let _ = lease.dcomp_device.Commit();
             }
         }
     }
@@ -803,13 +654,6 @@ struct PinRenderState {
     swap_size: (u32, u32),
     opacity_f32: f32,
     needs_present: bool,
-    backend_acquired: bool,
-    dxgi_device: Option<IDXGIDevice>,
-    dxgi_factory: Option<IDXGIFactory2>,
-    d2d_factory: Option<ID2D1Factory1>,
-    d2d_device: Option<ID2D1Device>,
-    dwrite: Option<IDWriteFactory>,
-    dcomp_device: Option<IDCompositionDevice>,
     swap_chain: Option<IDXGISwapChain1>,
     d2d_ctx: Option<ID2D1DeviceContext>,
     target_bmp: Option<ID2D1Bitmap1>,
@@ -819,6 +663,7 @@ struct PinRenderState {
     dcomp_target: Option<IDCompositionTarget>,
     dcomp_visual: Option<IDCompositionVisual>,
     dcomp_effect: Option<IDCompositionEffectGroup>,
+    dcomp_lease: Option<SharedDCompLease>,
     text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
     middle_down_inside: bool,
@@ -835,26 +680,17 @@ impl PinRenderState {
         let w = swap_w.max(1);
         let h = swap_h.max(1);
 
-        if !self.backend_acquired {
-            let (dxgi_device, dxgi_factory, d2d_factory, d2d_device, dwrite, dcomp_device) =
-                acquire_shared_backend()?;
-            self.dxgi_device = Some(dxgi_device);
-            self.dxgi_factory = Some(dxgi_factory);
-            self.d2d_factory = Some(d2d_factory);
-            self.d2d_device = Some(d2d_device);
-            self.dwrite = Some(dwrite);
-            self.dcomp_device = Some(dcomp_device);
-            self.backend_acquired = true;
+        if self.dcomp_lease.is_none() {
+            self.dcomp_lease = Some(SharedDCompLease::acquire()?);
         }
 
-        let (Some(dxgi_device), Some(dxgi_factory), Some(d2d_device), Some(dcomp_device)) = (
-            self.dxgi_device.as_ref(),
-            self.dxgi_factory.as_ref(),
-            self.d2d_device.as_ref(),
-            self.dcomp_device.as_ref(),
-        ) else {
+        let Some(lease) = self.dcomp_lease.as_ref() else {
             return Err(ErgonError::Graphics(String::from("Pin GPU 后端缺失")));
         };
+        let dxgi_device = &lease.dxgi_device;
+        let dxgi_factory = &lease.dxgi_factory;
+        let d2d_device = &lease.d2d_device;
+        let dcomp_device = &lease.dcomp_device;
 
         // SAFETY: 创建预乘 Alpha DirectComposition SwapChain、Direct2D DeviceContext、底图与 Visual 树
         unsafe {
@@ -885,7 +721,8 @@ impl PinRenderState {
                 .map_err(|e| ErgonError::Graphics(format!("Pin CreateDeviceContext 失败: {e}")))?;
             d2d_ctx.SetDpi(96.0, 96.0);
 
-            let target_bmp = bind_swap_chain_target(&swap_chain, &d2d_ctx)?;
+            let target_bmp =
+                bind_swap_chain_target(&swap_chain, &d2d_ctx, D2D1_ALPHA_MODE_PREMULTIPLIED)?;
 
             let brush = d2d_ctx
                 .CreateSolidColorBrush(
@@ -976,14 +813,14 @@ impl PinRenderState {
             self.target_bmp = None;
             sc.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
                 .map_err(|e| ErgonError::Graphics(format!("Pin ResizeBuffers 失败: {e}")))?;
-            let next_target = bind_swap_chain_target(sc, ctx)?;
+            let next_target = bind_swap_chain_target(sc, ctx, D2D1_ALPHA_MODE_PREMULTIPLIED)?;
             self.target_bmp = Some(next_target);
             self.swap_size = (w, h);
         }
         Ok(())
     }
 
-    fn release_gpu_resources(&mut self) {
+    fn release_gpu_resources(&mut self, invalidate_backend: bool) {
         if let Some(ctx) = self.d2d_ctx.as_ref() {
             // SAFETY: 释放前解绑当前渲染目标避免 COM 引用残留
             unsafe {
@@ -999,15 +836,10 @@ impl PinRenderState {
         self.dcomp_visual = None;
         self.dcomp_target = None;
         self.swap_chain = None;
-        self.dcomp_device = None;
-        self.dwrite = None;
-        self.d2d_device = None;
-        self.d2d_factory = None;
-        self.dxgi_factory = None;
-        self.dxgi_device = None;
-        if self.backend_acquired {
-            self.backend_acquired = false;
-            release_shared_backend();
+        if let Some(lease) = self.dcomp_lease.take() {
+            if invalidate_backend {
+                lease.invalidate_and_release();
+            }
         }
     }
 
@@ -1039,36 +871,24 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
             base_size,
             viewport_size,
             shadow_insets,
-            d2d_factory,
-            dwrite,
+            dcomp_lease,
             d2d_ctx,
             brush,
             base_bitmap,
             mosaic_bitmap,
             text_formats,
             swap_chain,
-            dcomp_device,
             ..
         } = &mut *r;
 
-        if let (
-            Some(factory),
-            Some(dw),
-            Some(ctx),
-            Some(br),
-            Some(base_bmp),
-            Some(sc),
-            Some(dcomp),
-        ) = (
-            d2d_factory.as_ref(),
-            dwrite.as_ref(),
+        if let (Some(lease), Some(ctx), Some(br), Some(base_bmp), Some(sc)) = (
+            dcomp_lease.as_ref(),
             d2d_ctx.as_ref(),
             brush.as_ref(),
             base_bitmap.as_ref(),
             swap_chain.as_ref(),
-            dcomp_device.as_ref(),
         ) {
-            let factory_base: &ID2D1Factory = factory;
+            let factory_base: &ID2D1Factory = &lease.d2d_factory;
             let rt_base: &ID2D1RenderTarget = ctx;
             // SAFETY: 在预乘 Alpha DirectComposition SwapChain 上绘制单帧并立即提交
             unsafe {
@@ -1081,7 +901,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
                         base_w: base_size.0,
                         base_h: base_size.1,
                         factory: factory_base,
-                        dwrite: dw,
+                        dwrite: &lease.dwrite,
                         rt: rt_base,
                         brush: br,
                         base_bitmap: base_bmp,
@@ -1092,7 +912,7 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
                 }
                 if ctx.EndDraw(None, None).is_err()
                     || sc.Present(0, Default::default()).is_err()
-                    || dcomp.Commit().is_err()
+                    || lease.dcomp_device.Commit().is_err()
                 {
                     need_recreate = true;
                 }
@@ -1105,43 +925,13 @@ fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
         let mut r = inner.render.borrow_mut();
         let delegate = inner.delegate.borrow();
         let (sw_w, sw_h) = r.swap_size;
-        r.release_gpu_resources();
-        invalidate_shared_backend();
+        r.release_gpu_resources(true);
         if r.init_render_resources(hwnd, sw_w, sw_h, &**delegate).is_ok() {
             // SAFETY: 请求重新绘制恢复画面
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
-    }
-}
-
-unsafe fn bind_swap_chain_target(
-    swap_chain: &IDXGISwapChain1,
-    d2d_ctx: &ID2D1DeviceContext,
-) -> ErgonResult<ID2D1Bitmap1> {
-    // SAFETY: 从 SwapChain 0 号后备缓冲创建预乘 Alpha 目标位图并绑定至 DeviceContext
-    unsafe {
-        let surface: IDXGISurface = swap_chain
-            .GetBuffer(0)
-            .map_err(|e| ErgonError::Graphics(format!("Pin SwapChain GetBuffer 失败: {e}")))?;
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            ..Default::default()
-        };
-        let target_bmp = d2d_ctx
-            .CreateBitmapFromDxgiSurface(&surface, Some(&props))
-            .map_err(|e| {
-                ErgonError::Graphics(format!("Pin CreateBitmapFromDxgiSurface 失败: {e}"))
-            })?;
-        d2d_ctx.SetTarget(&target_bmp);
-        Ok(target_bmp)
     }
 }
 
@@ -1192,13 +982,6 @@ pub fn create_pin_window(
             swap_size: (sw_w, sw_h),
             opacity_f32: (f32::from(initial_opacity.clamp(20, 100))) / 100.0,
             needs_present: false,
-            backend_acquired: false,
-            dxgi_device: None,
-            dxgi_factory: None,
-            d2d_factory: None,
-            d2d_device: None,
-            dwrite: None,
-            dcomp_device: None,
             swap_chain: None,
             d2d_ctx: None,
             target_bmp: None,
@@ -1208,6 +991,7 @@ pub fn create_pin_window(
             dcomp_target: None,
             dcomp_visual: None,
             dcomp_effect: None,
+            dcomp_lease: None,
             text_formats: TextFormatCache::new(),
             current_cursor: OverlayCursor::Arrow,
             middle_down_inside: false,
@@ -1310,7 +1094,7 @@ unsafe extern "system" fn pin_wnd_proc(
             let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
-            boxed.render.borrow_mut().release_gpu_resources();
+            boxed.render.borrow_mut().release_gpu_resources(false);
             crate::diagnostics::trim_process_working_set();
             boxed.delegate.borrow_mut().on_destroyed();
         }

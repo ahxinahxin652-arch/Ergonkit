@@ -910,9 +910,10 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 self.ensure_mosaic_preview(rect, s_cur);
             }
 
-            if let Some((_, _, ref mosaic_img)) = self.cached_mosaic_preview {
-                canvas.draw_bgra_patch(mosaic_img, rect);
+            if let Some((_, rev, ref mosaic_img)) = self.cached_mosaic_preview {
+                canvas.draw_cached_bgra_patch(rev, mosaic_img, rect);
             } else {
+                canvas.clear_cached_bgra_patch();
                 canvas.draw_bright_frozen_region(rect);
             }
 
@@ -1357,6 +1358,9 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     fn on_closed(&mut self) {
         self.uia_prober = None;
         self.cached_mosaic_preview = None;
+        self.window_nodes.clear();
+        self.window_nodes.shrink_to_fit();
+        self.latest_uia_chain = None;
         self.frozen.pixels.clear();
         self.frozen.pixels.shrink_to_fit();
         *self.active_slot.borrow_mut() = None;

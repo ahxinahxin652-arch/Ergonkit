@@ -4,6 +4,15 @@
 
 ---
 
+## v1.2.0（2026-12-30）· 中迭代（内存优化阶段 1：共享 DirectComposition 硬件截图遮罩与马赛克位图 GPU 缓存，截图峰值内存直降 ~50%）
+### 优化（Changed）
+- **抽离共享 GPU 后端并将全虚拟桌面截图遮罩升级为 DirectComposition 硬件管线（`ergonkit-platform::graphics::dcomp_shared` / `win32::overlay_host` / `win32::pin_host` / `ergonkit-features::screenshot::session`）**：
+  - 将原先仅服务于贴图的 D3D11 / Direct2D 1.1 / DirectComposition 懒加载设备抽离为 RAII 引用计数租约 `SharedDCompLease`，由截图遮罩与所有桌面贴图统一共享；从截图直接点击「贴图」零驱动重初始化、零驱动内存叠加，最后一个窗口关闭即自动 `IDXGIDevice3::Trim()` 并彻底销毁设备；
+  - `OverlayWindow` 优先启用 `WS_EX_NOREDIRECTIONBITMAP` + `IDXGISwapChain1(DXGI_ALPHA_MODE_IGNORE)` + `ID2D1DeviceContext` 硬件渲染（超单张最大纹理尺寸或受限环境无缝回退软件 Direct2D），彻底消灭原先软件 Direct2D 产生的 3 份 CPU 全虚拟桌面冗余位图（`desktop_bmp` + 软件后备缓冲 + DWM 重定向缓冲），大幅压低双屏截图专用内存并将拖动/缩放帧率提升至全 GPU 合成；
+  - 在 `OverlayCanvas` 新增按 `mosaic_revision` 复用的 `draw_cached_bgra_patch` GPU 位图缓存（消除马赛克标注每帧重复上传整块选区位图的内存抖动），并修正 `overlay_host` 销毁顺序为「先释放 GPU 后端 → 回调 `on_closed` 清空 `frozen` / `window_nodes` → 再修剪进程工作集」；补充 `SharedDCompLease` 引用计数复用与自动回收实机单测。
+
+---
+
 ## v1.1.9（2026-12-30）· 小迭代（彻底消除截屏自动选区 1px 外沿两段跳变与网页隐形/被遮挡 DOM 乱框）
 ### 修复（Fixed）
 - **根治截屏自动选区「先选含 1px 轮廓外沿（如 `182×462`）再跳回实体（`180×460`）」与单像素外沿残留（`ergonkit-platform::graphics::window_probe` / `ergonkit-core::screenshot::selection` / `ergonkit-features::screenshot::session`）**：

@@ -9,6 +9,7 @@ pub mod capture_gdi;
 pub mod clipboard_io;
 pub mod composer;
 pub mod d2d;
+pub mod dcomp_shared;
 pub mod window_probe;
 
 pub use capture_dxgi::{capture_virtual_desktop, CaptureOutcome};
@@ -19,6 +20,7 @@ pub use clipboard_io::{
 };
 pub use composer::{compose_annotated_image, compose_selection_image, draw_annotation_item_on_rt};
 pub use d2d::{Canvas2D, ColorRgba, D2dWindowSurface, FontWeight, TextAlign, TextStyle};
+pub use dcomp_shared::{bind_swap_chain_target, shared_dcomp_active_refs, SharedDCompLease};
 pub use window_probe::{
     current_cursor_position, snapshot_visible_window_bounds, snapshot_visible_window_hierarchy,
     AsyncUiaProber,
