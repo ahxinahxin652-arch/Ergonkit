@@ -6,6 +6,7 @@
 //! @date 2026-12-29
 
 pub mod annotation;
+pub mod compact_image;
 pub mod editor;
 pub mod image_buffer;
 pub mod pin_state;
@@ -30,6 +31,7 @@ pub use annotation::{
     compute_arrow_geometry, AnnotationItem, AnnotationTool, ArrowGeometry, StrokeThickness,
     UndoRedoStack, ANNOTATION_PALETTE,
 };
+pub use compact_image::CompactBgraImage;
 pub use editor::{AnnotationDraft, AnnotationEditor};
 pub use image_buffer::{
     f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb, ScRgbF16ToSrgbLut,

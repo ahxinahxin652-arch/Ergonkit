@@ -4,6 +4,15 @@
 
 ---
 
+## v1.2.1（2026-12-30）· 小迭代（内存优化阶段 2：纯 Rust QOI 无损压缩活跃贴图底图与有界暂存队列）
+### 优化（Changed）
+- **新增零依赖纯 Rust QOI 无损极速图像压缩（`ergonkit-core::screenshot::compact_image` / `ergonkit-features::screenshot::pin_session` / `pin_manager`）**：
+  - 在 `#![forbid(unsafe_code)]` 纯领域层实现完整无损 QOI 编解码 `CompactBgraImage`（支持 `RUN` / `INDEX` / `DIFF` / `LUMA` / `RGB` / `RGBA` 全操作码，桌面 UI 截图可达 `8×–25×` 压缩比，1080p 单帧编解码仅 `~5–10 ms`）；
+  - 活跃桌面贴图在首次将原始 `BgraImage` 上传至 GPU `ID2D1Bitmap` 后，立即于 `on_attached` 释放 `8–15 MB` CPU 原始像素缓冲，浏览/拖拽/10%–500% 缩放期间仅在 CPU 保留 `~0.4–1.2 MB` QOI 压缩流（仅在导出复制/保存、马赛克编辑或设备丢失重建时毫秒级按需解码，退出工具栏即刻释放），单张与多张全屏贴图专用内存均显著降低；
+  - `ClosedPinSnapshot` 直接零重编码复用 `CompactBgraImage`，并引入 **最多 12 条 / 16 MB 压缩预算**的 FIFO 淘汰保护，彻底消除长期开关贴图导致的提交内存无界堆积；补充 QOI 1080p 压缩比与逐像素无损往返、噪点 RGBA 边界及暂存队列 FIFO 淘汰 3 项单测。
+
+---
+
 ## v1.2.0（2026-12-30）· 中迭代（内存优化阶段 1：共享 DirectComposition 硬件截图遮罩与马赛克位图 GPU 缓存，截图峰值内存直降 ~50%）
 ### 优化（Changed）
 - **抽离共享 GPU 后端并将全虚拟桌面截图遮罩升级为 DirectComposition 硬件管线（`ergonkit-platform::graphics::dcomp_shared` / `win32::overlay_host` / `win32::pin_host` / `ergonkit-features::screenshot::session`）**：

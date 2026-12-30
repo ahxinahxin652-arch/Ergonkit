@@ -11,6 +11,7 @@
   - `mod.rs`：`CaptureMode`（`Normal` 普通截图 / `Quick` 快速截图）
   - `selection.rs`：`SelectionModel`（选区拖拽、四角优先 + 四边整边拖拽缩放、`is_resizing` 拖柄联动放大镜标志、`Space` 框选平移、键盘微调 1px、`WindowSnapNode` 严格 Z-Order 遮挡优先吸附、`refine_window_frame_bounds` 1–16px 外沿/阴影收紧与 `is_visually_coherent_subrect` 冻结底图四边梯度视觉一致性校验、多屏边界钳位）
   - `annotation.rs`：`AnnotationTool`、`AnnotationItem`（`Rect` / `Ellipse` / `Arrow` / `Freehand` / `Mosaic` / `StepBadge` / `Text`）与 `UndoRedoStack`
+  - `compact_image.rs`：`CompactBgraImage`（纯 Rust 零依赖 QOI 无损极速编解码，活跃贴图上传 GPU 后立即释放 8–15 MB 原始 CPU 像素仅保留 ~0.4–1.2 MB 压缩流，暂存队列零重编码复用并实施 12 条 / 16 MB 有界 FIFO 淘汰）
   - `editor.rs`：`AnnotationEditor`（截图遮罩与桌面贴图共享的标注状态机、文字输入与单调递增 `mosaic_revision` 缓存版本号）
   - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction`（含 5 语种悬浮提示 `tooltip_key`）与 `ToolbarLayout`（Snipaste 风格紧凑 `30×28 DIP` 图标分组排布、防出屏翻转、零裁切透明悬浮提示带 `tooltip_band_local` 与悬停/点击分离命中测试）
   - `pin_state.rs`：`PinTransformState`（固定 ±10% 步长、10%–500% 范围、左上角绝对锚点即时缩放、多屏含负坐标与异形空洞防出屏自动归位至当前屏工作区左上角、`show_border` 外围阴影轮廓开关、透明度 `20%–100%`）、`compute_pin_viewport`（逻辑贴图与在线多屏交集视口裁剪，将 HWND 与表面严格封顶在屏幕可视面积内）、`compute_pin_shadow_insets`（仅对未遭屏幕裁切的图片外露边扩展 `14/12/14/16px` 阴影留白）与 `ZoomHudState`（700 ms 单次停留唤醒 + 90 ms 淡出后立即 `KillTimer` 归零 CPU）

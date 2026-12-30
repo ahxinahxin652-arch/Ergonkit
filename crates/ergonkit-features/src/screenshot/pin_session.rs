@@ -14,8 +14,8 @@ use ergonkit_core::common::{
 };
 use ergonkit_core::screenshot::{
     compute_pin_shadow_insets, compute_pin_viewport, AnnotationEditor, AnnotationTool, BgraImage,
-    PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode,
-    ZoomHudState,
+    CompactBgraImage, PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction,
+    ToolbarLayout, ToolbarMode, ZoomHudState,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -39,7 +39,12 @@ const VK_Z: u32 = 0x5A;
 
 struct PinSessionState {
     pin_id: u64,
-    base_image: BgraImage,
+    base_width: u32,
+    base_height: u32,
+    /// QOI 无损紧凑压缩底图（活跃浏览态仅保留 ~0.4-1.2 MB 压缩流，不常驻 8-15 MB 原始像素）
+    compact_image: CompactBgraImage,
+    /// 仅在首次 GPU 上传前及工具栏马赛克编辑期间按需驻留的原始像素缓存，用毕立即释放
+    unpacked_raw: Option<BgraImage>,
     transform: PinTransformState,
     /// 最近一次采样的在线显示器拓扑（拖拽起手与缩放时刷新，避免每帧 WM_MOUSEMOVE 系统调用）
     monitors: Vec<MonitorInfo>,
@@ -63,7 +68,7 @@ struct PinSessionState {
 }
 
 impl PinSessionState {
-    fn from_parts(
+    fn from_raw_image(
         pin_id: u64,
         mut image: BgraImage,
         transform: PinTransformState,
@@ -73,6 +78,33 @@ impl PinSessionState {
         locale: Rc<RefCell<LocaleCatalog>>,
     ) -> Self {
         image.origin = PhysicalPoint::new(0, 0);
+        let compact_image = CompactBgraImage::encode(&image);
+        Self::from_parts(
+            pin_id,
+            compact_image,
+            Some(image),
+            transform,
+            editor,
+            mgr,
+            logger,
+            locale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        pin_id: u64,
+        mut compact_image: CompactBgraImage,
+        unpacked_raw: Option<BgraImage>,
+        transform: PinTransformState,
+        editor: AnnotationEditor,
+        mgr: Weak<RefCell<PinWindowManager>>,
+        logger: AsyncLogger,
+        locale: Rc<RefCell<LocaleCatalog>>,
+    ) -> Self {
+        compact_image.origin = PhysicalPoint::new(0, 0);
+        let base_width = compact_image.width;
+        let base_height = compact_image.height;
         let monitors = enumerate_monitors();
         let viewport = transform.viewport_bounds(&monitors);
         let shadow_insets =
@@ -81,7 +113,10 @@ impl PinSessionState {
         let boot_qpc = clock.qpc_now();
         Self {
             pin_id,
-            base_image: image,
+            base_width,
+            base_height,
+            compact_image,
+            unpacked_raw,
             transform,
             monitors,
             viewport,
@@ -102,6 +137,14 @@ impl PinSessionState {
         }
     }
 
+    /// 立即释放已解压的原始像素缓冲，让活跃贴图回落至低内存 QOI 压缩态
+    fn release_unpacked_raw(&mut self) {
+        if let Some(mut raw) = self.unpacked_raw.take() {
+            raw.pixels.clear();
+            raw.pixels.shrink_to_fit();
+        }
+    }
+
     fn now_ms(&self) -> u64 {
         self.clock.elapsed_us(self.boot_qpc, self.clock.qpc_now()) / 1000
     }
@@ -111,15 +154,15 @@ impl PinSessionState {
         let logical = self.transform.bounds();
         let logical_x = client_pt.x + (self.viewport.left - logical.left);
         let logical_y = client_pt.y + (self.viewport.top - logical.top);
-        let ix = ((logical_x as f64) * f64::from(self.base_image.width)
+        let ix = ((logical_x as f64) * f64::from(self.base_width)
             / f64::from(logical.width().max(1)))
         .round() as i32;
-        let iy = ((logical_y as f64) * f64::from(self.base_image.height)
+        let iy = ((logical_y as f64) * f64::from(self.base_height)
             / f64::from(logical.height().max(1)))
         .round() as i32;
         PhysicalPoint::new(
-            ix.clamp(0, self.base_image.width as i32),
-            iy.clamp(0, self.base_image.height as i32),
+            ix.clamp(0, self.base_width as i32),
+            iy.clamp(0, self.base_height as i32),
         )
     }
 
@@ -168,15 +211,33 @@ impl PinSessionState {
         if rev != u64::MAX && self.cached_mosaic.as_ref().is_some_and(|(r, _)| *r == rev) {
             return;
         }
-        self.cached_mosaic = self
-            .editor
-            .build_mosaic_image(&self.base_image, self.base_image.bounds(), 1.0)
-            .map(|img| (rev, img));
+        // 工具栏编辑马赛克期间按需解码并短暂缓存原始像素，退出编辑工具栏时立刻释放
+        if self.toolbar_handle.is_some() {
+            if self.unpacked_raw.is_none() {
+                self.unpacked_raw = self.compact_image.decode().ok();
+            }
+            if let Some(raw) = self.unpacked_raw.as_ref() {
+                self.cached_mosaic = self
+                    .editor
+                    .build_mosaic_image(raw, raw.bounds(), 1.0)
+                    .map(|img| (rev, img));
+            }
+        } else if let Ok(raw) = self.compact_image.decode() {
+            self.cached_mosaic = self
+                .editor
+                .build_mosaic_image(&raw, raw.bounds(), 1.0)
+                .map(|img| (rev, img));
+        }
     }
 
     fn build_export_image(&mut self) -> ErgonResult<BgraImage> {
         self.editor.commit_text_draft(1.0);
-        compose_annotated_image(&self.base_image, self.editor.items())
+        if let Some(raw) = self.unpacked_raw.as_ref() {
+            compose_annotated_image(raw, self.editor.items())
+        } else {
+            let raw = self.compact_image.decode()?;
+            compose_annotated_image(&raw, self.editor.items())
+        }
     }
 
     fn resolve_cursor(&self) -> OverlayCursor {
@@ -198,18 +259,18 @@ impl PinSessionState {
             show_border: self.transform.show_border,
             scale_percent: self.transform.scale_percent(),
             opacity_percent: self.transform.opacity_percent,
-            base_width: self.base_image.width,
-            base_height: self.base_image.height,
+            base_width: self.base_width,
+            base_height: self.base_height,
             current_width: cur_sz.width,
             current_height: cur_sz.height,
             origin: self.transform.origin,
             annotation_count: self.editor.items().len(),
-            base_memory_bytes: self.base_image.pixels.len(),
+            base_memory_bytes: self.compact_image.compressed_bytes(),
         }
     }
 }
 
-/// 创建一张全新贴图窗口会话
+/// 创建一张全新贴图窗口会话（上传 GPU 后自动转为 QOI 紧凑压缩态并释放原始大内存）
 pub fn spawn_pin_session_window(
     pin_id: u64,
     image: BgraImage,
@@ -219,21 +280,23 @@ pub fn spawn_pin_session_window(
     locale: Rc<RefCell<LocaleCatalog>>,
 ) -> ErgonResult<PinWindowHandle> {
     let transform = PinTransformState::new(origin, PhysicalSize::new(image.width, image.height));
-    spawn_pin_session_window_with_state(
+    let state = Rc::new(RefCell::new(PinSessionState::from_raw_image(
         pin_id,
         image,
         transform,
         AnnotationEditor::new(),
         mgr,
         logger,
-        locale,
-    )
+        Rc::clone(&locale),
+    )));
+    let controller = Box::new(PinWindowController { state });
+    create_pin_window(pin_id, locale, controller)
 }
 
-/// 从已关闭暂存快照恢复贴图窗口会话（完整还原位置、倍率、透明度、轮廓开关与历史标注）
+/// 从已关闭暂存快照恢复贴图窗口会话（直接复用 QOI 压缩流零重复编码，完整还原位置、倍率、透明度、轮廓与历史标注）
 pub fn spawn_pin_session_window_with_state(
     pin_id: u64,
-    image: BgraImage,
+    compact_image: CompactBgraImage,
     transform: PinTransformState,
     editor: AnnotationEditor,
     mgr: Weak<RefCell<PinWindowManager>>,
@@ -242,7 +305,8 @@ pub fn spawn_pin_session_window_with_state(
 ) -> ErgonResult<PinWindowHandle> {
     let state = Rc::new(RefCell::new(PinSessionState::from_parts(
         pin_id,
-        image,
+        compact_image,
+        None,
         transform,
         editor,
         mgr,
@@ -331,6 +395,7 @@ impl PinWindowController {
                 s.editor.commit_text_draft(1.0);
                 s.editor.set_active_tool(None);
                 s.toolbar_layout = None;
+                s.release_unpacked_raw();
                 Some((tb, s.pin_id, s.logger.clone()))
             } else {
                 None
@@ -541,7 +606,11 @@ impl PinWindowController {
 impl PinWindowDelegate for PinWindowController {
     fn with_base_image(&self, f: &mut dyn FnMut(&BgraImage)) {
         let s = self.state.borrow();
-        f(&s.base_image);
+        if let Some(raw) = s.unpacked_raw.as_ref() {
+            f(raw);
+        } else if let Ok(decoded) = s.compact_image.decode() {
+            f(&decoded);
+        }
     }
 
     fn initial_geometry(&self) -> (PhysicalRect, PinShadowInsets, u8) {
@@ -550,7 +619,10 @@ impl PinWindowDelegate for PinWindowController {
     }
 
     fn on_attached(&mut self, handle: PinWindowHandle) {
-        self.state.borrow_mut().pin_handle = Some(handle);
+        let mut s = self.state.borrow_mut();
+        s.pin_handle = Some(handle);
+        // GPU 位图已上传完毕，立即释放 8-15 MB 原始 CPU 像素缓冲，仅保留 ~0.4-1.2 MB QOI 压缩流
+        s.release_unpacked_raw();
     }
 
     fn on_paint(&mut self, ctx: &mut PinRenderContext<'_>) {
@@ -966,6 +1038,7 @@ impl PinWindowDelegate for PinWindowController {
                         1u8
                     } else if let Some(tb) = s.toolbar_handle.take() {
                         s.toolbar_layout = None;
+                        s.release_unpacked_raw();
                         drop(s);
                         tb.close();
                         return PinResponse::Repaint;
@@ -1024,17 +1097,10 @@ impl PinWindowDelegate for PinWindowController {
             let tb = s.toolbar_handle.take();
             s.toolbar_layout = None;
             s.cached_mosaic = None;
+            s.release_unpacked_raw();
 
-            let snapshot = if s.stash_on_destroy && !s.base_image.pixels.is_empty() {
-                let img = std::mem::replace(
-                    &mut s.base_image,
-                    BgraImage {
-                        origin: PhysicalPoint::new(0, 0),
-                        width: 0,
-                        height: 0,
-                        pixels: Vec::new(),
-                    },
-                );
+            let snapshot = if s.stash_on_destroy && !s.compact_image.is_empty() {
+                let img = std::mem::replace(&mut s.compact_image, CompactBgraImage::empty());
                 let editor = std::mem::take(&mut s.editor);
                 Some(ClosedPinSnapshot {
                     image: img,
@@ -1042,8 +1108,7 @@ impl PinWindowDelegate for PinWindowController {
                     editor,
                 })
             } else {
-                s.base_image.pixels.clear();
-                s.base_image.pixels.shrink_to_fit();
+                s.compact_image.clear_and_shrink();
                 None
             };
             (s.pin_id, tb, snapshot, s.mgr.upgrade())
@@ -1258,6 +1323,7 @@ impl FloatingToolbarDelegate for PinToolbarController {
                     s.editor.set_active_tool(None);
                     s.toolbar_handle = None;
                     s.toolbar_layout = None;
+                    s.release_unpacked_raw();
                     (s.pin_handle, s.pin_id, s.logger.clone())
                 };
                 if let Some(h) = pin_h {

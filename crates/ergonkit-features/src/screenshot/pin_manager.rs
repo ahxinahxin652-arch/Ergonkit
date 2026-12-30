@@ -12,18 +12,43 @@ use std::rc::Rc;
 use ergonkit_core::common::{
     ErgonResult, LocaleCatalog, LogDomain, LogLevel, MonitorInfo, PhysicalPoint, PhysicalSize,
 };
-use ergonkit_core::screenshot::{AnnotationEditor, BgraImage, PinTransformState};
+use ergonkit_core::screenshot::{
+    AnnotationEditor, BgraImage, CompactBgraImage, PinTransformState,
+};
 use ergonkit_platform::diagnostics::{sample_resource_health, trim_process_working_set, AsyncLogger};
 use ergonkit_platform::graphics::{clipboard_sequence_number, read_image_from_clipboard};
 use ergonkit_platform::win32::PinWindowHandle;
 
 use super::pin_session::{spawn_pin_session_window, spawn_pin_session_window_with_state};
 
-/// 已关闭（暂存可恢复）贴图快照（后续可直接序列化归档至 `data/pins/` 贴图分组）
+/// 已关闭暂存队列最大条数上限（FIFO 淘汰最旧暂存防止长期运行内存无界增长）
+const MAX_STASHED_PINS: usize = 12;
+/// 已关闭暂存队列总压缩字节上限（16 MB QOI 压缩预算 ≈ 20-40 张全屏图）
+const MAX_STASHED_BYTES: usize = 16 * 1024 * 1024;
+
+/// 已关闭（暂存可恢复）贴图快照（存储 QOI 无损紧凑压缩图像，内存占用仅为原始位图 1/10~1/20）
 pub struct ClosedPinSnapshot {
-    pub image: BgraImage,
+    pub image: CompactBgraImage,
     pub transform: PinTransformState,
     pub editor: AnnotationEditor,
+}
+
+fn evict_stash_overflow(
+    stash: &mut Vec<ClosedPinSnapshot>,
+    max_count: usize,
+    max_bytes: usize,
+) -> usize {
+    let mut evicted = 0usize;
+    let mut total_bytes: usize = stash.iter().map(|s| s.image.compressed_bytes()).sum();
+    while stash.len() > 1 && (stash.len() > max_count || total_bytes > max_bytes) {
+        let removed = stash.remove(0);
+        total_bytes = total_bytes.saturating_sub(removed.image.compressed_bytes());
+        evicted += 1;
+    }
+    if evicted > 0 {
+        stash.shrink_to_fit();
+    }
+    evicted
 }
 
 /// 最近一次由本程序截图写入剪贴板的屏幕坐标快照（供紧随其后的快速贴图原位还原）
@@ -252,7 +277,15 @@ impl PinWindowManager {
 
     pub(crate) fn on_pin_closed_to_stash(&mut self, pin_id: u64, snapshot: ClosedPinSnapshot) {
         self.active.remove(&pin_id);
+        let snap_bytes = snapshot.image.compressed_bytes();
         self.closed_stash.push(snapshot);
+        let evicted = evict_stash_overflow(&mut self.closed_stash, MAX_STASHED_PINS, MAX_STASHED_BYTES);
+        let total_stash_kb: usize = self
+            .closed_stash
+            .iter()
+            .map(|s| s.image.compressed_bytes())
+            .sum::<usize>()
+            / 1024;
         let remaining = self.active.len();
         if remaining == 0 {
             trim_process_working_set();
@@ -261,8 +294,9 @@ impl PinWindowManager {
             LogLevel::Info,
             LogDomain::Pin,
             &format!(
-                "pin_closed_to_stash id={pin_id} active={remaining} stashed={}",
-                self.closed_stash.len()
+                "pin_closed_to_stash id={pin_id} active={remaining} stashed={} snap_kb={} stash_total_kb={total_stash_kb} evicted={evicted}",
+                self.closed_stash.len(),
+                snap_bytes / 1024
             ),
         );
     }
@@ -291,5 +325,48 @@ impl PinWindowManager {
                 &format!("pin_destroyed id={pin_id} remaining={remaining}"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn dummy_snapshot(w: u32, h: u32, seed: u8) -> ClosedPinSnapshot {
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i as u32).wrapping_mul(17) as u8).wrapping_add(seed);
+            px[1] = ((i as u32).wrapping_mul(31) as u8).wrapping_add(seed);
+            px[2] = ((i as u32).wrapping_mul(47) as u8).wrapping_add(seed);
+            px[3] = 255;
+        }
+        let img = BgraImage::from_bgra(PhysicalPoint::new(0, 0), w, h, pixels).unwrap();
+        let compact = CompactBgraImage::encode(&img);
+        let transform = PinTransformState::new(PhysicalPoint::new(0, 0), PhysicalSize::new(w, h));
+        ClosedPinSnapshot {
+            image: compact,
+            transform,
+            editor: AnnotationEditor::new(),
+        }
+    }
+
+    #[test]
+    fn stash_evicts_oldest_entries_by_count_and_byte_budget() {
+        let mut stash = vec![
+            dummy_snapshot(32, 32, 1),
+            dummy_snapshot(32, 32, 2),
+            dummy_snapshot(32, 32, 3),
+            dummy_snapshot(32, 32, 4),
+        ];
+        // 按数量上限 2 淘汰最旧 2 条
+        let evicted = evict_stash_overflow(&mut stash, 2, 1024 * 1024);
+        assert_eq!(evicted, 2);
+        assert_eq!(stash.len(), 2);
+
+        // 按字节预算极小时，至少保留最新 1 条以防刚关掉的贴图无法恢复
+        let evicted2 = evict_stash_overflow(&mut stash, 10, 1);
+        assert_eq!(evicted2, 1);
+        assert_eq!(stash.len(), 1);
     }
 }
