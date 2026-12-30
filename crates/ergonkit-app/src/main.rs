@@ -20,7 +20,7 @@ use ergonkit_features::settings::{
     build_shared_state, open_or_activate_settings_window, AppSharedState,
 };
 use ergonkit_platform::diagnostics::{
-    sample_resource_health, trim_process_working_set, AsyncLogger,
+    sample_resource_health, trim_working_set_if_idle, AsyncLogger,
 };
 use ergonkit_platform::hooks::emergency_unhook_all;
 use ergonkit_platform::win32::{
@@ -116,8 +116,8 @@ fn main() {
             // 注入主线程同步控制句柄，供设置页即时验证/重绑全局热键与刷新托盘菜单文案
             shared_for_ready.borrow_mut().host_control = Some(ctx.control_handle());
             bind_configured_hotkeys(ctx, &shared_for_ready);
-            // 启动与托盘/热键注册完毕后修剪初始化冷页，确保静默托盘态 Working Set 远低于 10 MB
-            trim_process_working_set();
+            // 启动与托盘/热键注册完毕后，在无活跃可见窗时修剪初始化冷页，确保静默托盘态 Working Set 远低于 10 MB
+            let _ = trim_working_set_if_idle();
         },
         &mut app_handler,
     ) {

@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::Vector2;
 
 use super::raii::{as_pcwstr, to_wide_null};
-use crate::diagnostics::trim_process_working_set;
+use crate::diagnostics::{trim_working_set_if_idle, VisibleWindowLease};
 use crate::graphics::d2d::{D2dRtCanvas, TextFormatCache};
 use crate::graphics::{
     bind_swap_chain_target, draw_annotation_item_on_rt, Canvas2D, ColorRgba, SharedDCompLease,
@@ -575,6 +575,7 @@ struct OverlayWindowInner {
     text_formats: TextFormatCache,
     current_cursor: OverlayCursor,
     delegate: Box<dyn OverlayWindowDelegate>,
+    window_lease: Option<VisibleWindowLease>,
 }
 
 fn create_dashed_stroke(factory: &ID2D1Factory) -> Option<ID2D1StrokeStyle> {
@@ -815,6 +816,7 @@ pub fn create_screenshot_overlay_window(
         text_formats: TextFormatCache::new(),
         current_cursor: OverlayCursor::Cross,
         delegate,
+        window_lease: Some(VisibleWindowLease::acquire()),
     });
     let inner_ptr = Box::into_raw(inner);
 
@@ -997,13 +999,14 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     if msg == WM_DESTROY {
         // SAFETY: 先解绑指针、彻底释放全屏 GPU/D2D 渲染后端（归零时自动 Trim 并释放共享设备），
-        // 再回调 delegate.on_closed() 释放 frozen 像素缓冲，最后才修剪进程工作集确保大内存彻底归还
+        // 再回调 delegate.on_closed() 释放 frozen 像素缓冲与窗口租约；仅当真正回归托盘静默态时执行单次工作集修剪
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
             boxed.backend = None;
             boxed.delegate.on_closed();
-            trim_process_working_set();
+            boxed.window_lease = None;
+            let _ = trim_working_set_if_idle();
         }
         return LRESULT(0);
     }

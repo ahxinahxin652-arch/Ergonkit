@@ -239,6 +239,7 @@ struct FloatingToolbarInner {
     tracking_leave: bool,
     over_interactive: bool,
     delegate: Box<dyn FloatingToolbarDelegate>,
+    window_lease: Option<crate::diagnostics::VisibleWindowLease>,
 }
 
 impl FloatingToolbarInner {
@@ -417,6 +418,7 @@ pub fn create_floating_toolbar_window(
         tracking_leave: false,
         over_interactive: false,
         delegate,
+        window_lease: Some(crate::diagnostics::VisibleWindowLease::acquire()),
     });
     let inner_ptr = Box::into_raw(inner);
 
@@ -515,6 +517,9 @@ unsafe extern "system" fn toolbar_wnd_proc(
             boxed.d2d_factory = None;
             boxed.wic_factory = None;
             boxed.delegate.on_closed();
+            boxed.window_lease = None;
+            drop(boxed);
+            let _ = crate::diagnostics::trim_working_set_if_idle();
         }
         return LRESULT(0);
     }

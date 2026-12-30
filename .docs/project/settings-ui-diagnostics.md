@@ -18,7 +18,7 @@
 - **日志与诊断采集层（`crates/ergonkit-platform/src/diagnostics/`）**：
   - `async_logger.rs`：`AsyncLogger`（无锁有界 MPSC 环形缓冲 + 独立低优先级 `LogWriterThread` + `5 MB × 5` 自动轮转 + 动态原子 `AtomicU8` 日志级别热切换）
   - `perf_metrics.rs`：`PerfMetricsRegistry`（Hook 延迟对数分桶直方图 `P50/P95/P99`、抓屏耗时、连点漂移统计）
-  - `mem_guard.rs`：`ResourceHealthSampler`（调用 `GetProcessMemoryInfo` / `GetGuiResources` / `GetProcessHandleCount` 采集工作集、私有字节、GDI/USER 对象数与句柄数，检测窗口关闭后是否净增泄露）
+  - `mem_guard.rs`：`sample_resource_health`（调用 `GetProcessMemoryInfo` / `GetGuiResources` / `GetProcessHandleCount` 采集专用工作集、私有字节、GDI/USER 对象数与句柄数）+ `VisibleWindowLease` / `trim_working_set_if_idle`（原子统计存活可见窗口，仅在全部可见窗关闭真正回归托盘静默态时触发单次 `EmptyWorkingSet`，避免误逐出正在使用的设置 UI 热页导致软缺页抖动）
   - `snapshot_exporter.rs`：`DiagnosticsExporter`（输出 `.logs/ergonkit_diagnostics_YYYYMMDD_HHMMSS.txt`）
 
 ## 核心状态流转与跨组件链路

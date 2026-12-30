@@ -4,6 +4,14 @@
 
 ---
 
+## v1.2.3（2026-12-30）· 小迭代（内存优化阶段 4：活跃可见窗原子计数与静默态单次工作集修剪，消除开窗软缺页抖动）
+### 优化（Changed）
+- **统一进程工作集修剪策略并消除重复 `EmptyWorkingSet` 与开窗态热页误逐出（`ergonkit-platform::diagnostics::mem_guard` / `win32::{window_host,overlay_host,pin_host,toolbar_host}` / `ergonkit-features::screenshot::pin_manager` / `ergonkit-app`）**：
+  - 在 `mem_guard` 新增原子 RAII 租约 `VisibleWindowLease`（覆盖设置窗、截图遮罩、桌面贴图及贴图悬浮工具栏 4 类可见窗口）与 `trim_working_set_if_idle()`；
+  - 移除原先关闭最后一张贴图时 `pin_host` 与 `pin_manager` 连续两次重复调用 `EmptyWorkingSet` 的冗余路径；当设置窗或其它贴图仍在打开态时，仅通过 `IDXGIDevice3::Trim()` 与 `Vec::shrink_to_fit()` 真实释放显存与提交内存，不再暴力逐出在用 UI 的热页（消除动鼠标即触发数千次软缺页回升的卡顿），仅当全部可见窗口彻底归零回归托盘静默态时执行单次 `EmptyWorkingSet` 压低常驻工作集至 `~1–1.5 MB`；补充 `VisibleWindowLease` 计数与静默修剪门控单测。
+
+---
+
 ## v1.2.2（2026-12-30）· 小迭代（内存优化阶段 3：多屏分块复用地块 GDI 抓屏与单趟融合 Alpha 写入）
 ### 优化（Changed）
 - **升级 GDI 抓屏为按在线显示器分块复用地块模式并融合单趟 Alpha 写入（`ergonkit-platform::graphics::capture_gdi` / `capture_dxgi` / `ergonkit-core::screenshot::image_buffer`）**：

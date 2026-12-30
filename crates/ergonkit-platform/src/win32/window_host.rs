@@ -554,6 +554,7 @@ struct FluentWindowInner {
     supports_rounded: bool,
     timer_ms: Option<u32>,
     cursor: WindowCursor,
+    window_lease: Option<crate::diagnostics::VisibleWindowLease>,
 }
 
 /// 创建按需原生 Fluent 窗口（支持固定尺寸/置顶、Win11 圆角与暗色标题栏、PerMonitorV2 DPI）
@@ -615,6 +616,7 @@ pub fn create_fluent_window(
         supports_rounded: os_info.supports_rounded_corners(),
         timer_ms: options.timer_ms,
         cursor: WindowCursor::Arrow,
+        window_lease: Some(crate::diagnostics::VisibleWindowLease::acquire()),
     });
     let inner_ptr = Box::into_raw(inner);
 
@@ -762,9 +764,10 @@ unsafe extern "system" fn fluent_wnd_proc(
             let _ = KillTimer(Some(hwnd), FLUENT_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
-            // 先丢弃 GPU 表面确保 IDXGIDevice3::Trim 完成，随后修剪冷工作集页再回调 on_closed 采样
+            // 先释放软件 D2D 表面与窗口租约；仅当进程再无其它活跃可见窗时执行单次静默工作集修剪，随后回调 on_closed 采样
             boxed.surface = None;
-            crate::diagnostics::trim_process_working_set();
+            boxed.window_lease = None;
+            let _ = crate::diagnostics::trim_working_set_if_idle();
             boxed.delegate.on_closed();
         }
         return LRESULT(0);

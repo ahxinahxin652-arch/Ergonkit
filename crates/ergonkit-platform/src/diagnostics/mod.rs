@@ -9,5 +9,8 @@ pub mod mem_guard;
 pub mod snapshot_exporter;
 
 pub use async_logger::{AsyncLogger, LoggerGuard};
-pub use mem_guard::{sample_resource_health, trim_process_working_set};
+pub use mem_guard::{
+    active_visible_windows, sample_resource_health, trim_process_working_set,
+    trim_working_set_if_idle, VisibleWindowLease,
+};
 pub use snapshot_exporter::{export_diagnostics_snapshot, DiagnosticsExportContext};

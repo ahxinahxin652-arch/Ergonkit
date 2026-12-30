@@ -859,6 +859,7 @@ struct PinWindowInner {
     render: RefCell<PinRenderState>,
     delegate: RefCell<Box<dyn PinWindowDelegate>>,
     locale: Rc<RefCell<LocaleCatalog>>,
+    window_lease: RefCell<Option<crate::diagnostics::VisibleWindowLease>>,
 }
 
 fn render_and_present(hwnd: HWND, inner: &PinWindowInner) {
@@ -998,6 +999,7 @@ pub fn create_pin_window(
         }),
         delegate: RefCell::new(delegate),
         locale,
+        window_lease: RefCell::new(Some(crate::diagnostics::VisibleWindowLease::acquire())),
     });
     let inner_ptr = Box::into_raw(inner);
 
@@ -1089,14 +1091,17 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 停止定时器、解绑指针、彻底释放 DirectComposition/D2D/SwapChain 并修剪冷工作集页再通知代理收尾
+        // SAFETY: 停止定时器、解绑指针、彻底释放 GPU 资源与业务快照并归还窗口租约；
+        // 仅当所有可见窗（含设置窗、其它贴图与悬浮工具栏）均关闭归零时触发单次静默工作集修剪，避免误逐出在用 UI 热页
         unsafe {
             let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
             boxed.render.borrow_mut().release_gpu_resources(false);
-            crate::diagnostics::trim_process_working_set();
             boxed.delegate.borrow_mut().on_destroyed();
+            *boxed.window_lease.borrow_mut() = None;
+            drop(boxed);
+            let _ = crate::diagnostics::trim_working_set_if_idle();
         }
         return LRESULT(0);
     }

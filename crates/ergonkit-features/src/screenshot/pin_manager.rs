@@ -15,7 +15,9 @@ use ergonkit_core::common::{
 use ergonkit_core::screenshot::{
     AnnotationEditor, BgraImage, CompactBgraImage, PinTransformState,
 };
-use ergonkit_platform::diagnostics::{sample_resource_health, trim_process_working_set, AsyncLogger};
+use ergonkit_platform::diagnostics::{
+    sample_resource_health, trim_working_set_if_idle, AsyncLogger,
+};
 use ergonkit_platform::graphics::{clipboard_sequence_number, read_image_from_clipboard};
 use ergonkit_platform::win32::PinWindowHandle;
 
@@ -257,7 +259,7 @@ impl PinWindowManager {
             h.close();
         }
         if self.active.is_empty() && cleared_closed > 0 {
-            trim_process_working_set();
+            let _ = trim_working_set_if_idle();
             let health = sample_resource_health();
             self.logger.log(
                 LogLevel::Info,
@@ -287,9 +289,6 @@ impl PinWindowManager {
             .sum::<usize>()
             / 1024;
         let remaining = self.active.len();
-        if remaining == 0 {
-            trim_process_working_set();
-        }
         self.logger.log(
             LogLevel::Info,
             LogDomain::Pin,
@@ -305,7 +304,6 @@ impl PinWindowManager {
         self.active.remove(&pin_id);
         let remaining = self.active.len();
         if remaining == 0 {
-            trim_process_working_set();
             let health = sample_resource_health();
             self.logger.log(
                 LogLevel::Info,
