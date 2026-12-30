@@ -20,5 +20,6 @@ pub use clipboard_io::{
 pub use composer::{compose_annotated_image, compose_selection_image, draw_annotation_item_on_rt};
 pub use d2d::{Canvas2D, ColorRgba, D2dWindowSurface, FontWeight, TextAlign, TextStyle};
 pub use window_probe::{
-    snapshot_visible_window_bounds, snapshot_visible_window_hierarchy, AsyncUiaProber,
+    current_cursor_position, snapshot_visible_window_bounds, snapshot_visible_window_hierarchy,
+    AsyncUiaProber,
 };

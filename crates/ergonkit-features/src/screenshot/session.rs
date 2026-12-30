@@ -14,15 +14,15 @@ use ergonkit_core::common::{
     PhysicalSize, TextKey, STANDARD_DPI,
 };
 use ergonkit_core::screenshot::{
-    compute_magnifier_rect, refine_layered_window_bounds, AnnotationEditor, AnnotationTool,
+    compute_magnifier_rect, refine_window_frame_bounds, AnnotationEditor, AnnotationTool,
     BgraImage, CaptureMode, ResizeHandle, SelectionHit, SelectionModel, SelectionPhase,
     ToolbarAction, WindowSnapNode,
 };
 use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
     capture_virtual_desktop, clipboard_sequence_number, compose_selection_image,
-    prompt_and_save_png, snapshot_visible_window_hierarchy, write_image_to_clipboard,
-    write_text_to_clipboard, ColorRgba, FontWeight, TextAlign, TextStyle,
+    current_cursor_position, prompt_and_save_png, snapshot_visible_window_hierarchy,
+    write_image_to_clipboard, write_text_to_clipboard, ColorRgba, FontWeight, TextAlign, TextStyle,
 };
 use ergonkit_platform::win32::{
     create_screenshot_overlay_window, enumerate_monitors, AsyncUiaProber, KeyModifiers,
@@ -106,25 +106,27 @@ impl ScreenshotCoordinator {
             }
         };
 
-        // 针对自带外围透明阴影的 WS_EX_LAYERED 窗口（如微信/QQ/Electron/Qt），利用已冻结 1:1 底图一次收紧 2..16px 阴影留白
+        // 基于已冻结 1:1 物理底图同步收紧顶层窗口外沿（自绘阴影分层窗扫 16px，普通 DWM 窗扫 3px 补平 1px 外沿/DPI 舍入）
         for node in &mut window_nodes {
-            if node.is_layered_custom_shadow {
-                let refined = refine_layered_window_bounds(&outcome.image, node.frame_rect, 16);
-                if refined != node.frame_rect {
-                    node.frame_rect = refined;
-                    node.children.retain_mut(|c| {
-                        let l = c.left.max(refined.left);
-                        let t = c.top.max(refined.top);
-                        let r = c.right.min(refined.right);
-                        let b = c.bottom.min(refined.bottom);
-                        if r - l >= 12 && b - t >= 12 {
-                            *c = PhysicalRect::new(l, t, r, b);
-                            *c != refined
-                        } else {
-                            false
-                        }
-                    });
-                }
+            let max_trim = if node.is_layered_custom_shadow { 16 } else { 3 };
+            let refined = refine_window_frame_bounds(&outcome.image, node.frame_rect, max_trim);
+            if refined != node.frame_rect {
+                let refined_area = i64::from(refined.width()) * i64::from(refined.height());
+                node.frame_rect = refined;
+                node.children.retain_mut(|c| {
+                    let l = c.left.max(refined.left);
+                    let t = c.top.max(refined.top);
+                    let r = c.right.min(refined.right);
+                    let b = c.bottom.min(refined.bottom);
+                    if r - l >= 12 && b - t >= 12 {
+                        let clipped = PhysicalRect::new(l, t, r, b);
+                        let area = i64::from(clipped.width()) * i64::from(clipped.height());
+                        *c = clipped;
+                        clipped != refined && area * 100 < refined_area * 94
+                    } else {
+                        false
+                    }
+                });
             }
         }
 
@@ -187,7 +189,7 @@ struct ScreenshotOverlayView {
     monitors: Vec<MonitorInfo>,
     window_nodes: Vec<WindowSnapNode>,
     uia_prober: Option<AsyncUiaProber>,
-    latest_uia_rect: Option<(isize, PhysicalRect)>,
+    latest_uia_chain: Option<(isize, Vec<PhysicalRect>)>,
     last_frontmost_hwnd: Option<isize>,
     selection: SelectionModel,
     toolbar: AnnotationToolbar,
@@ -220,18 +222,21 @@ impl ScreenshotOverlayView {
         logger: AsyncLogger,
     ) -> Self {
         let vbounds = frozen.bounds();
-        let init_pt = PhysicalPoint::new(
+        let fallback_pt = PhysicalPoint::new(
             vbounds.left + vbounds.width() / 2,
             vbounds.top + vbounds.height() / 2,
         );
-        Self {
+        let init_pt = current_cursor_position()
+            .filter(|pt| vbounds.contains(*pt))
+            .unwrap_or(fallback_pt);
+        let mut view = Self {
             mode,
             pin_hotkey,
             frozen,
             monitors,
             window_nodes,
             uia_prober: None,
-            latest_uia_rect: None,
+            latest_uia_chain: None,
             last_frontmost_hwnd: None,
             selection: SelectionModel::new(vbounds),
             toolbar: AnnotationToolbar::new(),
@@ -248,7 +253,9 @@ impl ScreenshotOverlayView {
             pin_manager,
             active_slot,
             logger,
-        }
+        };
+        view.refresh_hover_candidates();
+        view
     }
 
     fn monitor_at(&self, pt: PhysicalPoint) -> Option<&MonitorInfo> {
@@ -272,17 +279,23 @@ impl ScreenshotOverlayView {
         if !self.smart_snap || self.selection.phase() != SelectionPhase::HoveringCandidate {
             return;
         }
+        let uia_ref = self
+            .latest_uia_chain
+            .as_ref()
+            .map(|(hwnd, chain)| (*hwnd, chain.as_slice()));
         let front_hwnd = self.selection.update_hover_hierarchy(
             &self.window_nodes,
             self.cursor_virtual,
-            self.latest_uia_rect,
+            uia_ref,
+            Some(&self.frozen),
         );
         if front_hwnd != self.last_frontmost_hwnd {
             if self
-                .latest_uia_rect
-                .is_some_and(|(uia_hwnd, _)| Some(uia_hwnd) != front_hwnd)
+                .latest_uia_chain
+                .as_ref()
+                .is_some_and(|(uia_hwnd, _)| Some(*uia_hwnd) != front_hwnd)
             {
-                self.latest_uia_rect = None;
+                self.latest_uia_chain = None;
             }
             self.last_frontmost_hwnd = front_hwnd;
         }
@@ -856,6 +869,11 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
 
     fn on_attached(&mut self, _hwnd_raw: isize, uia_prober: Option<AsyncUiaProber>) {
         self.uia_prober = uia_prober;
+        if let (Some(prober), Some(target_hwnd)) =
+            (self.uia_prober.as_ref(), self.last_frontmost_hwnd)
+        {
+            prober.request_probe(target_hwnd, self.cursor_virtual);
+        }
     }
 
     fn on_paint(&mut self, canvas: &mut OverlayCanvas<'_>) {
@@ -1323,11 +1341,14 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             return OverlayResponse::None;
         }
         if let Some(prober) = self.uia_prober.as_ref() {
-            let next = prober.latest_rect();
-            if next != self.latest_uia_rect {
-                self.latest_uia_rect = next;
+            let next = prober.latest_candidates();
+            if next != self.latest_uia_chain {
+                let prev_rect = self.selection.active_rect();
+                self.latest_uia_chain = next;
                 self.refresh_hover_candidates();
-                return OverlayResponse::Repaint;
+                if self.selection.active_rect() != prev_rect {
+                    return OverlayResponse::Repaint;
+                }
             }
         }
         OverlayResponse::None

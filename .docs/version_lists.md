@@ -4,6 +4,17 @@
 
 ---
 
+## v1.1.9（2026-12-30）· 小迭代（彻底消除截屏自动选区 1px 外沿两段跳变与网页隐形/被遮挡 DOM 乱框）
+### 修复（Fixed）
+- **根治截屏自动选区「先选含 1px 轮廓外沿（如 `182×462`）再跳回实体（`180×460`）」与单像素外沿残留（`ergonkit-platform::graphics::window_probe` / `ergonkit-core::screenshot::selection` / `ergonkit-features::screenshot::session`）**：
+  - 在首帧同步窗口快扫阶段直接查询 Win11 `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`（Win10 回退客户区 1–2px 对照），于遮罩显示前即精确剥离 DWM 1px 可见外框，并在 `refine_window_frame_bounds` 中放宽支持 `d = 1` 单像素阶跃收紧（普通 DWM 窗扫 `3px`、自绘阴影分层窗扫 `16px`，同时保护贴桌面边缘的最大化窗口零误裁）；
+  - 统一过滤占父窗面积 `≥ 94%` 的近等大根内容包装框，并按系统实时鼠标位置（`current_cursor_position`）于首帧即刻完成初始吸附，彻底消除先外扩后收缩的两阶段跳变。
+- **彻底解决浏览器/现代应用自动选区莫名选中穿切弹窗与表格的不规整矩形问题（`ergonkit-platform::graphics::window_probe` / `ergonkit-core::screenshot::selection`）**：
+  - 将后台 `AsyncUiaProber` 遍历顺序由先到后改为与浏览器/WPF/WinUI 视觉绘制 Z-Order 一致的 **从后往前（`GetLastChildElement` → `GetPreviousSiblingElement`）有界 DFS**，过滤 `CurrentIsOffscreen == true` 的离屏元素，穿透空全屏透明遮罩并优先截断命中前景 Modal 弹窗（如 Element-UI `el-dialog`），不再被底层被遮挡的 `<div>` 抢占；
+  - 在 `ergonkit-core` 新增零 `unsafe` 的图像空间视觉边界一致性校验器 `is_visually_coherent_subrect`：对 UIA 由深到浅候选链与子窗口逐一采样冻结 1:1 底图四边法向梯度（允许 ±1px 缩放抗锯齿容差），要求四边均不得穿切空白且至少 3 边具备强像素边界支持，自动丢弃无视觉边界的隐形 DOM 布局盒子并回退至最深真实可见控件/弹窗或精准窗体；新增 1px 外沿收紧与穿切假框拒绝单测。
+
+---
+
 ## v1.1.8（2026-12-30）· 小迭代（贴图重构为 DirectComposition 零毛玻璃纯外围柔光阴影、截图自动选区 Z-Order 贴边精准升级）
 ### 优化（Changed）
 - **贴图视觉与底层合成管线重构：移除内边框与毛玻璃激活边，改用人因视觉科学纯外围柔光阴影（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：

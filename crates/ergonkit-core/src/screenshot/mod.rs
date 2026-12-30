@@ -42,9 +42,10 @@ pub use pin_state::{
     PIN_SHADOW_TOP_PX, PIN_ZOOM_STEP_PCT,
 };
 pub use selection::{
-    compute_magnifier_rect, compute_toolbar_rect, pick_smallest_containing_rect,
-    pick_z_ordered_snap_rect, refine_layered_window_bounds, ResizeHandle, SelectionHit,
-    SelectionModel, SelectionPhase, WindowSnapNode,
+    compute_magnifier_rect, compute_toolbar_rect, is_visually_coherent_subrect,
+    pick_smallest_containing_rect, pick_z_ordered_snap_rect, refine_layered_window_bounds,
+    refine_window_frame_bounds, ResizeHandle, SelectionHit, SelectionModel, SelectionPhase,
+    WindowSnapNode,
 };
 pub use toolbar_model::{
     ToolbarAction, ToolbarButtonSpec, ToolbarColorSpec, ToolbarLayout, ToolbarMode,

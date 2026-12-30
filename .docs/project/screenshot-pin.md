@@ -9,14 +9,14 @@
 
 - **纯逻辑层（`crates/ergonkit-core/src/screenshot/`）**：
   - `mod.rs`：`CaptureMode`（`Normal` 普通截图 / `Quick` 快速截图）
-  - `selection.rs`：`SelectionModel`（选区拖拽、四角优先 + 四边整边拖拽缩放、`is_resizing` 拖柄联动放大镜标志、`Space` 框选平移、键盘微调 1px、`WindowSnapNode` 严格 Z-Order 遮挡优先吸附与 `refine_layered_window_bounds` 自绘阴影窗边缘收紧算法、多屏边界钳位）
+  - `selection.rs`：`SelectionModel`（选区拖拽、四角优先 + 四边整边拖拽缩放、`is_resizing` 拖柄联动放大镜标志、`Space` 框选平移、键盘微调 1px、`WindowSnapNode` 严格 Z-Order 遮挡优先吸附、`refine_window_frame_bounds` 1–16px 外沿/阴影收紧与 `is_visually_coherent_subrect` 冻结底图四边梯度视觉一致性校验、多屏边界钳位）
   - `annotation.rs`：`AnnotationTool`、`AnnotationItem`（`Rect` / `Ellipse` / `Arrow` / `Freehand` / `Mosaic` / `StepBadge` / `Text`）与 `UndoRedoStack`
   - `editor.rs`：`AnnotationEditor`（截图遮罩与桌面贴图共享的标注状态机、文字输入与单调递增 `mosaic_revision` 缓存版本号）
   - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction`（含 5 语种悬浮提示 `tooltip_key`）与 `ToolbarLayout`（Snipaste 风格紧凑 `30×28 DIP` 图标分组排布、防出屏翻转、零裁切透明悬浮提示带 `tooltip_band_local` 与悬停/点击分离命中测试）
   - `pin_state.rs`：`PinTransformState`（固定 ±10% 步长、10%–500% 范围、左上角绝对锚点即时缩放、多屏含负坐标与异形空洞防出屏自动归位至当前屏工作区左上角、`show_border` 外围阴影轮廓开关、透明度 `20%–100%`）、`compute_pin_viewport`（逻辑贴图与在线多屏交集视口裁剪，将 HWND 与表面严格封顶在屏幕可视面积内）、`compute_pin_shadow_insets`（仅对未遭屏幕裁切的图片外露边扩展 `14/12/14/16px` 阴影留白）与 `ZoomHudState`（700 ms 单次停留唤醒 + 90 ms 淡出后立即 `KillTimer` 归零 CPU）
 - **平台图形与窗口层（`crates/ergonkit-platform/src/graphics/` & `win32/`）**：
   - `capture_dxgi.rs` / `capture_gdi.rs`：`capture_virtual_desktop`（HDR/scRGB 屏优先通过 `IDXGIOutput5::DuplicateOutput1` 声明 `R16G16B16A16_FLOAT` 浮点捕获，结合 `QueryDisplayConfig` / `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` 按每块显示器真实白电平执行 32 KB `ScRgbF16ToSrgbLut` 极速无过曝 sRGB 还原并容忍静止帧短暂超时；常规 SDR 直接走 `CreateDIBSection + BitBlt`）
-  - `window_probe.rs`：`snapshot_visible_window_hierarchy`（沿 `EnumWindows` 严格从前到后 Z-Order 采集顶层窗口、`DWMWA_EXTENDED_FRAME_BOUNDS`、最大化窗口工作区裁剪、`GetWindowRgnBox`、过滤幽灵/阴影辅助窗及 `EnumChildWindows` 子控件树）+ `AsyncUiaProber`（基于 `ElementFromHandle(target_hwnd)` + `ControlViewWalker` 绕开全屏置顶遮罩异步下探现代应用子控件）
+  - `window_probe.rs`：`snapshot_visible_window_hierarchy`（沿 `EnumWindows` 严格从前到后 Z-Order 采集顶层窗口、`DWMWA_EXTENDED_FRAME_BOUNDS` + Win11 `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS` 1px 轮廓剥离、最大化窗口工作区裁剪、`GetWindowRgnBox`、过滤幽灵/阴影辅助窗及 `EnumChildWindows` 子控件树）+ `AsyncUiaProber`（基于 `ElementFromHandle(target_hwnd)` + `ControlViewWalker` 逆序前景绘制序有界 DFS、过滤离屏元素与空透明浮层，输出由深到浅候选链交由冻结底图视觉边界校验）
   - `composer.rs`：`draw_annotation_item_on_rt`、`compose_annotated_image` 与 `compose_selection_image`（WIC + 软件 Direct2D 离屏 1:1 像素合成）
   - `clipboard_io.rs`：`write_image_to_clipboard`（`CF_DIBV5` + `PNG`）、`read_image_from_clipboard`、`clipboard_sequence_number` 与 `prompt_and_save_png`
   - `overlay_host.rs`：`OverlayWindow`（全虚拟桌面 96 DPI 软件 Direct2D 遮罩，零克隆借用上传底图、会话期缓存虚线 `ID2D1StrokeStyle`、`WM_KEYUP` 转发与 `Canvas2D` 偏移适配）
