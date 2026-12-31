@@ -57,8 +57,8 @@ pub const ANNOTATION_PALETTE: [PixelRgb; 6] = [
 /// 连续可调画笔/线条/字号大小挡位（1..=20，物理像素基准）
 ///
 /// @description 取代原 3 档离散粗细，支持工具栏滑块连续拖拽与左右方向键逐级微调：
-///              线条 `1..=20 px`（步长 1px）、文字 `14..=52 px`（步长 2px）、马赛克半径 `10..=48 px`（步长 2px）、
-///              序号气泡半径 `10..=29 px`（步长 1px），默认档位 `4`
+///              线条 `1..=20 px`、文字 `14..=52 px`、马赛克半径 `5..=50 px`、
+///              序号气泡半径 `10..=29 px`，默认档位 `4`
 /// @author Ahxin
 /// @date 2026-12-31
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,9 +121,23 @@ impl StrokeThickness {
         self.0 as f32
     }
 
-    /// 马赛克笔刷半径（`10..=48 px`）
+    /// 马赛克笔刷半径（严格线性覆盖 `5..=50 px`）
     pub const fn mosaic_radius_px(self) -> i32 {
-        8 + (self.0 as i32) * 2
+        let idx = (self.0 - Self::MIN_LEVEL) as i32;
+        let span = (Self::MAX_LEVEL - Self::MIN_LEVEL) as i32;
+        5 + (idx * 45 + span / 2) / span
+    }
+
+    /// 与马赛克笔刷半径匹配的网格像素块边长（确保最小半径 5px 时网格中心绝不漏判）
+    pub const fn mosaic_block_px(self) -> u32 {
+        let b = (self.mosaic_radius_px() * 2) / 3;
+        if b < 4 {
+            4
+        } else if b > 16 {
+            16
+        } else {
+            b as u32
+        }
     }
 
     /// 文字标注字号（`14.0..=52.0 px`，步长 2px，默认 20px）
@@ -134,16 +148,6 @@ impl StrokeThickness {
     /// 序号气泡半径（`10.0..=29.0 px`，默认 13px）
     pub const fn step_badge_radius_px(self) -> f32 {
         9.0 + (self.0 as f32)
-    }
-
-    /// 按当前激活工具返回滑块右侧紧凑数值读数（文字显示字号、马赛克显示半径、其余显示像素宽度）
-    pub const fn display_value(self, tool: AnnotationTool) -> u16 {
-        match tool {
-            AnnotationTool::Text => 12 + (self.0 as u16) * 2,
-            AnnotationTool::Mosaic => 8 + (self.0 as u16) * 2,
-            AnnotationTool::StepBadge => 9 + (self.0 as u16),
-            _ => self.0 as u16,
-        }
     }
 }
 
@@ -373,6 +377,10 @@ mod tests {
         assert_eq!(StrokeThickness::new(1).step(-1).level(), 1);
         assert_eq!(StrokeThickness::new(20).step(1).level(), 20);
         assert_eq!(StrokeThickness::DEFAULT.step(2).level(), 6);
+
+        assert_eq!(StrokeThickness::new(1).mosaic_radius_px(), 5);
+        assert_eq!(StrokeThickness::new(20).mosaic_radius_px(), 50);
+        assert!(StrokeThickness::new(1).mosaic_block_px() <= 5);
 
         for lvl in StrokeThickness::MIN_LEVEL..=StrokeThickness::MAX_LEVEL {
             let th = StrokeThickness::new(lvl);

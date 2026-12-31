@@ -400,7 +400,9 @@ impl AnnotationEditor {
                 AnnotationTool::Mosaic => Some(AnnotationItem::Mosaic {
                     points: points.clone(),
                     brush_radius_px: (self.thickness.mosaic_radius_px() as f32 * s).round() as i32,
-                    block_px: (10.0 * s).round().max(6.0) as u32,
+                    block_px: (self.thickness.mosaic_block_px() as f32 * s)
+                        .round()
+                        .max(4.0) as u32,
                 }),
                 _ => None,
             },

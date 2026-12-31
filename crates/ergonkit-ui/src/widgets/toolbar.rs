@@ -137,21 +137,6 @@ pub fn paint_annotation_toolbar(
             slider.thumb_radius - 0.6 * s,
             ColorRgba::from_rgb_u8(248, 250, 254, 1.0),
         );
-
-        // 紧凑实时数值读数（文字显示字号、马赛克显示半径、画笔/形状显示线宽）
-        let val_label = slider.display_value.to_string();
-        canvas.draw_text(
-            &val_label,
-            slider.value_rect,
-            TextStyle {
-                size_dip: 10.6 * s,
-                weight: FontWeight::SemiBold,
-                align: TextAlign::Center,
-                vcenter: true,
-                wrap: false,
-                color: ColorRgba::from_rgb_u8(216, 224, 236, 0.96),
-            },
-        );
     }
 
     // 6. 6 色圆点调色板
@@ -257,7 +242,7 @@ fn draw_icon_button(
     action: ToolbarAction,
     scale: f32,
     selected: bool,
-    primary: bool,
+    _primary: bool,
     enabled: bool,
     hovered: bool,
 ) {
@@ -276,8 +261,6 @@ fn draw_icon_button(
     } else if hovered {
         let hover_bg = if matches!(action, ToolbarAction::Cancel) {
             ColorRgba::from_rgb_u8(232, 69, 69, 0.28)
-        } else if primary {
-            ColorRgba::from_rgb_u8(52, 199, 89, 0.26)
         } else {
             ColorRgba::from_rgb_u8(255, 255, 255, 0.12)
         };
@@ -288,12 +271,6 @@ fn draw_icon_button(
         ColorRgba::from_rgb_u8(126, 130, 142, 0.45)
     } else if selected {
         ColorRgba::from_rgb_u8(102, 210, 255, 1.0)
-    } else if primary {
-        if hovered {
-            ColorRgba::from_rgb_u8(94, 224, 128, 1.0)
-        } else {
-            ColorRgba::from_rgb_u8(72, 210, 108, 1.0)
-        }
     } else if matches!(action, ToolbarAction::Cancel) && hovered {
         ColorRgba::from_rgb_u8(255, 118, 124, 1.0)
     } else {

@@ -29,18 +29,18 @@ pub const PIN_SHADOW_TOP_PX: i32 = 12;
 /// 贴图外围阴影底部扩散留白（物理像素，轻微下沉强化悬浮层深）
 pub const PIN_SHADOW_BOTTOM_PX: i32 = 16;
 
-/// 方向键点按单步位移（物理像素）
+/// 方向键点按单步位移（物理像素，截图微调与贴图移动统一共享）
 pub const PIN_KEY_TAP_STEP_PX: i32 = 1;
-/// `Shift + 方向键` 点按快移单步位移（物理像素）
+/// `Shift + 方向键` 点按快移单步位移（物理像素，贴图快移共享）
 pub const PIN_KEY_SHIFT_STEP_PX: i32 = 10;
-/// 方向键长按触发连续加速前的防误触死区时长（毫秒，对齐 Snipaste/Windows 习惯）
-pub const PIN_KEY_HOLD_DELAY_MS: u64 = 240;
-/// 方向键长按从起步速度平滑攀升至临界极速的加速时长（毫秒）
-pub const PIN_KEY_RAMP_MS: u64 = 700;
-/// 方向键长按连续移动起步速度（物理像素/秒）
-pub const PIN_KEY_MIN_SPEED_PX_PER_S: f64 = 140.0;
+/// 方向键长按触发连续加速前的防误触死区时长（毫秒，针对精细像素微调适当放宽）
+pub const PIN_KEY_HOLD_DELAY_MS: u64 = 360;
+/// 方向键长按从起步速度平滑攀升至临界极速的加速时长（毫秒，平缓加速度便于精准落点）
+pub const PIN_KEY_RAMP_MS: u64 = 1_100;
+/// 方向键长按连续移动起步速度（物理像素/秒，柔和低速衔接 1px 点按）
+pub const PIN_KEY_MIN_SPEED_PX_PER_S: f64 = 45.0;
 /// 方向键长按连续移动封顶临界速度（物理像素/秒，达峰后匀速保持）
-pub const PIN_KEY_MAX_SPEED_PX_PER_S: f64 = 1_600.0;
+pub const PIN_KEY_MAX_SPEED_PX_PER_S: f64 = 650.0;
 
 /// 方向键状态掩码：左
 pub const PIN_DIR_LEFT: u8 = 1 << 0;
@@ -458,8 +458,8 @@ pub struct PinKeyMoveState {
     held_mask: u8,
     hold_started_us: u64,
     last_tick_us: u64,
-    acc_x: f64,
-    acc_y: f64,
+    acc_x: f32,
+    acc_y: f32,
     last_dir: (i8, i8),
 }
 
@@ -628,15 +628,15 @@ impl PinKeyMoveState {
         } else {
             1.0
         };
-        let dist = speed * (dt_us as f64 / 1_000_000.0) * diag_scale;
+        let dist = (speed * (dt_us as f64 / 1_000_000.0) * diag_scale) as f32;
 
-        self.acc_x += f64::from(dir_x) * dist;
-        self.acc_y += f64::from(dir_y) * dist;
+        self.acc_x += f32::from(dir_x) * dist;
+        self.acc_y += f32::from(dir_y) * dist;
 
         let step_x = self.acc_x.trunc() as i32;
         let step_y = self.acc_y.trunc() as i32;
-        self.acc_x -= f64::from(step_x);
-        self.acc_y -= f64::from(step_y);
+        self.acc_x -= step_x as f32;
+        self.acc_y -= step_y as f32;
         (step_x, step_y)
     }
 
@@ -1150,26 +1150,26 @@ mod tests {
         assert_eq!(st.on_key_down(PinMoveDirection::Right, true, false, 33_000), (0, 0));
         assert_eq!(st.suggested_timer_ms(0, 8), Some(PIN_KEY_HOLD_DELAY_MS as u32));
 
-        // 2. 死区（< 240ms）内不产生连续位移
-        assert_eq!(st.tick(120_000), (0, 0));
-        assert_eq!(st.tick(239_000), (0, 0));
+        // 2. 死区（< 360ms）内不产生连续位移
+        assert_eq!(st.tick(180_000), (0, 0));
+        assert_eq!(st.tick(359_000), (0, 0));
 
-        // 3. 超过 240ms 进入加速阶段：起步温和，中段提速，达峰（240+700=940ms）后保持临界极速匀速
-        assert_eq!(st.tick(240_000), (0, 0));
+        // 3. 超过 360ms 进入平缓加速阶段：起步极其克制，达峰（360+1100=1460ms）后保持 650 px/s 临界极速匀速
+        assert_eq!(st.tick(360_000), (0, 0));
         let mut early_sum = 0;
-        let mut t = 240_000u64;
+        let mut t = 360_000u64;
         for _ in 0..10 {
             t += 16_000;
             early_sum += st.tick(t).0;
         }
-        // 前 160ms 起步阶段总位移应温和且 > 0
-        assert!((20..=55).contains(&early_sum), "early_sum={early_sum}");
+        // 前 160ms 起步阶段总位移应极其柔和（约 7–9px）
+        assert!((5..=14).contains(&early_sum), "early_sum={early_sum}");
 
-        // 推进到 1100ms（已达 1600 px/s 极速平台期），再跑 10 个 16ms 帧应精确恒定约 256px
-        let _ = st.tick(1_050_000);
-        let _ = st.tick(1_100_000);
+        // 推进到 1600ms（已达 650 px/s 极速平台期），再跑 10 个 16ms 帧应精确恒定约 104px
+        let _ = st.tick(1_550_000);
+        let _ = st.tick(1_600_000);
         let mut cruise_a = 0;
-        let mut ct = 1_100_000u64;
+        let mut ct = 1_600_000u64;
         for _ in 0..10 {
             ct += 16_000;
             cruise_a += st.tick(ct).0;
@@ -1180,10 +1180,10 @@ mod tests {
             cruise_b += st.tick(ct).0;
         }
         assert!(
-            (254..=258).contains(&cruise_a) && (254..=258).contains(&cruise_b),
+            (102..=106).contains(&cruise_a) && (102..=106).contains(&cruise_b),
             "cruise_a={cruise_a}, cruise_b={cruise_b}"
         );
-        assert!(cruise_a > early_sum * 4);
+        assert!(cruise_a > early_sum * 5);
 
         // 4. 松键立即停止且定时器归零
         assert!(!st.on_key_up(PinMoveDirection::Right, ct + 10_000));

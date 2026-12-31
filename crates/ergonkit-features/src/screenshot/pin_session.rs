@@ -14,9 +14,8 @@ use ergonkit_core::common::{
 };
 use ergonkit_core::screenshot::{
     clamp_pin_move_to_monitors, compute_pin_canvas_insets, compute_pin_viewport, AnnotationEditor,
-    AnnotationTool, BgraImage, CompactBgraImage, PinKeyMoveState, PinMoveDirection,
-    PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode,
-    ZoomHudState,
+    AnnotationTool, BgraImage, CompactBgraImage, PinShadowInsets, PinTransformState,
+    PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode, ZoomHudState,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -29,28 +28,15 @@ use ergonkit_platform::win32::{
 use ergonkit_ui::widgets::paint_annotation_toolbar;
 
 use super::pin_manager::{ClosedPinSnapshot, PinWindowManager};
+use super::{vk_to_move_direction, KeyMoveDriver, VK_LEFT, VK_RIGHT};
 
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
-const VK_LEFT: u32 = 0x25;
-const VK_UP: u32 = 0x26;
-const VK_RIGHT: u32 = 0x27;
-const VK_DOWN: u32 = 0x28;
 const VK_C: u32 = 0x43;
 const VK_S: u32 = 0x53;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
-
-fn vk_to_move_direction(vk: u32) -> Option<PinMoveDirection> {
-    match vk {
-        VK_LEFT => Some(PinMoveDirection::Left),
-        VK_RIGHT => Some(PinMoveDirection::Right),
-        VK_UP => Some(PinMoveDirection::Up),
-        VK_DOWN => Some(PinMoveDirection::Down),
-        _ => None,
-    }
-}
 
 struct PinSessionState {
     pin_id: u64,
@@ -68,8 +54,7 @@ struct PinSessionState {
     /// 当前 DirectComposition 固定外围画布留白边距（方案 A：仅随外露边变化，与轮廓开关解耦根治切换闪动）
     shadow_insets: PinShadowInsets,
     zoom_hud: ZoomHudState,
-    key_move: PinKeyMoveState,
-    key_move_frame_ms: u32,
+    key_move: KeyMoveDriver,
     clock: SystemClock,
     boot_qpc: i64,
     editor: AnnotationEditor,
@@ -138,8 +123,7 @@ impl PinSessionState {
             viewport,
             shadow_insets,
             zoom_hud: ZoomHudState::new(),
-            key_move: PinKeyMoveState::new(),
-            key_move_frame_ms: 16,
+            key_move: KeyMoveDriver::new(),
             clock,
             boot_qpc,
             editor,
@@ -867,9 +851,7 @@ impl PinWindowDelegate for PinWindowController {
                 s.key_move.reset();
                 (0, 0, None, s.pin_handle)
             } else {
-                s.key_move.sync_held_mask(live_arrow_mask, now_us);
-                let (dx, dy) = s.key_move.tick(now_us);
-                let next_timer = s.key_move.suggested_timer_ms(now_us, s.key_move_frame_ms);
+                let ((dx, dy), next_timer) = s.key_move.on_timer(live_arrow_mask, now_us);
                 (dx, dy, next_timer, s.pin_handle)
             }
         };
@@ -1286,12 +1268,12 @@ impl PinWindowDelegate for PinWindowController {
                     if !s.key_move.is_active() {
                         s.monitors = enumerate_monitors();
                         if let Some(h) = s.pin_handle {
-                            s.key_move_frame_ms = h.recommended_key_move_frame_ms();
+                            s.key_move.set_frame_ms(h.recommended_key_move_frame_ms());
                         }
                     }
                     let now_us = s.now_us();
-                    let (dx, dy) = s.key_move.on_key_down(dir, is_repeat, mods.shift, now_us);
-                    let next_timer = s.key_move.suggested_timer_ms(now_us, s.key_move_frame_ms);
+                    let ((dx, dy), next_timer) =
+                        s.key_move.on_key_down(dir, is_repeat, mods.shift, now_us);
                     (dx, dy, next_timer, s.pin_handle)
                 };
                 if dx != 0 || dy != 0 {
@@ -1369,8 +1351,7 @@ impl PinWindowDelegate for PinWindowController {
             let (next_timer, pin_opt) = {
                 let mut s = self.state.borrow_mut();
                 let now_us = s.now_us();
-                s.key_move.on_key_up(dir, now_us);
-                let next_timer = s.key_move.suggested_timer_ms(now_us, s.key_move_frame_ms);
+                let next_timer = s.key_move.on_key_up(dir, now_us);
                 (next_timer, s.pin_handle)
             };
             if let Some(h) = pin_opt {

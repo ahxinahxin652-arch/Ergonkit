@@ -4,6 +4,18 @@
 
 ---
 
+## v1.2.9（2026-12-31）· 小迭代（截屏与贴图方向键精细手感调优与公共驱动器去重、极简无数字滑块、马赛克 5–50 范围与统一白色确认图标）
+### 优化（Changed）
+- **调优截屏与贴图共享的方向键精细移动曲线并抽离统一驱动器（`ergonkit-core::screenshot::pin_state` / `ergonkit-features::screenshot::{mod,session,pin_session}`）**：
+  - 将共享动力学参数调整为面向像素微调的克制手感：长按防误触死区由 `240 ms` 增大至 `360 ms`，加速坡道由 `700 ms` 拉长至 `1100 ms`，起步速度由 `140 px/s` 降至 `45 px/s`，临界极速由 `1600 px/s` 降至 `650 px/s`；
+  - 将 `PinKeyMoveState` 亚像素累加器由 `f64` 精简为 `f32`（单实例缩减 8 字节），并在 `ergonkit-features::screenshot` 抽离单一共享的 `KeyMoveDriver`（`u8` 帧间隔）与 `vk_to_move_direction`，消除 `session.rs` 与 `pin_session.rs` 之间的重复按键常量、映射与定时编排代码。
+- **精简工具栏大小滑块、调整马赛克半径范围为 `5–50 px` 并统一确认对勾为白色（`ergonkit-core::screenshot::{annotation,editor,toolbar_model}` / `ergonkit-ui::widgets::toolbar`）**：
+  - 移除滑块右侧数字读数并收窄子栏宽度（`308 → 278 DIP`），减少工具栏分层位图内存占用与单次 `DrawText` 渲染开销；
+  - 将 20 档马赛克半径精确映射为 `5..=50 px`，配套新增自适应 `mosaic_block_px`（`4..=16 px`）确保 `5 px` 最小半径点选涂抹绝不漏判网格块；
+  - 将工具栏确认对勾（`✓`）由绿色调整为与其余图标一致的纯净白色及中性悬停态，视觉更加克制统一。
+
+---
+
 ## v1.2.8（2026-12-31）· 小迭代（工具栏连续大小滑块与左右键微调、标注文字切换纯净微软雅黑缓存绘制、截屏全阶段方向键微调与 1:1 正方形像素放大镜）
 ### 新增（Added）
 - **工具栏 3 档离散粗细重构为 20 档连续大小滑块，支持拖拽与左右方向键微调（`ergonkit-core::screenshot::{annotation,editor,toolbar_model}` / `ergonkit-ui::widgets::toolbar` / `ergonkit-features::screenshot::{toolbar,session,pin_session}`）**：

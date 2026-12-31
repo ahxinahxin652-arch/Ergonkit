@@ -79,7 +79,7 @@ pub struct ToolbarButtonSpec {
 
 /// 工具栏连续大小滑块几何与状态描述（局部 96-DPI 像素空间）
 ///
-/// @description 支持鼠标点击/拖拽连续滑动及左右方向键微调，并附带实时比例预览圆点与数值读数
+/// @description 支持鼠标点击/拖拽连续滑动及左右方向键微调，并附带实时比例预览圆点（极简无数字读数）
 /// @author Ahxin
 /// @date 2026-12-31
 #[derive(Debug, Clone, Copy)]
@@ -91,9 +91,7 @@ pub struct ToolbarSizeSliderSpec {
     pub preview_dot_center: DipPoint,
     pub preview_dot_radius: f32,
     pub preview_color: PixelRgb,
-    pub value_rect: DipRect,
     pub thickness: StrokeThickness,
-    pub display_value: u16,
 }
 
 impl ToolbarSizeSliderSpec {
@@ -224,7 +222,7 @@ impl ToolbarLayout {
 
         let anchor_gap = px(8.0);
         let sub_h = px(32.0);
-        let sub_w = px(308.0);
+        let sub_w = px(278.0);
         let sub_gap = px(4.0);
         let tip_h = px(24.0);
         let tip_gap = px(4.0);
@@ -428,8 +426,8 @@ impl ToolbarLayout {
             cur_x += btn_w;
         }
 
-        // 4. 连续大小滑块 + 6 色调色子栏
-        if let (Some(sv), Some(tool)) = (sub_virtual, active_tool) {
+        // 4. 连续大小滑块（极简无数字读数）+ 6 色调色子栏
+        if let (Some(sv), Some(_tool)) = (sub_virtual, active_tool) {
             let cy = sv.top + sub_h / 2;
             let hit_r = px(11.0);
             let local_cy = (cy - bounds_virtual.top) as f32;
@@ -461,16 +459,6 @@ impl ToolbarLayout {
                 (sv.bottom - px(2.0) - bounds_virtual.top) as f32,
             );
 
-            // 紧凑实时数值读数（26 DIP 宽）
-            let val_left = track_right + px(6.0);
-            let val_right = val_left + px(24.0);
-            let value_rect = DipRect::new(
-                (val_left - bounds_virtual.left) as f32,
-                (sv.top - bounds_virtual.top) as f32,
-                (val_right - bounds_virtual.left) as f32,
-                (sv.bottom - bounds_virtual.top) as f32,
-            );
-
             size_slider = Some(ToolbarSizeSliderSpec {
                 hit_rect: slider_hit_rect,
                 track_rect,
@@ -479,12 +467,10 @@ impl ToolbarLayout {
                 preview_dot_center: DipPoint::new((dot_cx - bounds_virtual.left) as f32, local_cy),
                 preview_dot_radius: dot_r,
                 preview_color,
-                value_rect,
                 thickness,
-                display_value: thickness.display_value(tool),
             });
 
-            let sub_sep_x = val_right + px(4.0);
+            let sub_sep_x = track_right + px(10.0);
             separators.push(ToolbarSeparator {
                 x: (sub_sep_x - bounds_virtual.left) as f32,
                 y0: (sv.top + px(7.0) - bounds_virtual.top) as f32,

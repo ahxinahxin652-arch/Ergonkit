@@ -15,8 +15,8 @@ use ergonkit_core::common::{
 };
 use ergonkit_core::screenshot::{
     clamp_pin_move_to_monitors, compute_magnifier_rect, refine_window_frame_bounds,
-    AnnotationEditor, AnnotationTool, BgraImage, CaptureMode, PinKeyMoveState, PinMoveDirection,
-    ResizeHandle, SelectionHit, SelectionModel, SelectionPhase, ToolbarAction, WindowSnapNode,
+    AnnotationEditor, AnnotationTool, BgraImage, CaptureMode, ResizeHandle, SelectionHit,
+    SelectionModel, SelectionPhase, ToolbarAction, WindowSnapNode,
 };
 use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
@@ -34,30 +34,17 @@ use ergonkit_ui::widgets::pixel_to_rgba;
 
 use super::pin_manager::PinWindowManager;
 use super::toolbar::AnnotationToolbar;
+use super::{vk_to_move_direction, KeyMoveDriver, VK_LEFT, VK_RIGHT};
 
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
 const VK_SHIFT: u32 = 0x10;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_SPACE: u32 = 0x20;
-const VK_LEFT: u32 = 0x25;
-const VK_UP: u32 = 0x26;
-const VK_RIGHT: u32 = 0x27;
-const VK_DOWN: u32 = 0x28;
 const VK_C: u32 = 0x43;
 const VK_S: u32 = 0x53;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
-
-fn vk_to_move_direction(vk: u32) -> Option<PinMoveDirection> {
-    match vk {
-        VK_LEFT => Some(PinMoveDirection::Left),
-        VK_RIGHT => Some(PinMoveDirection::Right),
-        VK_UP => Some(PinMoveDirection::Up),
-        VK_DOWN => Some(PinMoveDirection::Down),
-        _ => None,
-    }
-}
 
 /// 极速截图会话总协调器（单例防重入）
 ///
@@ -224,8 +211,7 @@ struct ScreenshotOverlayView {
     show_locked_hint: bool,
     clock: SystemClock,
     boot_qpc: i64,
-    key_move: PinKeyMoveState,
-    key_move_frame_ms: u32,
+    key_move: KeyMoveDriver,
     key_move_shift_resize: bool,
     cached_mosaic_preview: Option<(PhysicalRect, u64, BgraImage)>,
     pending_export: Option<PendingOverlayExport>,
@@ -279,8 +265,7 @@ impl ScreenshotOverlayView {
             show_locked_hint: true,
             clock,
             boot_qpc,
-            key_move: PinKeyMoveState::new(),
-            key_move_frame_ms: 16,
+            key_move: KeyMoveDriver::new(),
             key_move_shift_resize: false,
             cached_mosaic_preview: None,
             pending_export: None,
@@ -1464,19 +1449,17 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 }
                 if !self.key_move.is_active() {
                     if let Some(h) = self.overlay_handle() {
-                        self.key_move_frame_ms = h.recommended_key_move_frame_ms();
+                        self.key_move.set_frame_ms(h.recommended_key_move_frame_ms());
                     }
                 }
                 self.key_move_shift_resize = locked_idle && mods.shift;
                 let now_us = self.now_us();
-                let (dx, dy) = self.key_move.on_key_down(dir, is_repeat, false, now_us);
+                let ((dx, dy), next_timer) =
+                    self.key_move.on_key_down(dir, is_repeat, false, now_us);
                 let (changed, bx, by) = self.apply_overlay_key_delta(dx, dy);
                 if bx || by {
                     self.key_move.clear_blocked_axis(bx, by);
                 }
-                let next_timer = self
-                    .key_move
-                    .suggested_timer_ms(now_us, self.key_move_frame_ms);
                 if let Some(h) = self.overlay_handle() {
                     h.set_key_move_timer(next_timer);
                 }
@@ -1565,10 +1548,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         }
         if let Some(dir) = vk_to_move_direction(vk) {
             let now_us = self.now_us();
-            self.key_move.on_key_up(dir, now_us);
-            let next_timer = self
-                .key_move
-                .suggested_timer_ms(now_us, self.key_move_frame_ms);
+            let next_timer = self.key_move.on_key_up(dir, now_us);
             if let Some(h) = self.overlay_handle() {
                 h.set_key_move_timer(next_timer);
             }
@@ -1582,15 +1562,11 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
             return OverlayResponse::None;
         }
         let now_us = self.now_us();
-        self.key_move.sync_held_mask(live_arrow_mask, now_us);
-        let (dx, dy) = self.key_move.tick(now_us);
+        let ((dx, dy), next_timer) = self.key_move.on_timer(live_arrow_mask, now_us);
         let (changed, bx, by) = self.apply_overlay_key_delta(dx, dy);
         if bx || by {
             self.key_move.clear_blocked_axis(bx, by);
         }
-        let next_timer = self
-            .key_move
-            .suggested_timer_ms(now_us, self.key_move_frame_ms);
         if let Some(h) = self.overlay_handle() {
             h.set_key_move_timer(next_timer);
         }
