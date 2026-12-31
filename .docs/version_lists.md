@@ -4,6 +4,20 @@
 
 ---
 
+## v1.2.7（2026-12-31）· 小迭代（新增贴图方向键精准微调/长按平滑加速与多屏边缘禁移，方案 A 彻底根治轮廓切换偶发闪动）
+### 新增（Added）
+- **贴图方向键精准移动与多显示屏边缘禁移（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 在 `ergonkit-core` 新增纯逻辑状态机 `PinKeyMoveState`（点按即时移动 `1 px`，`Shift + 方向键` 即时步进 `10 px`；屏蔽操作系统 30 Hz 低刷按键重复，按住超过 `240 ms` 防误触死区后沿二次曲线平滑加速 `140 → 1600 px/s`，`700 ms` 达峰后恒速巡航；内置亚像素浮点累加器、8 方向标量归一化、反向急转重置加速与实时物理按键掩码自愈防卡键）；
+  - 新增多屏几何钳位 `clamp_pin_move_to_monitors`：基于多显示器互不相交矩形并集面积充要条件，天然支持负坐标副屏与跨屏接缝无缝滑动，精准拦截异形 L 型多屏空洞，X/Y 分轴独立推进 + 整数二分实现高速撞边 `0 px` 严丝合缝贴边与斜向贴墙滑行，同时兼容鼠标预拖出屏外回拉与 500% 超屏贴图画幅平移；
+  - `pin_host` 补齐 `WM_KEYUP`、`WM_KILLFOCUS` 与按屏幕刷新率自适应（60 Hz → `16 ms` / ≥120 Hz → `8 ms`）的短生命周期步进定时器（死区仅单次唤醒、松键/失焦/拖拽/弹菜单立即 `KillTimer` 归零 CPU），复用 `set_position_batched` / `DeferWindowPos` 零 GPU 重绘通道同步跟移浮动工具栏；补充动力学加速与多屏异形空洞/超屏钳位单测。
+
+### 修复（Fixed）
+- **采用方案 A（固定外围阴影画布 + 有序 `SetWindowRgn`）彻底根治关闭/开启贴图轮廓时的偶发 1 帧位移/拉伸闪动（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：
+  - 新增 `compute_pin_canvas_insets` 将窗口与 SwapChain 外围留白与「轮廓开关」解耦：切换轮廓时零 `SetWindowPos`、零 `IDXGISwapChain1::ResizeBuffers`、图片在窗口与屏幕坐标中 `0 px` 移动，彻底消除此前因 `WM_COMMAND` 持有 `RefCell` 导致同步渲染被跳过及 Win32 窗口管线与 DirectComposition 管线跨 VSync 异步竞争引发的 14×12 px 单帧跳动与拉伸闪烁；
+  - 新增 `PinResponse::SyncBorder` 在释放代理借用后按严格相反顺序执行：关闭轮廓先单帧清空阴影并 `Commit` 再 `SetWindowRgn` 裁剪至精确图片区（外围 14px 透明边距 100% 跨进程点击穿透，并在缩放/恢复态自动同步裁剪区），开启轮廓先解除 `SetWindowRgn` 再单帧绘制柔光阴影并 `Commit`，全程零视觉跳变且严格守护 `HRGN` 防 GDI 句柄泄露。
+
+---
+
 ## v1.2.6（2026-12-30）· 小迭代（消灭 GPU 销毁 3–5 秒阶梯回落与开 UI 稳态死冷页滞留：严格逆序 GPU 冲洗、堆压缩与热页保活回收）
 ### 修复（Fixed）
 - **修复 `SharedDCompLease` Rust 字段 `Drop` 顺序陷阱与 D3D11/DComp 销毁未冲洗问题，消灭「45→20 MB / 22→15 MB」数秒延迟阶梯（`ergonkit-platform::graphics::dcomp_shared` / `win32::{overlay_host,pin_host}`）**：

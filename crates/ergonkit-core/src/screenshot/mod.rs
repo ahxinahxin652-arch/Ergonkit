@@ -37,11 +37,14 @@ pub use image_buffer::{
     f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb, ScRgbF16ToSrgbLut,
 };
 pub use pin_state::{
-    compute_pin_shadow_insets, compute_pin_viewport, HudTickOutput, PinShadowInsets,
-    PinTransformState, PinZoomOutcome, ZoomHudState, PIN_HUD_FADE_MS, PIN_HUD_HOLD_MS,
-    PIN_HW_MAX_EDGE_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT, PIN_MIN_OPACITY_PCT,
-    PIN_MIN_SCALE_PCT, PIN_MIN_VISIBLE_PX, PIN_SHADOW_BOTTOM_PX, PIN_SHADOW_SIDE_PX,
-    PIN_SHADOW_TOP_PX, PIN_ZOOM_STEP_PCT,
+    clamp_pin_move_to_monitors, compute_pin_canvas_insets, compute_pin_shadow_insets,
+    compute_pin_viewport, HudTickOutput, PinKeyMoveState, PinMoveDirection, PinShadowInsets,
+    PinTransformState, PinZoomOutcome, ZoomHudState, PIN_DIR_DOWN, PIN_DIR_LEFT, PIN_DIR_RIGHT,
+    PIN_DIR_UP, PIN_HUD_FADE_MS, PIN_HUD_HOLD_MS, PIN_HW_MAX_EDGE_PX, PIN_KEY_HOLD_DELAY_MS,
+    PIN_KEY_MAX_SPEED_PX_PER_S, PIN_KEY_MIN_SPEED_PX_PER_S, PIN_KEY_RAMP_MS,
+    PIN_KEY_SHIFT_STEP_PX, PIN_KEY_TAP_STEP_PX, PIN_MAX_OPACITY_PCT, PIN_MAX_SCALE_PCT,
+    PIN_MIN_OPACITY_PCT, PIN_MIN_SCALE_PCT, PIN_MIN_VISIBLE_PX, PIN_SHADOW_BOTTOM_PX,
+    PIN_SHADOW_SIDE_PX, PIN_SHADOW_TOP_PX, PIN_ZOOM_STEP_PCT,
 };
 pub use selection::{
     compute_magnifier_rect, compute_toolbar_rect, is_visually_coherent_subrect,

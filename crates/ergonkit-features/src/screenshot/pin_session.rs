@@ -13,9 +13,10 @@ use ergonkit_core::common::{
     PhysicalRect, PhysicalSize,
 };
 use ergonkit_core::screenshot::{
-    compute_pin_shadow_insets, compute_pin_viewport, AnnotationEditor, AnnotationTool, BgraImage,
-    CompactBgraImage, PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction,
-    ToolbarLayout, ToolbarMode, ZoomHudState,
+    clamp_pin_move_to_monitors, compute_pin_canvas_insets, compute_pin_viewport, AnnotationEditor,
+    AnnotationTool, BgraImage, CompactBgraImage, PinKeyMoveState, PinMoveDirection,
+    PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode,
+    ZoomHudState,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
 use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
@@ -32,10 +33,24 @@ use super::pin_manager::{ClosedPinSnapshot, PinWindowManager};
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
 const VK_C: u32 = 0x43;
 const VK_S: u32 = 0x53;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
+
+fn vk_to_move_direction(vk: u32) -> Option<PinMoveDirection> {
+    match vk {
+        VK_LEFT => Some(PinMoveDirection::Left),
+        VK_RIGHT => Some(PinMoveDirection::Right),
+        VK_UP => Some(PinMoveDirection::Up),
+        VK_DOWN => Some(PinMoveDirection::Down),
+        _ => None,
+    }
+}
 
 struct PinSessionState {
     pin_id: u64,
@@ -50,9 +65,11 @@ struct PinSessionState {
     monitors: Vec<MonitorInfo>,
     /// 与多屏交集裁剪后的当前可视视口窗口矩形（图片真实显示区域，严格封顶屏幕面积）
     viewport: PhysicalRect,
-    /// 当前 DirectComposition 外围阴影扩展边距（仅对未遭屏幕裁切的图片外露边生效）
+    /// 当前 DirectComposition 固定外围画布留白边距（方案 A：仅随外露边变化，与轮廓开关解耦根治切换闪动）
     shadow_insets: PinShadowInsets,
     zoom_hud: ZoomHudState,
+    key_move: PinKeyMoveState,
+    key_move_frame_ms: u32,
     clock: SystemClock,
     boot_qpc: i64,
     editor: AnnotationEditor,
@@ -107,8 +124,7 @@ impl PinSessionState {
         let base_height = compact_image.height;
         let monitors = enumerate_monitors();
         let viewport = transform.viewport_bounds(&monitors);
-        let shadow_insets =
-            compute_pin_shadow_insets(transform.bounds(), viewport, transform.show_border);
+        let shadow_insets = compute_pin_canvas_insets(transform.bounds(), viewport);
         let clock = SystemClock::new();
         let boot_qpc = clock.qpc_now();
         Self {
@@ -122,6 +138,8 @@ impl PinSessionState {
             viewport,
             shadow_insets,
             zoom_hud: ZoomHudState::new(),
+            key_move: PinKeyMoveState::new(),
+            key_move_frame_ms: 16,
             clock,
             boot_qpc,
             editor,
@@ -145,8 +163,12 @@ impl PinSessionState {
         }
     }
 
+    fn now_us(&self) -> u64 {
+        self.clock.elapsed_us(self.boot_qpc, self.clock.qpc_now())
+    }
+
     fn now_ms(&self) -> u64 {
-        self.clock.elapsed_us(self.boot_qpc, self.clock.qpc_now()) / 1000
+        self.now_us() / 1000
     }
 
     /// 将视口客户区物理坐标精确换算回 1:1 原始底图像素坐标（完整兼容 500% 放大与离屏裁切）
@@ -334,11 +356,7 @@ impl PinWindowController {
             let old_vp = s.viewport;
             let old_insets = s.shadow_insets;
             let new_vp = s.transform.viewport_bounds(&s.monitors);
-            let new_insets = compute_pin_shadow_insets(
-                s.transform.bounds(),
-                new_vp,
-                s.transform.show_border,
-            );
+            let new_insets = compute_pin_canvas_insets(s.transform.bounds(), new_vp);
             s.viewport = new_vp;
             s.shadow_insets = new_insets;
             let now = s.now_ms();
@@ -493,7 +511,167 @@ impl PinWindowController {
         }
     }
 
+    /// 立即停止方向键长按移动并关闭定时器（失焦/开始拖拽/弹菜单/关闭窗口时调用，确保 0% 空载 CPU）
+    fn stop_key_move(&self) {
+        let pin_opt = {
+            let mut s = self.state.borrow_mut();
+            if s.key_move.is_active() {
+                s.key_move.reset();
+                s.pin_handle
+            } else {
+                None
+            }
+        };
+        if let Some(h) = pin_opt {
+            h.set_key_move_timer(None);
+        }
+    }
+
+    /// 执行一次多屏边缘钳位后的方向键位移，返回 `(X轴是否撞边受阻, Y轴是否撞边受阻)`
+    fn apply_keyboard_move_delta(&self, dx: i32, dy: i32) -> (bool, bool) {
+        if dx == 0 && dy == 0 {
+            return (false, false);
+        }
+
+        enum KeyMoveDispatch {
+            NoChange,
+            MoveOnly {
+                handle: PinWindowHandle,
+                new_vp_origin: PhysicalPoint,
+                insets: PinShadowInsets,
+                toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
+            },
+            PanViewport {
+                handle: PinWindowHandle,
+                toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
+            },
+            GeometryAtomic {
+                handle: PinWindowHandle,
+                new_vp: PhysicalRect,
+                insets: PinShadowInsets,
+                toolbar: Option<(FloatingToolbarHandle, PhysicalRect, bool)>,
+            },
+        }
+
+        let (dispatch, blocked_x, blocked_y) = {
+            let mut s = self.state.borrow_mut();
+            let old_logical = s.transform.bounds();
+            let (applied_dx, applied_dy) =
+                clamp_pin_move_to_monitors(old_logical, dx, dy, &s.monitors);
+            let blocked_x = dx != 0 && applied_dx != dx;
+            let blocked_y = dy != 0 && applied_dy != dy;
+            if applied_dx == 0 && applied_dy == 0 {
+                (KeyMoveDispatch::NoChange, blocked_x, blocked_y)
+            } else {
+                let old_vp = s.viewport;
+                let old_insets = s.shadow_insets;
+                s.transform.origin = PhysicalPoint::new(
+                    s.transform.origin.x.saturating_add(applied_dx),
+                    s.transform.origin.y.saturating_add(applied_dy),
+                );
+                let new_logical = s.transform.bounds();
+                let new_vp = compute_pin_viewport(new_logical, &s.monitors);
+                let new_insets = compute_pin_canvas_insets(new_logical, new_vp);
+                s.viewport = new_vp;
+                s.shadow_insets = new_insets;
+
+                let old_offset = (old_vp.left - old_logical.left, old_vp.top - old_logical.top);
+                let new_offset = (new_vp.left - new_logical.left, new_vp.top - new_logical.top);
+                let old_hwnd = old_insets.expand_rect(old_vp);
+                let new_hwnd = new_insets.expand_rect(new_vp);
+                let hwnd_pos_changed =
+                    new_hwnd.left != old_hwnd.left || new_hwnd.top != old_hwnd.top;
+                let hwnd_size_changed =
+                    new_hwnd.width() != old_hwnd.width() || new_hwnd.height() != old_hwnd.height();
+                let content_offset_changed = new_offset != old_offset || new_insets != old_insets;
+
+                let toolbar = if let Some(tb) = s.toolbar_handle {
+                    s.recompute_toolbar_layout().map(|(b, ch)| (tb, b, ch))
+                } else {
+                    None
+                };
+
+                let d = if let Some(handle) = s.pin_handle {
+                    if !hwnd_size_changed && !content_offset_changed {
+                        KeyMoveDispatch::MoveOnly {
+                            handle,
+                            new_vp_origin: PhysicalPoint::new(new_vp.left, new_vp.top),
+                            insets: new_insets,
+                            toolbar,
+                        }
+                    } else if !hwnd_pos_changed && !hwnd_size_changed {
+                        KeyMoveDispatch::PanViewport { handle, toolbar }
+                    } else {
+                        KeyMoveDispatch::GeometryAtomic {
+                            handle,
+                            new_vp,
+                            insets: new_insets,
+                            toolbar,
+                        }
+                    }
+                } else {
+                    KeyMoveDispatch::NoChange
+                };
+                (d, blocked_x, blocked_y)
+            }
+        };
+
+        match dispatch {
+            KeyMoveDispatch::NoChange => {}
+            KeyMoveDispatch::MoveOnly {
+                handle,
+                new_vp_origin,
+                insets,
+                toolbar,
+            } => {
+                if let Some((tb, bounds, shape_changed)) = toolbar {
+                    if let Some(tb_hwnd) = tb.prepare_same_size_move(bounds) {
+                        handle.set_position_batched(
+                            new_vp_origin,
+                            insets,
+                            Some((tb_hwnd, PhysicalPoint::new(bounds.left, bounds.top))),
+                        );
+                    } else {
+                        handle.set_position_batched(new_vp_origin, insets, None);
+                        tb.set_bounds(bounds);
+                    }
+                    if shape_changed {
+                        tb.request_repaint();
+                    }
+                } else {
+                    handle.set_position_batched(new_vp_origin, insets, None);
+                }
+            }
+            KeyMoveDispatch::PanViewport { handle, toolbar } => {
+                handle.repaint();
+                if let Some((tb, bounds, shape_changed)) = toolbar {
+                    tb.set_bounds(bounds);
+                    if shape_changed {
+                        tb.request_repaint();
+                    }
+                }
+            }
+            KeyMoveDispatch::GeometryAtomic {
+                handle,
+                new_vp,
+                insets,
+                toolbar,
+            } => {
+                handle.set_viewport_and_shadow_atomic(new_vp, insets);
+                if let Some((tb, bounds, shape_changed)) = toolbar {
+                    tb.set_bounds(bounds);
+                    if shape_changed {
+                        tb.request_repaint();
+                    }
+                }
+            }
+        }
+
+        (blocked_x, blocked_y)
+    }
+
     fn close_to_stash(&mut self) -> PinResponse {
+        self.stop_key_move();
         let (pin_h, tb) = {
             let mut s = self.state.borrow_mut();
             s.editor.commit_text_draft(1.0);
@@ -513,6 +691,7 @@ impl PinWindowController {
     }
 
     fn destroy_permanently(&mut self) -> PinResponse {
+        self.stop_key_move();
         let (pin_h, tb) = {
             let mut s = self.state.borrow_mut();
             s.zoom_hud.hide();
@@ -613,9 +792,14 @@ impl PinWindowDelegate for PinWindowController {
         }
     }
 
-    fn initial_geometry(&self) -> (PhysicalRect, PinShadowInsets, u8) {
+    fn initial_geometry(&self) -> (PhysicalRect, PinShadowInsets, u8, bool) {
         let s = self.state.borrow();
-        (s.viewport, s.shadow_insets, s.transform.opacity_percent)
+        (
+            s.viewport,
+            s.shadow_insets,
+            s.transform.opacity_percent,
+            s.transform.show_border,
+        )
     }
 
     fn on_attached(&mut self, handle: PinWindowHandle) {
@@ -674,6 +858,37 @@ impl PinWindowDelegate for PinWindowController {
         }
     }
 
+    fn on_key_move_timer(&mut self, live_arrow_mask: u8) -> PinResponse {
+        let (dx, dy, next_timer, pin_opt) = {
+            let mut s = self.state.borrow_mut();
+            let now_us = s.now_us();
+            if s.editor.is_text_editing() || s.dragging_window.is_some() {
+                s.key_move.reset();
+                (0, 0, None, s.pin_handle)
+            } else {
+                s.key_move.sync_held_mask(live_arrow_mask, now_us);
+                let (dx, dy) = s.key_move.tick(now_us);
+                let next_timer = s.key_move.suggested_timer_ms(now_us, s.key_move_frame_ms);
+                (dx, dy, next_timer, s.pin_handle)
+            }
+        };
+
+        if dx != 0 || dy != 0 {
+            let (blocked_x, blocked_y) = self.apply_keyboard_move_delta(dx, dy);
+            if blocked_x || blocked_y {
+                self.state
+                    .borrow_mut()
+                    .key_move
+                    .clear_blocked_axis(blocked_x, blocked_y);
+            }
+        }
+
+        if let Some(h) = pin_opt {
+            h.set_key_move_timer(next_timer);
+        }
+        PinResponse::None
+    }
+
     fn on_mouse_move(
         &mut self,
         client_pt: PhysicalPoint,
@@ -719,8 +934,7 @@ impl PinWindowDelegate for PinWindowController {
                 s.transform.origin = PhysicalPoint::new(nx, ny);
                 let new_logical = s.transform.bounds();
                 let new_vp = compute_pin_viewport(new_logical, &s.monitors);
-                let new_insets =
-                    compute_pin_shadow_insets(new_logical, new_vp, s.transform.show_border);
+                let new_insets = compute_pin_canvas_insets(new_logical, new_vp);
                 s.viewport = new_vp;
                 s.shadow_insets = new_insets;
 
@@ -826,6 +1040,7 @@ impl PinWindowDelegate for PinWindowController {
     }
 
     fn on_left_down(&mut self, client_pt: PhysicalPoint, screen_pt: PhysicalPoint) -> PinResponse {
+        self.stop_key_move();
         let mut need_tb_sync = false;
         let mut enter_drag_handle: Option<PinWindowHandle> = None;
         let resp = {
@@ -900,6 +1115,7 @@ impl PinWindowDelegate for PinWindowController {
     }
 
     fn on_right_up(&mut self) -> (PinResponse, Option<PinMenuState>) {
+        self.stop_key_move();
         let (committed, menu_state) = {
             let mut s = self.state.borrow_mut();
             let committed = s.editor.commit_text_draft(1.0);
@@ -931,21 +1147,9 @@ impl PinWindowDelegate for PinWindowController {
             }
             PinMenuCommand::ToggleToolbar => self.open_or_close_toolbar(),
             PinMenuCommand::ToggleBorder => {
-                let upd = {
-                    let mut s = self.state.borrow_mut();
-                    s.transform.toggle_border();
-                    let next_insets = compute_pin_shadow_insets(
-                        s.transform.bounds(),
-                        s.viewport,
-                        s.transform.show_border,
-                    );
-                    s.shadow_insets = next_insets;
-                    s.pin_handle.map(|h| (h, s.viewport, next_insets))
-                };
-                if let Some((h, vp, insets)) = upd {
-                    h.set_viewport_and_shadow_atomic(vp, insets);
-                }
-                PinResponse::None
+                // 方案 A：固定外围画布不改 HWND 坐标与 SwapChain 尺寸，仅返回 SyncBorder 交由宿主有序提交渲染与裁剪区
+                let show_border = self.state.borrow_mut().transform.toggle_border();
+                PinResponse::SyncBorder { show_border }
             }
             PinMenuCommand::SetScalePercent(pct) => self.zoom_to_percent(pct),
             PinMenuCommand::ResetScale => self.zoom_to_percent(100),
@@ -1019,7 +1223,7 @@ impl PinWindowDelegate for PinWindowController {
         }
     }
 
-    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> PinResponse {
+    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers, is_repeat: bool) -> PinResponse {
         let text_state = {
             let mut s = self.state.borrow_mut();
             if s.editor.is_text_editing() {
@@ -1047,6 +1251,41 @@ impl PinWindowDelegate for PinWindowController {
                 self.sync_toolbar_after_editor_change();
             }
             return resp;
+        }
+
+        // 上下左右方向键：点按即时 1px（Shift 10px），长按经 240ms 死区后平滑加速至临界极速，多屏边缘严禁越界
+        if !mods.ctrl && !mods.alt && !mods.win {
+            if let Some(dir) = vk_to_move_direction(vk) {
+                let (dx, dy, next_timer, pin_opt) = {
+                    let mut s = self.state.borrow_mut();
+                    if s.dragging_window.is_some() {
+                        return PinResponse::None;
+                    }
+                    if !s.key_move.is_active() {
+                        s.monitors = enumerate_monitors();
+                        if let Some(h) = s.pin_handle {
+                            s.key_move_frame_ms = h.recommended_key_move_frame_ms();
+                        }
+                    }
+                    let now_us = s.now_us();
+                    let (dx, dy) = s.key_move.on_key_down(dir, is_repeat, mods.shift, now_us);
+                    let next_timer = s.key_move.suggested_timer_ms(now_us, s.key_move_frame_ms);
+                    (dx, dy, next_timer, s.pin_handle)
+                };
+                if dx != 0 || dy != 0 {
+                    let (blocked_x, blocked_y) = self.apply_keyboard_move_delta(dx, dy);
+                    if blocked_x || blocked_y {
+                        self.state
+                            .borrow_mut()
+                            .key_move
+                            .clear_blocked_axis(blocked_x, blocked_y);
+                    }
+                }
+                if let Some(h) = pin_opt {
+                    h.set_key_move_timer(next_timer);
+                }
+                return PinResponse::None;
+            }
         }
 
         match vk {
@@ -1101,6 +1340,27 @@ impl PinWindowDelegate for PinWindowController {
             }
             _ => PinResponse::None,
         }
+    }
+
+    fn on_key_up(&mut self, vk: u32, _mods: KeyModifiers) -> PinResponse {
+        if let Some(dir) = vk_to_move_direction(vk) {
+            let (next_timer, pin_opt) = {
+                let mut s = self.state.borrow_mut();
+                let now_us = s.now_us();
+                s.key_move.on_key_up(dir, now_us);
+                let next_timer = s.key_move.suggested_timer_ms(now_us, s.key_move_frame_ms);
+                (next_timer, s.pin_handle)
+            };
+            if let Some(h) = pin_opt {
+                h.set_key_move_timer(next_timer);
+            }
+        }
+        PinResponse::None
+    }
+
+    fn on_focus_lost(&mut self) -> PinResponse {
+        self.stop_key_move();
+        PinResponse::None
     }
 
     fn on_char(&mut self, ch: char) -> PinResponse {

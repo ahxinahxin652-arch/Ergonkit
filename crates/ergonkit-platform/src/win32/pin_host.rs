@@ -17,8 +17,8 @@ use ergonkit_core::common::{
     ErgonError, ErgonResult, LocaleCatalog, PhysicalPoint, PhysicalRect, TextKey,
 };
 use ergonkit_core::screenshot::{
-    AnnotationItem, BgraImage, PinShadowInsets, PIN_SHADOW_BOTTOM_PX, PIN_SHADOW_SIDE_PX,
-    PIN_SHADOW_TOP_PX,
+    AnnotationItem, BgraImage, PinShadowInsets, PIN_DIR_DOWN, PIN_DIR_LEFT, PIN_DIR_RIGHT,
+    PIN_DIR_UP, PIN_SHADOW_BOTTOM_PX, PIN_SHADOW_SIDE_PX, PIN_SHADOW_TOP_PX,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -44,12 +44,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, EnumDisplaySettingsW, InvalidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    PAINTSTRUCT,
+    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, EnumDisplaySettingsW, InvalidateRect,
+    SetWindowRgn, DEVMODEW, ENUM_CURRENT_SETTINGS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_LEFT, VK_RIGHT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DeferWindowPos,
@@ -59,10 +60,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WHEEL_DELTA, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::Matrix3x2;
 
@@ -78,6 +79,7 @@ use crate::graphics::{
 
 const PIN_HUD_TIMER_ID: usize = 9101;
 const PIN_DRAG_FLUSH_TIMER_ID: usize = 9102;
+const PIN_KEY_MOVE_TIMER_ID: usize = 9103;
 
 const SHADOW_TEX_CORE: usize = 32;
 const SHADOW_CORNER_INSET: f32 = 14.0;
@@ -109,6 +111,8 @@ const CMD_PIN_DESTROY: usize = 3141;
 pub enum PinResponse {
     None,
     Repaint,
+    /// 方案 A 零闪动切换外围阴影轮廓（固定画布零 `SetWindowPos`/零 `ResizeBuffers` + 有序 `SetWindowRgn`）
+    SyncBorder { show_border: bool },
     /// 销毁当前贴图 HWND（关闭暂存或彻底销毁均由代理在返回前完成状态分流）
     CloseWindow,
 }
@@ -653,6 +657,66 @@ fn drag_min_interval_us_for_hz(hz: u32) -> u64 {
     (1_000_000 / (clamped * 2)).clamp(2_000, 8_000)
 }
 
+/// 根据当前显示器刷新率返回建议的高刷按键移动帧间隔（毫秒：≥120Hz 用 8ms，其余用 16ms）
+#[inline]
+fn key_move_frame_ms_for_hz(hz: u32) -> u32 {
+    if hz >= 120 {
+        8
+    } else {
+        16
+    }
+}
+
+/// 同步读取四个方向键的实时物理按下掩码（用于定时器回调自愈防卡键）
+fn read_live_arrow_key_mask() -> u8 {
+    // SAFETY: GetKeyState 为当前线程消息队列只读按键状态查询，无副作用
+    unsafe {
+        let down = |vk: u16| -> bool { (GetKeyState(i32::from(vk)) as u16 & 0x8000) != 0 };
+        let mut mask = 0u8;
+        if down(VK_LEFT.0) {
+            mask |= PIN_DIR_LEFT;
+        }
+        if down(VK_RIGHT.0) {
+            mask |= PIN_DIR_RIGHT;
+        }
+        if down(VK_UP.0) {
+            mask |= PIN_DIR_UP;
+        }
+        if down(VK_DOWN.0) {
+            mask |= PIN_DIR_DOWN;
+        }
+        mask
+    }
+}
+
+/// 按方案 A 更新窗口裁剪区：关闭轮廓时将窗口裁剪至精确图片视口区，使外围 14px 透明留白 100% 跨进程穿透点击；
+/// 开启轮廓时解除裁剪区恢复完整外围柔光阴影。成功提交 `HRGN` 后由系统接管所有权，失败时立即 `DeleteObject` 防泄露。
+fn apply_border_window_rgn(
+    hwnd: HWND,
+    show_border: bool,
+    insets: PinShadowInsets,
+    viewport_size: (u32, u32),
+) {
+    // SAFETY: 主 UI 线程维护当前存活贴图窗口的区域裁剪；SetWindowRgn 失败时严格回收临时 HRGN
+    unsafe {
+        if show_border || insets.is_zero() {
+            let _ = SetWindowRgn(hwnd, None, false);
+            return;
+        }
+        let left = insets.left;
+        let top = insets.top;
+        let right = left.saturating_add(viewport_size.0.max(1) as i32);
+        let bottom = top.saturating_add(viewport_size.1.max(1) as i32);
+        let hrgn = CreateRectRgn(left, top, right, bottom);
+        if hrgn.is_invalid() || hrgn.0.is_null() {
+            return;
+        }
+        if SetWindowRgn(hwnd, Some(hrgn), false) == 0 {
+            let _ = DeleteObject(hrgn.into());
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PendingDragMove {
     hwnd_x: i32,
@@ -695,11 +759,15 @@ unsafe fn commit_batched_window_move(hwnd: HWND, mv: PendingDragMove) {
 pub trait PinWindowDelegate {
     /// 只读访问原始底图供宿主创建初始/设备重建后的 Direct2D 位图（零克隆）
     fn with_base_image(&self, f: &mut dyn FnMut(&BgraImage));
-    /// 返回 `(图片可视视口矩形, 外围阴影扩展边距, 初始不透明度 20..=100)`
-    fn initial_geometry(&self) -> (PhysicalRect, PinShadowInsets, u8);
+    /// 返回 `(图片可视视口矩形, 固定外围画布留白边距, 初始不透明度 20..=100, 初始是否显示外围轮廓阴影)`
+    fn initial_geometry(&self) -> (PhysicalRect, PinShadowInsets, u8, bool);
     fn on_attached(&mut self, handle: PinWindowHandle);
     fn on_paint(&mut self, ctx: &mut PinRenderContext<'_>);
     fn on_timer(&mut self) -> PinResponse;
+    /// 方向键长按加速步进定时器回调（传入系统实时方向键物理掩码以自愈防卡键）
+    fn on_key_move_timer(&mut self, _live_arrow_mask: u8) -> PinResponse {
+        PinResponse::None
+    }
     fn on_mouse_move(
         &mut self,
         client_pt: PhysicalPoint,
@@ -714,7 +782,13 @@ pub trait PinWindowDelegate {
     fn on_right_up(&mut self) -> (PinResponse, Option<PinMenuState>);
     fn on_menu_command(&mut self, cmd: PinMenuCommand) -> PinResponse;
     fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool) -> PinResponse;
-    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> PinResponse;
+    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers, is_repeat: bool) -> PinResponse;
+    fn on_key_up(&mut self, _vk: u32, _mods: KeyModifiers) -> PinResponse {
+        PinResponse::None
+    }
+    fn on_focus_lost(&mut self) -> PinResponse {
+        PinResponse::None
+    }
     fn on_char(&mut self, ch: char) -> PinResponse;
     fn on_destroyed(&mut self);
 }
@@ -751,7 +825,7 @@ impl PinWindowHandle {
                 return;
             }
             let inner = &*ptr;
-            let drag_mode = {
+            let (drag_mode, show_border) = {
                 let mut r = inner.render.borrow_mut();
                 r.viewport_size = (vp_w, vp_h);
                 r.shadow_insets = shadow_insets;
@@ -761,7 +835,7 @@ impl PinWindowHandle {
                     let _ = r.resize_swap_chain(sw_w, sw_h);
                 }
                 r.needs_present = true;
-                r.drag_mode_active
+                (r.drag_mode_active, r.show_border)
             };
             let _ = SetWindowPos(
                 self.hwnd,
@@ -772,7 +846,11 @@ impl PinWindowHandle {
                 sw_h as i32,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
             );
-            // 拖拽超屏大图边缘时交由 WM_PAINT 合并提交防止 1000Hz Present(0) 阻塞；缩放/切换轮廓则同帧立即渲染
+            // 关闭轮廓状态下视口缩放/变更时同步刷新裁剪区，确保缩放后的新区域不被旧 Region 裁切且外围透明区保持穿透
+            if !show_border {
+                apply_border_window_rgn(self.hwnd, false, shadow_insets, (vp_w, vp_h));
+            }
+            // 拖拽超屏大图边缘时交由 WM_PAINT 合并提交防止 1000Hz Present(0) 阻塞；缩放则同帧立即渲染
             if drag_mode {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             } else if inner.delegate.try_borrow_mut().is_ok() {
@@ -915,6 +993,26 @@ impl PinWindowHandle {
         }
     }
 
+    /// 按需启停方向键长按平滑加速定时器（死区期仅 1 次唤醒，松键/失焦立即 KillTimer 归零 CPU）
+    pub fn set_key_move_timer(self, interval_ms: Option<u32>) {
+        // SAFETY: 定时器绑定至当前存活贴图窗口，WM_DESTROY 自动清理
+        unsafe {
+            match interval_ms {
+                Some(ms) => {
+                    let _ = SetTimer(Some(self.hwnd), PIN_KEY_MOVE_TIMER_ID, ms.max(4), None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), PIN_KEY_MOVE_TIMER_ID);
+                }
+            }
+        }
+    }
+
+    /// 读取当前显示器刷新率对应的建议高刷步进帧间隔（60Hz → 16ms，≥120Hz → 8ms）
+    pub fn recommended_key_move_frame_ms(self) -> u32 {
+        key_move_frame_ms_for_hz(query_current_display_refresh_hz())
+    }
+
     /// 激活贴图窗口并获取键盘焦点（供开启工具栏、文字输入与 Ctrl+Z/Y 使用）
     pub fn focus(self) {
         // SAFETY: 前置并授予键盘焦点（纯净 WS_POPUP 无非客户区框架，获焦零毛玻璃变化）
@@ -975,6 +1073,7 @@ struct PinRenderState {
     base_size: (u32, u32),
     viewport_size: (u32, u32),
     shadow_insets: PinShadowInsets,
+    show_border: bool,
     swap_size: (u32, u32),
     opacity_f32: f32,
     needs_present: bool,
@@ -1331,7 +1430,8 @@ pub fn create_pin_window(
         let _ = RegisterClassExW(&wc);
     }
 
-    let (viewport, shadow_insets, initial_opacity) = delegate.initial_geometry();
+    let (viewport, shadow_insets, initial_opacity, initial_show_border) =
+        delegate.initial_geometry();
     let vp_w = viewport.width().max(1) as u32;
     let vp_h = viewport.height().max(1) as u32;
     let hwnd_rect = shadow_insets.expand_rect(viewport);
@@ -1348,6 +1448,7 @@ pub fn create_pin_window(
             base_size,
             viewport_size: (vp_w, vp_h),
             shadow_insets,
+            show_border: initial_show_border,
             swap_size: (sw_w, sw_h),
             opacity_f32: (f32::from(initial_opacity.clamp(20, 100))) / 100.0,
             needs_present: false,
@@ -1423,6 +1524,10 @@ pub fn create_pin_window(
         }
         inner_ref.delegate.borrow_mut().on_attached(handle);
         render_and_present(hwnd, inner_ref);
+        // 若初始/恢复态已关闭轮廓，立刻裁剪窗口至精确图片区，确保外围 14px 透明区 100% 跨进程点击穿透
+        if !initial_show_border {
+            apply_border_window_rgn(hwnd, false, shadow_insets, (vp_w, vp_h));
+        }
         // SAFETY: 无激活显示置顶贴图窗
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1471,6 +1576,7 @@ unsafe extern "system" fn pin_wnd_proc(
         unsafe {
             let _ = KillTimer(Some(hwnd), PIN_HUD_TIMER_ID);
             let _ = KillTimer(Some(hwnd), PIN_DRAG_FLUSH_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), PIN_KEY_MOVE_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
             boxed.render.borrow_mut().release_gpu_resources(false);
@@ -1499,6 +1605,12 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_TIMER if wparam.0 == PIN_HUD_TIMER_ID => {
             let resp = inner.delegate.borrow_mut().on_timer();
+            apply_pin_response(hwnd, inner, resp);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PIN_KEY_MOVE_TIMER_ID => {
+            let live_mask = read_live_arrow_key_mask();
+            let resp = inner.delegate.borrow_mut().on_key_move_timer(live_mask);
             apply_pin_response(hwnd, inner, resp);
             LRESULT(0)
         }
@@ -1678,8 +1790,21 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
+            let is_repeat = ((lparam.0 as usize) & (1usize << 30)) != 0;
             let mods = read_current_key_modifiers();
-            let resp = inner.delegate.borrow_mut().on_key_down(vk, mods);
+            let resp = inner.delegate.borrow_mut().on_key_down(vk, mods, is_repeat);
+            apply_pin_response(hwnd, inner, resp);
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            let vk = (wparam.0 & 0xFFFF) as u32;
+            let mods = read_current_key_modifiers();
+            let resp = inner.delegate.borrow_mut().on_key_up(vk, mods);
+            apply_pin_response(hwnd, inner, resp);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            let resp = inner.delegate.borrow_mut().on_focus_lost();
             apply_pin_response(hwnd, inner, resp);
             LRESULT(0)
         }
@@ -1740,6 +1865,22 @@ fn apply_pin_response(hwnd: HWND, inner: &PinWindowInner, resp: PinResponse) {
         }
         PinResponse::Repaint => {
             render_and_present(hwnd, inner);
+        }
+        PinResponse::SyncBorder { show_border } => {
+            let (insets, vp_size) = {
+                let mut r = inner.render.borrow_mut();
+                r.show_border = show_border;
+                (r.shadow_insets, r.viewport_size)
+            };
+            if show_border {
+                // 开启轮廓：先解除窗口裁剪区（此时外围仍全透明，视觉 0 变化），再单帧 GPU 绘制柔光阴影并 Commit
+                apply_border_window_rgn(hwnd, true, insets, vp_size);
+                render_and_present(hwnd, inner);
+            } else {
+                // 关闭轮廓：先单帧清空阴影并 Commit（图片 0 位移），再裁剪窗口至精确图片区使外围 14px 透明区透传点击
+                render_and_present(hwnd, inner);
+                apply_border_window_rgn(hwnd, false, insets, vp_size);
+            }
         }
         PinResponse::CloseWindow => {
             // SAFETY: 销毁当前贴图窗口
@@ -2072,9 +2213,12 @@ mod tests {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
 
-        // 4. 刷新率半帧节拍换算校验
+        // 4. 刷新率半帧节拍与方向键高刷步进间隔换算校验
         assert_eq!(drag_min_interval_us_for_hz(60), 8_000);
         assert_eq!(drag_min_interval_us_for_hz(144), 3_472);
         assert_eq!(drag_min_interval_us_for_hz(240), 2_083);
+        assert_eq!(key_move_frame_ms_for_hz(60), 16);
+        assert_eq!(key_move_frame_ms_for_hz(120), 8);
+        assert_eq!(key_move_frame_ms_for_hz(240), 8);
     }
 }

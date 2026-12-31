@@ -29,6 +29,28 @@ pub const PIN_SHADOW_TOP_PX: i32 = 12;
 /// 贴图外围阴影底部扩散留白（物理像素，轻微下沉强化悬浮层深）
 pub const PIN_SHADOW_BOTTOM_PX: i32 = 16;
 
+/// 方向键点按单步位移（物理像素）
+pub const PIN_KEY_TAP_STEP_PX: i32 = 1;
+/// `Shift + 方向键` 点按快移单步位移（物理像素）
+pub const PIN_KEY_SHIFT_STEP_PX: i32 = 10;
+/// 方向键长按触发连续加速前的防误触死区时长（毫秒，对齐 Snipaste/Windows 习惯）
+pub const PIN_KEY_HOLD_DELAY_MS: u64 = 240;
+/// 方向键长按从起步速度平滑攀升至临界极速的加速时长（毫秒）
+pub const PIN_KEY_RAMP_MS: u64 = 700;
+/// 方向键长按连续移动起步速度（物理像素/秒）
+pub const PIN_KEY_MIN_SPEED_PX_PER_S: f64 = 140.0;
+/// 方向键长按连续移动封顶临界速度（物理像素/秒，达峰后匀速保持）
+pub const PIN_KEY_MAX_SPEED_PX_PER_S: f64 = 1_600.0;
+
+/// 方向键状态掩码：左
+pub const PIN_DIR_LEFT: u8 = 1 << 0;
+/// 方向键状态掩码：右
+pub const PIN_DIR_RIGHT: u8 = 1 << 1;
+/// 方向键状态掩码：上
+pub const PIN_DIR_UP: u8 = 1 << 2;
+/// 方向键状态掩码：下
+pub const PIN_DIR_DOWN: u8 = 1 << 3;
+
 /// 贴图窗口四边外围阴影扩展边距（仅对未遭屏幕裁切的真实图片外露边扩展，严格不侵占图片像素）
 ///
 /// @description 将逻辑图片视口矩形与 DirectComposition 透明阴影扩展区精确解耦，离屏裁切边自动归零
@@ -65,17 +87,17 @@ impl PinShadowInsets {
     }
 }
 
-/// 根据逻辑图片范围、屏幕裁剪后视口与「阴影轮廓」开关计算四边外围阴影扩展像素
+/// 计算贴图固定外围画布留白（仅对未遭屏幕裁切的真实图片外露边扩展，与「轮廓开关」解耦以根治切换闪动）
 ///
-/// 仅在逻辑边与视口边重合（即真实外露的图片边界）时扩展外围阴影；放大超屏被裁切的一侧不画伪阴影。
-pub fn compute_pin_shadow_insets(
+/// @description 方案 A 核心：无论轮廓开关开启或关闭，DirectComposition 窗口与 SwapChain 始终对未裁切外露边
+///              保留恒定外围透明留白，切换轮廓时零 `SetWindowPos`、零 `ResizeBuffers`、零像素位移，
+///              关闭轮廓时由渲染层清空透明并配合有序 `SetWindowRgn` 实现外围跨进程鼠标穿透
+/// @author Ahxin
+/// @date 2026-12-31
+pub fn compute_pin_canvas_insets(
     logical_rect: PhysicalRect,
     viewport_rect: PhysicalRect,
-    show_shadow: bool,
 ) -> PinShadowInsets {
-    if !show_shadow {
-        return PinShadowInsets::ZERO;
-    }
     PinShadowInsets {
         left: if viewport_rect.left == logical_rect.left {
             PIN_SHADOW_SIDE_PX
@@ -98,6 +120,20 @@ pub fn compute_pin_shadow_insets(
             0
         },
     }
+}
+
+/// 根据逻辑图片范围、屏幕裁剪后视口与「阴影轮廓」开关计算四边外围阴影绘制边距
+///
+/// 仅在逻辑边与视口边重合（即真实外露的图片边界）且开启轮廓时返回非零边距；放大超屏被裁切的一侧不画伪阴影。
+pub fn compute_pin_shadow_insets(
+    logical_rect: PhysicalRect,
+    viewport_rect: PhysicalRect,
+    show_shadow: bool,
+) -> PinShadowInsets {
+    if !show_shadow {
+        return PinShadowInsets::ZERO;
+    }
+    compute_pin_canvas_insets(logical_rect, viewport_rect)
 }
 
 /// 缩放后左上角纯百分比 HUD 清晰停留时长（毫秒）
@@ -371,6 +407,394 @@ fn pick_anchor_monitor(old_bounds: PhysicalRect, monitors: &[MonitorInfo]) -> Op
         })
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .or_else(|| monitors.first())
+}
+
+/// 贴图方向键移动方向枚举
+///
+/// @description 对应桌面贴图上下左右四向键盘精细微调与长按加速移动
+/// @author Ahxin
+/// @date 2026-12-31
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMoveDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PinMoveDirection {
+    #[inline]
+    pub const fn mask(self) -> u8 {
+        match self {
+            Self::Left => PIN_DIR_LEFT,
+            Self::Right => PIN_DIR_RIGHT,
+            Self::Up => PIN_DIR_UP,
+            Self::Down => PIN_DIR_DOWN,
+        }
+    }
+
+    #[inline]
+    pub const fn unit_delta(self) -> (i32, i32) {
+        match self {
+            Self::Left => (-1, 0),
+            Self::Right => (1, 0),
+            Self::Up => (0, -1),
+            Self::Down => (0, 1),
+        }
+    }
+}
+
+/// 贴图方向键点按 1px + 长按平滑加速至临界极速纯逻辑状态机
+///
+/// @description 严格脱离 Win32 定时器与 `Instant::now()`，完全由调用方注入单调微秒时间戳驱动：
+///              1) 首帧点按即时输出 1px（`Shift` 10px），自动屏蔽操作系统 30Hz 低刷按键重复；
+///              2) 按住超过 `PIN_KEY_HOLD_DELAY_MS`（240ms）后进入二次曲线平滑加速（140 → 1600 px/s，700ms 达峰）；
+///              3) 内置亚像素浮点累加器与 8 方向标量归一化，兼容 60/120/144/240Hz 帧率无关顺滑手感；
+///              4) 支持反向突变归零加速与实时物理按键掩码自愈防卡键
+/// @author Ahxin
+/// @date 2026-12-31
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PinKeyMoveState {
+    held_mask: u8,
+    hold_started_us: u64,
+    last_tick_us: u64,
+    acc_x: f64,
+    acc_y: f64,
+    last_dir: (i8, i8),
+}
+
+impl PinKeyMoveState {
+    pub const fn new() -> Self {
+        Self {
+            held_mask: 0,
+            hold_started_us: 0,
+            last_tick_us: 0,
+            acc_x: 0.0,
+            acc_y: 0.0,
+            last_dir: (0, 0),
+        }
+    }
+
+    /// 是否存在任一处于按住态的方向键
+    pub const fn is_active(&self) -> bool {
+        self.held_mask != 0
+    }
+
+    /// 当前按住的方向键位掩码
+    pub const fn held_mask(&self) -> u8 {
+        self.held_mask
+    }
+
+    /// 计算当前净方向向量（互斥键如左+右自动抵消为 0）
+    pub const fn net_direction(&self) -> (i8, i8) {
+        let dx = if (self.held_mask & PIN_DIR_RIGHT) != 0 {
+            1i8
+        } else {
+            0
+        } - if (self.held_mask & PIN_DIR_LEFT) != 0 {
+            1i8
+        } else {
+            0
+        };
+        let dy = if (self.held_mask & PIN_DIR_DOWN) != 0 {
+            1i8
+        } else {
+            0
+        } - if (self.held_mask & PIN_DIR_UP) != 0 {
+            1i8
+        } else {
+            0
+        };
+        (dx, dy)
+    }
+
+    /// 处理方向键按下事件：首帧立即返回点按步进（1px / Shift 10px），系统重复键忽略交由高刷定时器推进
+    pub fn on_key_down(
+        &mut self,
+        dir: PinMoveDirection,
+        is_repeat: bool,
+        shift_down: bool,
+        now_us: u64,
+    ) -> (i32, i32) {
+        let bit = dir.mask();
+        if is_repeat && (self.held_mask & bit) != 0 {
+            return (0, 0);
+        }
+
+        let prev_mask = self.held_mask;
+        let prev_dir = self.last_dir;
+        self.held_mask |= bit;
+        let next_dir = self.net_direction();
+
+        // 首次按下或发生同轴反向急转时重置加速计时与亚像素余数；正交叠加（如 → 加 ↓）保持速度连贯
+        let reversed =
+            (prev_dir.0 != 0 && next_dir.0 != 0 && prev_dir.0 != next_dir.0)
+                || (prev_dir.1 != 0 && next_dir.1 != 0 && prev_dir.1 != next_dir.1);
+        if prev_mask == 0 || reversed {
+            self.hold_started_us = now_us;
+            self.last_tick_us = now_us;
+            self.acc_x = 0.0;
+            self.acc_y = 0.0;
+        }
+        self.last_dir = next_dir;
+
+        // 仅在键首次按下（此前未处于 held_mask）时执行即时点按位移，防止重复按下重入跳步
+        if (prev_mask & bit) == 0 {
+            let step = if shift_down {
+                PIN_KEY_SHIFT_STEP_PX
+            } else {
+                PIN_KEY_TAP_STEP_PX
+            };
+            let (ux, uy) = dir.unit_delta();
+            (ux * step, uy * step)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// 处理方向键抬起事件，返回是否仍有其它方向键保持按下
+    pub fn on_key_up(&mut self, dir: PinMoveDirection, now_us: u64) -> bool {
+        let bit = dir.mask();
+        self.held_mask &= !bit;
+        if self.held_mask == 0 {
+            self.reset();
+            return false;
+        }
+        match dir {
+            PinMoveDirection::Left | PinMoveDirection::Right => self.acc_x = 0.0,
+            PinMoveDirection::Up | PinMoveDirection::Down => self.acc_y = 0.0,
+        }
+        self.last_dir = self.net_direction();
+        self.last_tick_us = now_us;
+        true
+    }
+
+    /// 使用系统实时按键状态掩码同步自愈，杜绝极端情况下漏收 `WM_KEYUP` 引发卡键
+    pub fn sync_held_mask(&mut self, live_mask: u8, now_us: u64) -> bool {
+        let next = self.held_mask & live_mask;
+        if next == self.held_mask {
+            return self.is_active();
+        }
+        self.held_mask = next;
+        if self.held_mask == 0 {
+            self.reset();
+            return false;
+        }
+        let next_dir = self.net_direction();
+        if next_dir.0 == 0 {
+            self.acc_x = 0.0;
+        }
+        if next_dir.1 == 0 {
+            self.acc_y = 0.0;
+        }
+        self.last_dir = next_dir;
+        self.last_tick_us = now_us;
+        true
+    }
+
+    /// 推进一帧长按加速积分，返回本帧应提交的整数物理像素位移 `(dx, dy)`
+    pub fn tick(&mut self, now_us: u64) -> (i32, i32) {
+        if self.held_mask == 0 {
+            return (0, 0);
+        }
+        let (dir_x, dir_y) = self.net_direction();
+        if dir_x == 0 && dir_y == 0 {
+            self.last_tick_us = now_us;
+            self.acc_x = 0.0;
+            self.acc_y = 0.0;
+            return (0, 0);
+        }
+
+        let hold_delay_us = PIN_KEY_HOLD_DELAY_MS * 1_000;
+        let elapsed_hold_us = now_us.saturating_sub(self.hold_started_us);
+        if elapsed_hold_us < hold_delay_us {
+            self.last_tick_us = now_us;
+            return (0, 0);
+        }
+
+        let hold_end_us = self.hold_started_us.saturating_add(hold_delay_us);
+        let dt_start_us = self.last_tick_us.max(hold_end_us);
+        self.last_tick_us = now_us;
+        if now_us <= dt_start_us {
+            return (0, 0);
+        }
+
+        // 单帧 dt 钳位上限 50ms，避免系统卡顿恢复后发生瞬移
+        let dt_us = (now_us - dt_start_us).min(50_000);
+        let ramp_elapsed_us = elapsed_hold_us - hold_delay_us;
+        let speed = Self::speed_at_ramp_us(ramp_elapsed_us);
+        let diag_scale = if dir_x != 0 && dir_y != 0 {
+            std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        };
+        let dist = speed * (dt_us as f64 / 1_000_000.0) * diag_scale;
+
+        self.acc_x += f64::from(dir_x) * dist;
+        self.acc_y += f64::from(dir_y) * dist;
+
+        let step_x = self.acc_x.trunc() as i32;
+        let step_y = self.acc_y.trunc() as i32;
+        self.acc_x -= f64::from(step_x);
+        self.acc_y -= f64::from(step_y);
+        (step_x, step_y)
+    }
+
+    /// 计算长按进入加速阶段 `ramp_elapsed_us` 微秒后的瞬时速度（像素/秒）
+    pub fn speed_at_ramp_us(ramp_elapsed_us: u64) -> f64 {
+        let ramp_total_us = (PIN_KEY_RAMP_MS * 1_000) as f64;
+        let u = ((ramp_elapsed_us as f64) / ramp_total_us).clamp(0.0, 1.0);
+        PIN_KEY_MIN_SPEED_PX_PER_S
+            + (PIN_KEY_MAX_SPEED_PX_PER_S - PIN_KEY_MIN_SPEED_PX_PER_S) * u * u
+    }
+
+    /// 计算下一次建议定时唤醒间隔（毫秒）：死区阶段仅 1 次唤醒（点按零浪费），加速/巡航期按屏幕帧间隔运行
+    pub fn suggested_timer_ms(&self, now_us: u64, frame_ms: u32) -> Option<u32> {
+        if self.held_mask == 0 {
+            return None;
+        }
+        let step_ms = frame_ms.clamp(4, 16);
+        let hold_delay_us = PIN_KEY_HOLD_DELAY_MS * 1_000;
+        let elapsed_hold_us = now_us.saturating_sub(self.hold_started_us);
+        if elapsed_hold_us < hold_delay_us {
+            let rem_ms = ((hold_delay_us - elapsed_hold_us).div_ceil(1_000)) as u32;
+            Some(rem_ms.max(step_ms))
+        } else {
+            Some(step_ms)
+        }
+    }
+
+    /// 当某轴撞到屏幕边缘被钳位阻断时清空该轴亚像素余数，避免反向回拉产生粘滞感
+    pub fn clear_blocked_axis(&mut self, blocked_x: bool, blocked_y: bool) {
+        if blocked_x {
+            self.acc_x = 0.0;
+        }
+        if blocked_y {
+            self.acc_y = 0.0;
+        }
+    }
+
+    /// 彻底清零按键移动状态（失焦/拖拽/菜单/退出时立即调用）
+    pub fn reset(&mut self) {
+        self.held_mask = 0;
+        self.hold_started_us = 0;
+        self.last_tick_us = 0;
+        self.acc_x = 0.0;
+        self.acc_y = 0.0;
+        self.last_dir = (0, 0);
+    }
+}
+
+/// 将贴图方向键位移 `(dx, dy)` 严格钳位至多显示屏物理并集内（0px 严丝合缝贴边 + 斜向贴墙滑动）
+///
+/// @description 基于 Windows 多显示器矩形两两互不相交的几何充要条件：
+///              1) 常规屏内贴图：要求移动后被全部在线显示器覆盖的总面积严格等于贴图自身面积——天然支持
+///                 负坐标副屏、无缝跨屏接缝移动，同时精准拦截异形 L 型/错位多屏空洞边缘；
+///              2) 鼠标预拖出屏外或 500% 放大超屏贴图：要求移动后覆盖面积不低于移动前（只许往屏内拉或
+///                 在超屏有效画幅内平移，严禁继续推离屏幕边缘）；
+///              3) X/Y 分轴独立推进 + 整数二分求最大合法步长，高速长按撞边时精确 0px 贴齐屏边且斜向可沿边滑行
+/// @author Ahxin
+/// @date 2026-12-31
+pub fn clamp_pin_move_to_monitors(
+    logical_rect: PhysicalRect,
+    dx: i32,
+    dy: i32,
+    monitors: &[MonitorInfo],
+) -> (i32, i32) {
+    if monitors.is_empty() || (dx == 0 && dy == 0) {
+        return (dx, dy);
+    }
+    let applied_x = clamp_single_axis_pin_step(logical_rect, true, dx, monitors);
+    let after_x = translate_rect(logical_rect, applied_x, 0);
+    let applied_y = clamp_single_axis_pin_step(after_x, false, dy, monitors);
+    (applied_x, applied_y)
+}
+
+#[inline]
+fn translate_rect(rect: PhysicalRect, dx: i32, dy: i32) -> PhysicalRect {
+    PhysicalRect::new(
+        rect.left.saturating_add(dx),
+        rect.top.saturating_add(dy),
+        rect.right.saturating_add(dx),
+        rect.bottom.saturating_add(dy),
+    )
+}
+
+fn covered_area_on_monitors(rect: PhysicalRect, monitors: &[MonitorInfo]) -> i64 {
+    let mut total = 0i64;
+    for m in monitors {
+        let ov = rect_intersection(rect, m.bounds);
+        if !ov.is_empty() {
+            total += i64::from(ov.width()) * i64::from(ov.height());
+        }
+    }
+    total
+}
+
+fn nearest_monitor_center_dist_sq(rect: PhysicalRect, monitors: &[MonitorInfo]) -> i128 {
+    let cx = i128::from(rect.left) + i128::from(rect.width()) / 2;
+    let cy = i128::from(rect.top) + i128::from(rect.height()) / 2;
+    monitors
+        .iter()
+        .map(|m| {
+            let mx = i128::from(m.bounds.left) + i128::from(m.bounds.width()) / 2;
+            let my = i128::from(m.bounds.top) + i128::from(m.bounds.height()) / 2;
+            let dx = cx - mx;
+            let dy = cy - my;
+            dx * dx + dy * dy
+        })
+        .min()
+        .unwrap_or(i128::MAX)
+}
+
+fn clamp_single_axis_pin_step(
+    rect: PhysicalRect,
+    axis_x: bool,
+    delta: i32,
+    monitors: &[MonitorInfo],
+) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let sign = delta.signum();
+    let mag = delta.unsigned_abs().min(i32::MAX as u32) as i32;
+    let base_cov = covered_area_on_monitors(rect, monitors);
+    let base_dist = if base_cov == 0 {
+        nearest_monitor_center_dist_sq(rect, monitors)
+    } else {
+        0
+    };
+
+    let is_valid = |step_mag: i32| -> bool {
+        let shift = sign.saturating_mul(step_mag);
+        let shifted = if axis_x {
+            translate_rect(rect, shift, 0)
+        } else {
+            translate_rect(rect, 0, shift)
+        };
+        let cov = covered_area_on_monitors(shifted, monitors);
+        if base_cov > 0 {
+            cov >= base_cov
+        } else {
+            cov > 0 || nearest_monitor_center_dist_sq(shifted, monitors) < base_dist
+        }
+    };
+
+    if is_valid(mag) {
+        return delta;
+    }
+
+    let mut lo = 0i32;
+    let mut hi = mag;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if is_valid(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sign.saturating_mul(lo)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,5 +1133,125 @@ mod tests {
                 bottom: 0,
             }
         );
+
+        // 方案 A 固定外围画布边距不受轮廓开关影响，与外露边完全对齐
+        assert_eq!(compute_pin_canvas_insets(logical, logical), full);
+        assert_eq!(compute_pin_canvas_insets(zoomed_logical, clipped_vp), partial);
+    }
+
+    #[test]
+    fn key_move_state_taps_1px_ignores_os_repeat_and_accelerates_to_cap() {
+        let mut st = PinKeyMoveState::new();
+        assert!(!st.is_active());
+        assert_eq!(st.suggested_timer_ms(0, 8), None);
+
+        // 1. 首帧点按即时移动 1px，系统自动重复忽略
+        assert_eq!(st.on_key_down(PinMoveDirection::Right, false, false, 0), (1, 0));
+        assert_eq!(st.on_key_down(PinMoveDirection::Right, true, false, 33_000), (0, 0));
+        assert_eq!(st.suggested_timer_ms(0, 8), Some(PIN_KEY_HOLD_DELAY_MS as u32));
+
+        // 2. 死区（< 240ms）内不产生连续位移
+        assert_eq!(st.tick(120_000), (0, 0));
+        assert_eq!(st.tick(239_000), (0, 0));
+
+        // 3. 超过 240ms 进入加速阶段：起步温和，中段提速，达峰（240+700=940ms）后保持临界极速匀速
+        assert_eq!(st.tick(240_000), (0, 0));
+        let mut early_sum = 0;
+        let mut t = 240_000u64;
+        for _ in 0..10 {
+            t += 16_000;
+            early_sum += st.tick(t).0;
+        }
+        // 前 160ms 起步阶段总位移应温和且 > 0
+        assert!((20..=55).contains(&early_sum), "early_sum={early_sum}");
+
+        // 推进到 1100ms（已达 1600 px/s 极速平台期），再跑 10 个 16ms 帧应精确恒定约 256px
+        let _ = st.tick(1_050_000);
+        let _ = st.tick(1_100_000);
+        let mut cruise_a = 0;
+        let mut ct = 1_100_000u64;
+        for _ in 0..10 {
+            ct += 16_000;
+            cruise_a += st.tick(ct).0;
+        }
+        let mut cruise_b = 0;
+        for _ in 0..10 {
+            ct += 16_000;
+            cruise_b += st.tick(ct).0;
+        }
+        assert!(
+            (254..=258).contains(&cruise_a) && (254..=258).contains(&cruise_b),
+            "cruise_a={cruise_a}, cruise_b={cruise_b}"
+        );
+        assert!(cruise_a > early_sum * 4);
+
+        // 4. 松键立即停止且定时器归零
+        assert!(!st.on_key_up(PinMoveDirection::Right, ct + 10_000));
+        assert!(!st.is_active());
+        assert_eq!(st.suggested_timer_ms(ct + 10_000, 8), None);
+
+        // 5. Shift + 点按即时步进 10px
+        assert_eq!(st.on_key_down(PinMoveDirection::Up, false, true, 2_000_000), (0, -10));
+        assert!(st.sync_held_mask(PIN_DIR_UP, 2_010_000));
+        // 物理键掩码归零自动自愈防卡键
+        assert!(!st.sync_held_mask(0, 2_020_000));
+        assert!(!st.is_active());
+    }
+
+    #[test]
+    fn clamp_pin_move_stops_flush_at_edges_supports_multimonitor_seam_and_blocks_dead_zone() {
+        let mons = dual_monitors();
+
+        // 1. 主屏右边界（1920）：距边缘仅 5px 时输入 25px 步长，精确 0px 贴边停止
+        let near_right = PhysicalRect::new(1515, 200, 1915, 500);
+        assert_eq!(clamp_pin_move_to_monitors(near_right, 25, 0, &mons), (5, 0));
+        let flush_right = PhysicalRect::new(1520, 200, 1920, 500);
+        assert_eq!(clamp_pin_move_to_monitors(flush_right, 1, 0, &mons), (0, 0));
+
+        // 2. 斜向撞右边界时 X 轴停止，Y 轴继续贴墙顺滑下滑
+        assert_eq!(clamp_pin_move_to_monitors(near_right, 25, 12, &mons), (5, 12));
+
+        // 3. 跨双屏接缝（主屏 0..1920 向左进入负坐标副屏 -1920..0）完全放行，直至副屏最左端 -1920 停止
+        let at_seam = PhysicalRect::new(10, 200, 410, 500);
+        assert_eq!(clamp_pin_move_to_monitors(at_seam, -30, 0, &mons), (-30, 0));
+        let near_far_left = PhysicalRect::new(-1916, 200, -1516, 500);
+        assert_eq!(clamp_pin_move_to_monitors(near_far_left, -20, 0, &mons), (-4, 0));
+
+        // 4. 异形 L 型多屏空洞（左副屏矮 -1920..0, 360..1440；主屏高 0..2560, 0..1440）
+        // 在主屏左上空洞对应高度 y=40..240 向左移动，必须严格停在 x=0 绝不进入 (-1920..0, 0..360) 空洞
+        let asym = vec![
+            MonitorInfo {
+                name: String::from(r"\\.\DISPLAY2"),
+                bounds: PhysicalRect::new(-1920, 360, 0, 1440),
+                work_area: PhysicalRect::new(-1920, 360, 0, 1400),
+                dpi: 96,
+                is_primary: false,
+            },
+            MonitorInfo {
+                name: String::from(r"\\.\DISPLAY1"),
+                bounds: PhysicalRect::new(0, 0, 2560, 1440),
+                work_area: PhysicalRect::new(0, 0, 2560, 1400),
+                dpi: 144,
+                is_primary: true,
+            },
+        ];
+        let near_cliff = PhysicalRect::new(6, 40, 406, 240);
+        assert_eq!(clamp_pin_move_to_monitors(near_cliff, -20, 0, &asym), (-6, 0));
+        // 但在下方共有高度 y=500..700 则可顺利跨过 x=0 进入左副屏
+        let below_cliff = PhysicalRect::new(6, 500, 406, 700);
+        assert_eq!(clamp_pin_move_to_monitors(below_cliff, -20, 0, &asym), (-20, 0));
+
+        // 5. 已被鼠标拖出一半到屏外时：禁止继续往屏外推，允许往屏内拉回
+        let half_out = PhysicalRect::new(1720, 200, 2120, 500);
+        assert_eq!(clamp_pin_move_to_monitors(half_out, 10, 0, &mons), (0, 0));
+        assert_eq!(clamp_pin_move_to_monitors(half_out, -10, 0, &mons), (-10, 0));
+
+        // 6. 500% 放大超屏贴图（9600x5400 在双屏 -1920..1920, 0..1080）：允许在有效画幅内平移，撞边禁止露空
+        let single_mon = vec![mons[1].clone()];
+        let zoomed_at_origin = PhysicalRect::new(0, 0, 9600, 5400);
+        assert_eq!(clamp_pin_move_to_monitors(zoomed_at_origin, 10, 0, &single_mon), (0, 0));
+        assert_eq!(clamp_pin_move_to_monitors(zoomed_at_origin, -30, -20, &single_mon), (-30, -20));
+        let zoomed_near_end = PhysicalRect::new(-7675, 0, 1925, 5400);
+        assert_eq!(clamp_pin_move_to_monitors(zoomed_near_end, -20, 0, &single_mon), (-5, 0));
     }
 }
