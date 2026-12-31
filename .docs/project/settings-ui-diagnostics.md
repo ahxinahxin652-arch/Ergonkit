@@ -14,7 +14,7 @@
   - `log_model.rs`：`LogLevel`、`LogDomain`（8 域枚举）、定长零堆分配 `LogRecord`、`DiagnosticsFormatter`（纯文本诊断快照格式化，可全量单测）
 - **纯原生 UI 微内核（`crates/ergonkit-ui/src/`）**：
   - `theme/mod.rs`：`FluentTheme`（支持 `ThemeMode::System / Light / Dark` 三态切换，浅色模式以 `#ECF4FD` 为基准向上延展更轻盈浅蓝侧边栏/卡片/按钮、向下延展柔和深蓝悬停/选中态，标题栏关闭按钮悬停 `HTCLOSE` 切为 `IDC_HAND` 手型指针，监听 `WM_SETTINGCHANGE` 同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`）
-  - `widgets/`：`draw_toggle_switch`、`draw_compact_setting_card`、`draw_segmented_control`（三态主题分段条）、`draw_dropdown_trigger` / `draw_dropdown_popup`（零额外 HWND 纯 Direct2D 下拉选择器，去除左侧蓝条改为柔和淡蓝选中胶囊）、`draw_link_button`（纯矢量外链图标）、`draw_vertical_scrollbar` / `ScrollBarMetrics`（按真实内容高度动态显隐与拖拽）、`draw_hotkey_recorder`、`paint_annotation_toolbar`、`draw_nav_item`（去除左侧蓝条，支持未开放页禁用态）、`draw_compact_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，复用 `TextFormatCache` 与 `utf16_scratch` 临时缓冲，按当前语言动态切换 DirectWrite 排版区域，**零 WebView2 / 零 D3D11 常驻**）
+  - `widgets/`：`draw_toggle_switch`、`draw_compact_setting_card`、`draw_segmented_control`（三态主题分段条）、`draw_dropdown_trigger` / `draw_dropdown_popup`（零额外 HWND 纯 Direct2D 下拉选择器，去除左侧蓝条改为柔和淡蓝选中胶囊）、`draw_link_button`（纯矢量外链图标）、`draw_micro_icon_button`（`22×22 DIP` 矢量目录/改名/清空/删除/确认微图标按钮）、`draw_radio_dot`、`draw_inline_text_input`（零子 HWND 纯 Direct2D 内联文本输入框，支持 `WM_CHAR` 中英文 IME 与超长输入尾随滚动）、`draw_vertical_scrollbar` / `ScrollBarMetrics`（按真实内容高度动态显隐与拖拽）、`draw_hotkey_recorder`、`paint_annotation_toolbar`、`draw_nav_item`（去除左侧蓝条，支持未开放页禁用态）、`draw_compact_metric_card`（全由软件 Direct2D + DirectWrite 抗锯齿绘制，单行文本统一启用 `DWRITE_TRIMMING_GRANULARITY_CHARACTER` 省略号与 `D2D1_DRAW_TEXT_OPTIONS_CLIP` 硬件裁剪彻底杜绝超宽溢出，复用 `TextFormatCache` 与 `utf16_scratch` 临时缓冲，按当前语言动态切换 DirectWrite 排版区域，**零 WebView2 / 零 D3D11 常驻**）
 - **日志与诊断采集层（`crates/ergonkit-platform/src/diagnostics/`）**：
   - `async_logger.rs`：`AsyncLogger`（无锁有界 MPSC 环形缓冲 + 独立低优先级 `LogWriterThread` + `5 MB × 5` 自动轮转 + 动态原子 `AtomicU8` 日志级别热切换）
   - `perf_metrics.rs`：`PerfMetricsRegistry`（Hook 延迟对数分桶直方图 `P50/P95/P99`、抓屏耗时、连点漂移统计）
@@ -29,6 +29,7 @@
    - 依据当前标签页真实内容高度与视口高度动态计算 `ScrollBarMetrics`：内容未超出视口时锁死 `scroll_y = 0` 且不渲染滚动条，超出视口时渲染极简圆角垂直滚动条并支持滚轮与鼠标拖拽滑块；
    - 修改任意设置项 → `AppConfig` 校验通过 → 写入 `config.json.tmp` → `FlushFileBuffers` → 原子替换 `config.json` → 立即同步生效（含主题模式即时刷新 DWM 标题栏、热键重绑与托盘菜单文案刷新、日志级别热切换）；
    - **快捷键捕获录制链路**：点击截图/快速截图/贴图任意 `HotkeyRecorder` → 立即调用 `HotkeyManager::suspend_all()` 临时挂起全局热键防止自触发 → 拦截 `WM_KEYDOWN` / `WM_SYSKEYDOWN`（支持 `Alt` 组合无蜂鸣）校验按键合法性、应用内冲突与系统占用探测（`probe_os_available`）→ 通过则落盘并 `resume_all()` 即时生效；失败则保留原绑定并在页面状态栏告警；按 `Esc`、点击空白、切页、窗口失焦（`WM_KILLFOCUS`）或关窗均自动取消录制并恢复原热键。
+   - 「截图与贴图」页内置极简「贴图分组」原生管理卡片：精确对齐 `344 DIP` 卡片宽度（单选圆点 + 省略号裁剪组名 + 数量胶囊 + 4 枚 `22×22 DIP` 矢量微图标），支持切换分组、内联新建/重命名、打开分组目录、清空组内图片与删除自定义分组，并同步联动托盘右键二级分组菜单与悬停提示。
    - 关闭设置窗 → 销毁 `HWND`、释放 Direct2D 渲染目标与字体缓存 → 触发 `IDXGIDevice3::Trim()` → `ResourceHealthSampler` 记录关闭前后工作集与 GDI/USER 句柄差值至 `[UI]` 日志。
 2. **三维度异步日志与安全兜底链路**：
    - 任意线程调用日志宏 → 原子检查当前级别过滤 → 组装栈上定长 `LogRecord` 压入无锁有界 MPSC 缓冲（`< 1 µs`；队列满时仅丢弃 `TRACE`/`DEBUG` 并原子递增 `dropped_count`，永不阻塞调用线程）；

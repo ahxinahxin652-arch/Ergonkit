@@ -14,16 +14,18 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
@@ -228,6 +230,16 @@ impl TextFormatCache {
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
+            // 单行不换行文本强制启用字符级省略号裁切，彻底杜绝超长分组名/文件名溢出控件宽度
+            if !style.wrap {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let ellipsis = dwrite.CreateEllipsisTrimmingSign(&fmt).ok();
+                let _ = fmt.SetTrimming(&trimming, ellipsis.as_ref());
+            }
             fmt
         };
 
@@ -363,14 +375,19 @@ impl Canvas2D for D2dRtCanvas<'_> {
         self.set_brush_color(style.color);
         let d2d_rect = self.shift_rect(rect);
         let utf16 = self.text_formats.encode_utf16(text);
-        // SAFETY: format 来自缓存、utf16 借用复用临时缓冲且 brush 为复用纯色画刷，零每调用堆分配
+        let draw_opts = if style.wrap {
+            D2D1_DRAW_TEXT_OPTIONS_NONE
+        } else {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP
+        };
+        // SAFETY: format 来自缓存、utf16 借用复用临时缓冲且 brush 为复用纯色画刷，单行文本附带硬件裁剪防越界
         unsafe {
             self.rt.DrawText(
                 utf16,
                 &format,
                 &d2d_rect,
                 self.brush,
-                Default::default(),
+                draw_opts,
                 Default::default(),
             );
         }

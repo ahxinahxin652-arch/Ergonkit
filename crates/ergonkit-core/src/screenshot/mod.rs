@@ -9,6 +9,7 @@ pub mod annotation;
 pub mod compact_image;
 pub mod editor;
 pub mod image_buffer;
+pub mod pin_group;
 pub mod pin_state;
 pub mod selection;
 pub mod toolbar_model;
@@ -35,6 +36,12 @@ pub use compact_image::CompactBgraImage;
 pub use editor::{AnnotationDraft, AnnotationEditor};
 pub use image_buffer::{
     f16_to_f32, tonemap_scrgb_to_srgb8, BgraImage, PixelRgb, ScRgbF16ToSrgbLut,
+};
+pub use pin_group::{
+    format_gallery_hud_label, is_safe_group_id, PinGroupIndex, PinGroupItem, PinGroupManifest,
+    PinGroupMeta, PinGroupRegistry, PinGroupSummary, DEFAULT_GROUP_ID,
+    INITIAL_PRESET_GROUP_COUNT, MAX_GROUP_NAME_CHARS, MAX_PERSISTED_GROUPS,
+    PIN_GROUP_MANIFEST_VERSION,
 };
 pub use pin_state::{
     clamp_pin_move_to_monitors, compute_pin_canvas_insets, compute_pin_shadow_insets,

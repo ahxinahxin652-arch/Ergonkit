@@ -15,9 +15,10 @@ pub mod window_probe;
 pub use capture_dxgi::{capture_virtual_desktop, CaptureOutcome};
 pub use capture_gdi::{capture_monitors_gdi, capture_virtual_desktop_gdi};
 pub use clipboard_io::{
-    clipboard_sequence_number, encode_png_bytes, encode_region_png_bytes, prompt_and_save_png,
-    prompt_and_save_region_png, read_image_from_clipboard, write_image_to_clipboard,
-    write_region_to_clipboard, write_text_to_clipboard,
+    clipboard_sequence_number, decode_png_bytes, encode_png_bytes, encode_region_png_bytes,
+    prompt_and_save_png, prompt_and_save_region_png, read_image_from_clipboard, read_png_file,
+    write_image_to_clipboard, write_image_to_clipboard_returning_png, write_region_to_clipboard,
+    write_region_to_clipboard_returning_png, write_text_to_clipboard,
 };
 pub use composer::{compose_annotated_image, compose_selection_image};
 pub(crate) use composer::draw_annotation_item_on_rt;

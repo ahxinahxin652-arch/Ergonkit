@@ -22,8 +22,10 @@ use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
     capture_virtual_desktop, clipboard_sequence_number, compose_selection_image,
     current_cursor_position, prompt_and_save_png, prompt_and_save_region_png,
-    snapshot_visible_window_hierarchy, write_image_to_clipboard, write_region_to_clipboard,
-    write_text_to_clipboard, ColorRgba, FontWeight, SharedDCompLease, TextAlign, TextStyle,
+    snapshot_visible_window_hierarchy, write_image_to_clipboard,
+    write_image_to_clipboard_returning_png, write_region_to_clipboard,
+    write_region_to_clipboard_returning_png, write_text_to_clipboard, ColorRgba, FontWeight,
+    SharedDCompLease, TextAlign, TextStyle,
 };
 use ergonkit_platform::win32::{
     create_screenshot_overlay_window, enumerate_monitors, AsyncUiaProber, KeyModifiers,
@@ -37,6 +39,7 @@ use super::toolbar::AnnotationToolbar;
 use super::{vk_to_move_direction, KeyMoveDriver, VK_LEFT, VK_RIGHT};
 
 const VK_BACK: u32 = 0x08;
+const VK_TAB: u32 = 0x09;
 const VK_RETURN: u32 = 0x0D;
 const VK_SHIFT: u32 = 0x10;
 const VK_ESCAPE: u32 = 0x1B;
@@ -156,13 +159,13 @@ impl ScreenshotCoordinator {
         }
     }
 
-    /// 响应贴图热键：若当前没有处于截图遮罩态，则从剪贴板创建桌面贴图（刚截完图自动原位贴图）
+    /// 响应贴图热键：默认组从剪贴板贴图，非默认组走 Plan B 单窗画册（新图直贴 / 未截图打开 / 再按原地翻页）
     pub fn trigger_pin_from_clipboard(&self) {
         if self.is_session_active() {
             return;
         }
         let monitors = enumerate_monitors();
-        if let Err(e) = PinWindowManager::create_pin_from_clipboard(&self.pin_manager, &monitors) {
+        if let Err(e) = PinWindowManager::pin_or_step_active_group(&self.pin_manager, &monitors) {
             self.logger.log(
                 LogLevel::Warn,
                 LogDomain::Pin,
@@ -171,12 +174,12 @@ impl ScreenshotCoordinator {
         }
     }
 
-    /// 优雅退出前关闭所有活跃遮罩与桌面贴图
+    /// 优雅退出前关闭所有活跃遮罩与桌面贴图并排空磁盘写盘队列
     pub fn shutdown_all(&self) {
         if let Some(ov) = self.active_overlay.borrow().as_ref() {
             ov.close();
         }
-        self.pin_manager.borrow_mut().destroy_all();
+        self.pin_manager.borrow_mut().close_all();
     }
 }
 
@@ -485,15 +488,33 @@ impl ScreenshotOverlayView {
         match pending {
             PendingOverlayExport::CopyClipboard { selection: sel } => {
                 let ann_count = self.editor.items().len();
-                let write_res = if ann_count == 0 {
-                    // 无标注快速直通路径：零 crop_virtual、零中间 DIB Vec，直接从 frozen 选区直写剪贴板
-                    write_region_to_clipboard(None, &self.frozen, sel)
+                let (store_rc, active_gid, is_default) = {
+                    let st_rc = self.pin_manager.borrow().group_store();
+                    let (gid, is_def) = {
+                        let st = st_rc.borrow();
+                        let g = st.active_group();
+                        (g.id.clone(), g.is_default)
+                    };
+                    (st_rc, gid, is_def)
+                };
+
+                // 非默认分组直接复用写剪贴板时已编码的 PNG 字节流零拷贝异步落盘（0 ms 额外编码、0 ms 阻塞 UI）
+                let write_res: Result<Option<Vec<u8>>, _> = if ann_count == 0 {
+                    if is_default {
+                        write_region_to_clipboard(None, &self.frozen, sel).map(|()| None)
+                    } else {
+                        write_region_to_clipboard_returning_png(None, &self.frozen, sel).map(Some)
+                    }
                 } else {
                     match compose_selection_image(&self.frozen, sel, self.editor.items()) {
                         Ok(img) => {
                             // 标注合成完毕立刻先释放 17 MB 全虚拟桌面 frozen，再执行剪贴板编码写盘
                             self.release_frozen_pixels();
-                            write_image_to_clipboard(None, &img)
+                            if is_default {
+                                write_image_to_clipboard(None, &img).map(|()| None)
+                            } else {
+                                write_image_to_clipboard_returning_png(None, &img).map(Some)
+                            }
                         }
                         Err(e) => {
                             self.logger.log(
@@ -506,11 +527,34 @@ impl ScreenshotOverlayView {
                     }
                 };
                 match write_res {
-                    Ok(()) => {
+                    Ok(png_opt) => {
                         let seq = clipboard_sequence_number();
-                        self.pin_manager
-                            .borrow_mut()
-                            .record_copied_capture(seq, PhysicalPoint::new(sel.left, sel.top));
+                        let origin = PhysicalPoint::new(sel.left, sel.top);
+                        let persisted_id = if let Some(png_bytes) = png_opt {
+                            let dt = self.clock.local_datetime();
+                            let stamp = dt.format_file_stamp();
+                            let created_ms = dt.to_sortable_stamp();
+                            store_rc
+                                .borrow_mut()
+                                .append_png_bytes(
+                                    &active_gid,
+                                    png_bytes,
+                                    sel.width() as u32,
+                                    sel.height() as u32,
+                                    origin,
+                                    &stamp,
+                                    created_ms,
+                                )
+                                .map(|it| it.id)
+                        } else {
+                            None
+                        };
+                        self.pin_manager.borrow_mut().record_copied_capture(
+                            seq,
+                            origin,
+                            active_gid.clone(),
+                            persisted_id,
+                        );
                         let mode_tag = match self.mode {
                             CaptureMode::Normal => "normal",
                             CaptureMode::Quick => "quick",
@@ -519,7 +563,7 @@ impl ScreenshotOverlayView {
                             LogLevel::Info,
                             LogDomain::Capture,
                             &format!(
-                                "copied_to_clipboard mode={mode_tag} size={}x{} annotations={ann_count}",
+                                "copied_to_clipboard mode={mode_tag} size={}x{} annotations={ann_count} group={active_gid} persisted_item={persisted_id:?}",
                                 sel.width(),
                                 sel.height()
                             ),
@@ -539,10 +583,11 @@ impl ScreenshotOverlayView {
                 _gpu_handoff,
             } => match compose_selection_image(&self.frozen, sel, self.editor.items()) {
                 Ok(img) => {
-                    // 先彻底释放 17 MB 全虚拟桌面 frozen，再创建新贴图窗口，杜绝冻结全屏与贴图 GPU 缓冲重叠
+                    // 先彻底释放 17 MB 全虚拟桌面 frozen，再创建/复用贴图窗口，杜绝冻结全屏与贴图 GPU 缓冲重叠
                     self.release_frozen_pixels();
                     let origin = PhysicalPoint::new(sel.left, sel.top);
-                    if let Err(e) = PinWindowManager::create_pin_at(&self.pin_manager, img, origin)
+                    if let Err(e) =
+                        PinWindowManager::pin_captured_selection(&self.pin_manager, img, origin)
                     {
                         self.logger.log(
                             LogLevel::Error,
@@ -1001,6 +1046,71 @@ impl ScreenshotOverlayView {
             },
         );
     }
+
+    /// 处于非默认持久化分组时，在当前屏幕顶部居中呈现极轻防呆胶囊（严格宽度钳位 + 省略号裁剪，按 Tab 临场切组）
+    fn paint_active_group_pill(&self, canvas: &mut OverlayCanvas<'_>) {
+        let store_rc = self.pin_manager.borrow().group_store();
+        let (group_name, item_count, is_default) = {
+            let st = store_rc.borrow();
+            let g = st.active_group();
+            (
+                g.name.clone(),
+                st.registry().group_item_count(&g.id),
+                g.is_default,
+            )
+        };
+        if is_default {
+            return;
+        }
+        let mon_bounds = self
+            .monitor_at(self.cursor_virtual)
+            .map_or(self.frozen.bounds(), |m| m.bounds);
+        let s = self.scale_at(self.cursor_virtual);
+        let loc_rc = self.pin_manager.borrow().locale();
+        let loc = loc_rc.borrow();
+        let text = loc.fmt2(
+            TextKey::OverlayGroupSaving,
+            &group_name,
+            &item_count.to_string(),
+        );
+        drop(loc);
+
+        let max_pill_w = ((260.0 * s).round() as i32).min(mon_bounds.width() - 32);
+        let est_w = (estimate_overlay_text_width(&text, s) + 28.0 * s).round() as i32;
+        let pill_w = est_w.clamp((96.0 * s).round() as i32, max_pill_w.max(96));
+        let pill_h = (25.0 * s).round() as i32;
+        let left = mon_bounds.left + (mon_bounds.width() - pill_w) / 2;
+        let top = mon_bounds.top + (14.0 * s).round() as i32;
+        let pill_rect = PhysicalRect::new(left, top, left + pill_w, top + pill_h);
+        let radius = (pill_h as f32) * 0.5;
+
+        canvas.fill_rounded_rect(pill_rect, radius, ColorRgba::from_rgb_u8(18, 24, 34, 0.84));
+        canvas.stroke_rounded_rect(
+            pill_rect,
+            radius,
+            ColorRgba::from_rgb_u8(76, 194, 255, 0.52),
+            1.0 * s,
+        );
+        let text_inset = (10.0 * s).round() as i32;
+        let text_rect = PhysicalRect::new(
+            pill_rect.left + text_inset,
+            pill_rect.top,
+            (pill_rect.right - text_inset).max(pill_rect.left + 8),
+            pill_rect.bottom,
+        );
+        canvas.draw_text(
+            &text,
+            text_rect,
+            TextStyle {
+                size_dip: 11.0 * s,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Center,
+                vcenter: true,
+                wrap: false,
+                color: ColorRgba::from_rgb_u8(224, 242, 254, 0.96),
+            },
+        );
+    }
 }
 
 /// 估算多语言提示文案像素宽度（供尺寸胶囊与底部提示条自适应宽度，零额外 DirectWrite 测量分配）
@@ -1170,6 +1280,9 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         } else {
             self.toolbar.clear_layout();
         }
+
+        // 非默认持久化分组在屏顶呈现极轻防呆胶囊（避免忘切回默认组导致杂图误存）
+        self.paint_active_group_pill(canvas);
 
         // 未锁定选区，或锁定后拖拽控制柄/四边精调时自动联动显示像素放大镜
         if self.selection.phase() != SelectionPhase::Locked || self.selection.is_resizing() {
@@ -1472,6 +1585,17 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         }
 
         match vk {
+            VK_TAB if !mods.ctrl && !mods.alt && !mods.win => {
+                let next_id = {
+                    let st_rc = self.pin_manager.borrow().group_store();
+                    let next = st_rc.borrow_mut().cycle_active_group();
+                    next.id
+                };
+                self.pin_manager
+                    .borrow_mut()
+                    .on_active_group_switched(&next_id);
+                OverlayResponse::Repaint
+            }
             VK_ESCAPE => {
                 self.stop_key_move();
                 OverlayResponse::CloseSession

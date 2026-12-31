@@ -29,13 +29,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, HTCLOSE, IDC_ARROW, IDC_HAND, IDC_NO, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_VISIBLE,
+    CW_USEDEFAULT, GWLP_USERDATA, HICON, HTCLIENT, HTCLOSE, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_NO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_VISIBLE,
 };
 
 use super::hotkey::{HotkeyAction, HotkeyManager};
@@ -43,7 +43,9 @@ use super::overlay_host::{read_current_key_modifiers, KeyModifiers};
 use super::raii::{as_pcwstr, to_wide_null};
 use super::single_instance::activate_window_message_id;
 use super::system_events::{enumerate_monitors, is_system_dark_mode};
-use super::tray::{load_embedded_app_icon, TrayHost, TrayMenuCommand, WM_TRAY_CALLBACK};
+use super::tray::{
+    load_embedded_app_icon, TrayGroupEntry, TrayHost, TrayMenuCommand, WM_TRAY_CALLBACK,
+};
 use super::uipi::query_windows_version;
 use crate::graphics::{Canvas2D, D2dWindowSurface};
 
@@ -99,6 +101,10 @@ impl HostControlHandle {
             .set_pin_counts(active_pins, closed_pins);
     }
 
+    pub fn set_tray_groups(&self, groups: Vec<TrayGroupEntry>) {
+        self.tray.borrow_mut().set_groups(groups);
+    }
+
     pub fn set_tray_hotkey_labels(&self, capture: String, quick_capture: String, pin: String) {
         self.tray
             .borrow_mut()
@@ -151,6 +157,11 @@ impl HostRuntimeContext {
     /// 同步活跃桌面贴图数与已关闭（可恢复）贴图数至托盘右键菜单
     pub fn set_tray_pin_counts(&mut self, active_pins: usize, closed_pins: usize) {
         self.control.set_tray_pin_counts(active_pins, closed_pins);
+    }
+
+    /// 同步托盘右键菜单分组列表与悬停提示中的当前分组状态
+    pub fn set_tray_groups(&mut self, groups: Vec<TrayGroupEntry>) {
+        self.control.set_tray_groups(groups);
     }
 
     /// 同步托盘菜单中的截图快捷键显示文本
@@ -378,6 +389,7 @@ pub enum WindowCursor {
     #[default]
     Arrow,
     Hand,
+    IBeam,
     Forbidden,
 }
 
@@ -386,6 +398,7 @@ impl WindowCursor {
         match self {
             Self::Arrow => IDC_ARROW,
             Self::Hand => IDC_HAND,
+            Self::IBeam => IDC_IBEAM,
             Self::Forbidden => IDC_NO,
         }
     }
@@ -435,6 +448,10 @@ pub trait FluentWindowDelegate {
     }
     /// 键盘按键事件（含 `WM_SYSKEYDOWN` 以捕获 `Alt+...` / `F10`）；返回 true 表示消费该事件并重绘
     fn on_key_down(&mut self, _vk: u32, _mods: KeyModifiers) -> bool {
+        false
+    }
+    /// 字符输入事件（`WM_CHAR`，供原生内联分组输入框支持中英文与 IME 输入）；返回 true 表示消费并重绘
+    fn on_char(&mut self, _ch: char) -> bool {
         false
     }
     /// 窗口失去键盘焦点（供快捷键录制态或下拉菜单自动收起）
@@ -950,6 +967,18 @@ unsafe extern "system" fn fluent_wnd_proc(
             }
             // SAFETY: 未消费的系统键（如 Alt+F4 关窗）交还系统默认处理
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if state.delegate.on_char(ch) {
+                    // SAFETY: 内联文本输入更新后立即重绘
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            LRESULT(0)
         }
         WM_SYSCHAR => LRESULT(0),
         WM_KILLFOCUS => {

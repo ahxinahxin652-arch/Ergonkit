@@ -15,6 +15,7 @@ use ergonkit_core::common::{
     HotkeySpec, LatencyHistogram, LocaleCatalog, LogDomain, LogLevel, ResourceHealthSnapshot,
     TextKey, ThemeMode,
 };
+use ergonkit_core::screenshot::{MAX_GROUP_NAME_CHARS, MAX_PERSISTED_GROUPS};
 use ergonkit_platform::diagnostics::{
     export_diagnostics_snapshot, sample_resource_health, AsyncLogger, DiagnosticsExportContext,
 };
@@ -23,14 +24,15 @@ use ergonkit_platform::win32::{
     create_fluent_window, is_current_process_elevated, is_system_dark_mode, load_locale_on_demand,
     open_in_explorer, open_url, query_windows_version, save_config, AppPaths, FluentWindowDelegate,
     FluentWindowHandle, FluentWindowOptions, HostControlHandle, HotkeyAction, KeyModifiers,
-    SystemClock, WindowCursor,
+    PinGroupStore, SystemClock, TrayGroupEntry, WindowCursor,
 };
 use ergonkit_ui::theme::FluentTheme;
 use ergonkit_ui::widgets::{
     draw_badge, draw_button, draw_compact_metric_card, draw_compact_page_title,
     draw_compact_setting_card, draw_dropdown_popup, draw_dropdown_trigger, draw_hotkey_recorder,
-    draw_link_button, draw_nav_item, draw_segmented_control, draw_toggle_switch,
-    draw_vertical_scrollbar, hit_test, DropdownMenuLayout, HitRegion, ScrollBarMetrics,
+    draw_inline_text_input, draw_link_button, draw_micro_icon_button, draw_nav_item,
+    draw_radio_dot, draw_segmented_control, draw_toggle_switch, draw_vertical_scrollbar, hit_test,
+    DropdownMenuLayout, HitRegion, MicroIcon, MicroIconTone, ScrollBarMetrics,
 };
 
 use crate::screenshot::{PinWindowManager, ScreenshotCoordinator};
@@ -99,6 +101,7 @@ pub struct AppSharedState {
     pub locale: Rc<RefCell<LocaleCatalog>>,
     pub hook_histogram: LatencyHistogram,
     pub leak_detector: HandleLeakDetector,
+    pub group_store: Rc<RefCell<PinGroupStore>>,
     pub screenshot: Rc<ScreenshotCoordinator>,
     pub host_control: Option<HostControlHandle>,
     pub open_window: Option<FluentWindowHandle>,
@@ -115,6 +118,42 @@ fn slot_to_action(slot: HotkeySlot) -> HotkeyAction {
 }
 
 impl AppSharedState {
+    /// 将最新贴图分组摘要同步至系统托盘二级菜单与悬停提示
+    pub fn sync_tray_groups(&self) {
+        let Some(ref host) = self.host_control else {
+            return;
+        };
+        let entries: Vec<TrayGroupEntry> = self
+            .group_store
+            .borrow()
+            .summaries()
+            .into_iter()
+            .map(|s| TrayGroupEntry {
+                name: s.name,
+                is_default: s.is_default,
+                item_count: s.item_count,
+                is_active: s.is_active,
+            })
+            .collect();
+        host.set_tray_groups(entries);
+    }
+
+    /// 切换当前激活贴图分组（同步关闭旧非默认组画册释放显存、刷新托盘提示与设置窗）
+    pub fn switch_active_group(&self, group_id: &str) -> bool {
+        let changed = self.group_store.borrow_mut().set_active_group(group_id);
+        if changed {
+            self.screenshot
+                .pin_manager()
+                .borrow_mut()
+                .on_active_group_switched(group_id);
+            self.sync_tray_groups();
+            if let Some(ref win) = self.open_window {
+                win.request_repaint();
+            }
+        }
+        changed
+    }
+
     /// 将当前配置的全局暂停态、全局热键与托盘快捷键文案即时同步至宿主窗口
     ///
     /// @description 当 `global_paused == true` 时彻底解绑全部系统热键，避免游戏/全屏应用按键被截获且杜绝误触截图
@@ -303,9 +342,14 @@ impl AppSharedState {
         let (new_catalog, source) = load_locale_on_demand(lang, &self.paths.data_dir);
         let arena_bytes = new_catalog.heap_bytes();
         let win_title = new_catalog.get(TextKey::SettingsWindowTitle).to_string();
+        let default_group_label = new_catalog.get(TextKey::GroupDefaultName).to_string();
         // 原地替换共享单语言容器，旧语言 Arena 在此立刻 Drop 归还内存
         *self.locale.borrow_mut() = new_catalog;
+        self.group_store
+            .borrow_mut()
+            .sync_default_group_label(&default_group_label);
 
+        self.sync_tray_groups();
         if let Some(ref host) = self.host_control {
             host.refresh_tray_locale();
         }
@@ -461,10 +505,25 @@ enum ControlId {
     ToggleScreenshotEnabled,
     ToggleSmartSnap,
     RecordHotkey(HotkeySlot),
+    GroupAddStart,
+    GroupInlineInput,
+    GroupInlineConfirm,
+    GroupInlineCancel,
+    GroupSelect(usize),
+    GroupOpenDir(usize),
+    GroupRenameStart(usize),
+    GroupClear(usize),
+    GroupDelete(usize),
     SelectLogLevel(LogLevel),
     ExportDiagnostics,
     OpenLogsDir,
     ScrollBarTrack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupEditMode {
+    Adding,
+    Renaming(String),
 }
 
 const AUTOSTART_OPTIONS: [(AutostartMode, TextKey); 3] = [
@@ -497,6 +556,8 @@ struct SettingsWindowView {
     system_is_dark: bool,
     status_banner: Option<String>,
     recording_hotkey: Option<HotkeySlot>,
+    group_edit: Option<GroupEditMode>,
+    group_input: String,
     open_dropdown: Option<DropdownKind>,
     dropdown_trigger_rect: Option<DipRect>,
     scroll_y: f32,
@@ -522,6 +583,8 @@ impl SettingsWindowView {
             system_is_dark,
             status_banner: None,
             recording_hotkey: None,
+            group_edit: None,
+            group_input: String::new(),
             open_dropdown: None,
             dropdown_trigger_rect: None,
             scroll_y: 0.0,
@@ -556,19 +619,116 @@ impl SettingsWindowView {
         }
     }
 
+    fn cancel_group_edit(&mut self) -> bool {
+        if self.group_edit.take().is_some() {
+            self.group_input.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn commit_group_edit(&mut self) {
+        let Some(mode) = self.group_edit.clone() else {
+            return;
+        };
+        let input = self.group_input.trim().to_string();
+        let loc_rc = self.locale_rc();
+        if input.is_empty() {
+            let loc = loc_rc.borrow();
+            self.status_banner = Some(loc.get(TextKey::GroupErrEmptyName).to_string());
+            return;
+        }
+        match mode {
+            GroupEditMode::Adding => {
+                let res = self.shared.borrow().group_store.borrow_mut().add_group(&input);
+                let loc = loc_rc.borrow();
+                match res {
+                    Ok(meta) => {
+                        self.group_edit = None;
+                        self.group_input.clear();
+                        self.status_banner = Some(loc.fmt1(TextKey::GroupCreated, &meta.name));
+                        drop(loc);
+                        self.shared.borrow().sync_tray_groups();
+                    }
+                    Err(_) => {
+                        self.status_banner = Some(loc.fmt1(
+                            TextKey::GroupErrLimit,
+                            &MAX_PERSISTED_GROUPS.to_string(),
+                        ));
+                    }
+                }
+            }
+            GroupEditMode::Renaming(gid) => {
+                let res = self
+                    .shared
+                    .borrow()
+                    .group_store
+                    .borrow_mut()
+                    .rename_group(&gid, &input);
+                let loc = loc_rc.borrow();
+                match res {
+                    Ok(name) => {
+                        self.group_edit = None;
+                        self.group_input.clear();
+                        self.status_banner = Some(loc.fmt1(TextKey::GroupRenamed, &name));
+                        drop(loc);
+                        self.shared.borrow().sync_tray_groups();
+                    }
+                    Err(_) => {
+                        self.status_banner = Some(loc.get(TextKey::GroupErrEmptyName).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn group_id_at(&self, idx: usize) -> Option<(String, String, bool)> {
+        self.shared
+            .borrow()
+            .group_store
+            .borrow()
+            .registry()
+            .groups()
+            .get(idx)
+            .map(|g| (g.id.clone(), g.name.clone(), g.is_default))
+    }
+
+    fn hover_hint_for_banner(&self) -> Option<String> {
+        let key = match self.hovered? {
+            ControlId::GroupOpenDir(_) => TextKey::GroupActionOpenDir,
+            ControlId::GroupRenameStart(_) => TextKey::GroupActionRename,
+            ControlId::GroupClear(_) => TextKey::GroupActionClear,
+            ControlId::GroupDelete(_) => TextKey::GroupActionDelete,
+            _ => return None,
+        };
+        Some(self.locale_rc().borrow().get(key).to_string())
+    }
+
     /// 精确计算当前标签页真实内容总高度（确保滚动条与滚轮边界零延迟、零伪滚动）
     fn measure_active_tab_height(&self) -> f32 {
         let header_h = 26.0 + 12.0;
-        let banner_extra = if self.status_banner.is_some() {
-            36.0
-        } else {
-            0.0
-        };
+        let has_banner = self.status_banner.is_some()
+            || (self.active_tab == SettingsTab::Screenshot
+                && self.hover_hint_for_banner().is_some());
+        let banner_extra = if has_banner { 36.0 } else { 0.0 };
         let body_h = match self.active_tab {
             // 6 张紧凑单行卡 (46 DIP) + 5 个间距 (10 DIP)：全局暂停 / 语言 / 外观主题 / 开机自启 / 数据目录 / 关于
             SettingsTab::General => 6.0 * 46.0 + 5.0 * 10.0 + banner_extra,
-            // 2 张开关卡 (46 DIP) + 1 张 3 行热键分组卡 (132 DIP) + 2 个间距 (10 DIP)
-            SettingsTab::Screenshot => 46.0 + 10.0 + 46.0 + 10.0 + 132.0 + banner_extra,
+            // 2 张开关卡 (46 DIP) + 1 张 3 行热键分组卡 (132 DIP) + 分组管理卡 (标题36 + 可选输入38 + N*38) + 间距
+            SettingsTab::Screenshot => {
+                let group_count = self
+                    .shared
+                    .borrow()
+                    .group_store
+                    .borrow()
+                    .registry()
+                    .groups()
+                    .len() as f32;
+                let edit_row_h = if self.group_edit.is_some() { 38.0 } else { 0.0 };
+                let groups_card_h = 36.0 + edit_row_h + group_count * 38.0;
+                46.0 + 10.0 + 46.0 + 10.0 + 132.0 + 10.0 + groups_card_h + 10.0 + banner_extra
+            }
             // 2 行指标栅格 (72×2 + 8) + 权限构建横条 (44) + 日志级别卡 (46) + 诊断日志卡 (48) + 间距
             SettingsTab::Diagnostics => {
                 72.0 + 8.0 + 72.0 + 8.0 + 44.0 + 10.0 + 46.0 + 10.0 + 48.0 + banner_extra
@@ -587,6 +747,16 @@ impl SettingsWindowView {
         }
         if !matches!(id, ControlId::RecordHotkey(_)) {
             self.cancel_hotkey_recording();
+        }
+        if !matches!(
+            id,
+            ControlId::GroupInlineInput
+                | ControlId::GroupInlineConfirm
+                | ControlId::GroupInlineCancel
+                | ControlId::GroupAddStart
+                | ControlId::GroupRenameStart(_)
+        ) {
+            self.cancel_group_edit();
         }
         if !matches!(
             id,
@@ -691,6 +861,99 @@ impl SettingsWindowView {
                     self.recording_hotkey = Some(slot);
                     self.shared.borrow().suspend_global_hotkeys();
                     self.status_banner = Some(prompt);
+                }
+            }
+            ControlId::GroupAddStart => {
+                let count = self
+                    .shared
+                    .borrow()
+                    .group_store
+                    .borrow()
+                    .registry()
+                    .persisted_group_count();
+                if count >= MAX_PERSISTED_GROUPS {
+                    let loc_rc = self.locale_rc();
+                    let loc = loc_rc.borrow();
+                    self.status_banner = Some(loc.fmt1(
+                        TextKey::GroupErrLimit,
+                        &MAX_PERSISTED_GROUPS.to_string(),
+                    ));
+                } else {
+                    self.group_edit = Some(GroupEditMode::Adding);
+                    self.group_input.clear();
+                    self.status_banner = None;
+                }
+            }
+            ControlId::GroupInlineInput => {}
+            ControlId::GroupInlineConfirm => {
+                self.commit_group_edit();
+            }
+            ControlId::GroupInlineCancel => {
+                self.cancel_group_edit();
+            }
+            ControlId::GroupSelect(idx) => {
+                if let Some((gid, gname, _)) = self.group_id_at(idx) {
+                    if self.shared.borrow().switch_active_group(&gid) {
+                        let loc_rc = self.locale_rc();
+                        let loc = loc_rc.borrow();
+                        self.status_banner = Some(loc.fmt1(TextKey::GroupSwitched, &gname));
+                    }
+                }
+            }
+            ControlId::GroupOpenDir(idx) => {
+                if let Some((gid, _, false)) = self.group_id_at(idx) {
+                    let dir = self.shared.borrow().group_store.borrow().group_dir(&gid);
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = open_in_explorer(&dir) {
+                        let loc_rc = self.locale_rc();
+                        let loc = loc_rc.borrow();
+                        self.status_banner = Some(loc.fmt1(TextKey::ErrOpenDir, &e.to_string()));
+                    }
+                }
+            }
+            ControlId::GroupRenameStart(idx) => {
+                if let Some((gid, gname, false)) = self.group_id_at(idx) {
+                    self.group_edit = Some(GroupEditMode::Renaming(gid));
+                    self.group_input = gname;
+                    self.status_banner = None;
+                }
+            }
+            ControlId::GroupClear(idx) => {
+                if let Some((gid, gname, false)) = self.group_id_at(idx) {
+                    let cleared = self.shared.borrow().group_store.borrow_mut().clear_group(&gid);
+                    if cleared > 0 {
+                        self.shared
+                            .borrow()
+                            .screenshot
+                            .pin_manager()
+                            .borrow_mut()
+                            .close_gallery_for_group(&gid);
+                        self.shared.borrow().sync_tray_groups();
+                        let loc_rc = self.locale_rc();
+                        let loc = loc_rc.borrow();
+                        self.status_banner = Some(loc.fmt2(
+                            TextKey::GroupCleared,
+                            &gname,
+                            &cleared.to_string(),
+                        ));
+                    }
+                }
+            }
+            ControlId::GroupDelete(idx) => {
+                if let Some((gid, _, false)) = self.group_id_at(idx) {
+                    self.shared
+                        .borrow()
+                        .screenshot
+                        .pin_manager()
+                        .borrow_mut()
+                        .close_gallery_for_group(&gid);
+                    let res = self.shared.borrow().group_store.borrow_mut().delete_group(&gid);
+                    if let Ok((name, _)) = res {
+                        self.shared.borrow().sync_tray_groups();
+                        let loc_rc = self.locale_rc();
+                        let loc = loc_rc.borrow();
+                        self.status_banner = Some(loc.fmt1(TextKey::GroupDeleted, &name));
+                    }
                 }
             }
             ControlId::SelectLogLevel(level) => {
@@ -1111,6 +1374,221 @@ impl SettingsWindowView {
         }
         cy += hk_card_h + 10.0;
 
+        // 4. 贴图分组管理卡片（严格 344 DIP 精简对齐：单选圆点 + 省略号裁剪组名 + 数量胶囊 + 4 枚 22×22 纯矢量微图标，零溢出）
+        let summaries = self.shared.borrow().group_store.borrow().summaries();
+        let persisted_count = summaries.iter().filter(|g| !g.is_default).count();
+        let edit_row_h = if self.group_edit.is_some() { 38.0 } else { 0.0 };
+        let row_h_grp = 38.0;
+        let header_h_grp = 36.0;
+        let grp_card_h = header_h_grp + edit_row_h + (summaries.len() as f32) * row_h_grp;
+        let c4 = DipRect::from_xywh(x, cy, w, grp_card_h);
+        canvas.fill_rounded_rect(c4, 8.0, theme.card_bg);
+        canvas.stroke_rounded_rect(c4, 8.0, theme.card_border, 1.0);
+
+        // 卡片标题行：左标题（省略裁剪）+ 右侧紧凑「+ 新建」按钮
+        canvas.draw_text(
+            loc.get(TextKey::GroupSectionTitle),
+            DipRect::new(c4.left + 14.0, c4.top, c4.right - 84.0, c4.top + header_h_grp),
+            TextStyle {
+                size_dip: 13.0,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Leading,
+                vcenter: true,
+                wrap: false,
+                color: theme.text_primary,
+            },
+        );
+        let add_btn = DipRect::from_xywh(c4.right - 76.0, c4.top + 6.0, 64.0, 24.0);
+        let add_disabled = persisted_count >= MAX_PERSISTED_GROUPS;
+        draw_button(
+            canvas,
+            theme,
+            add_btn,
+            loc.get(TextKey::GroupAddButton),
+            false,
+            !add_disabled && self.hovered == Some(ControlId::GroupAddStart),
+        );
+        if !add_disabled {
+            self.hits.push(HitRegion::new(ControlId::GroupAddStart, add_btn));
+        }
+
+        let mut row_y = c4.top + header_h_grp;
+
+        // 可选内联新建/重命名输入行（零额外弹窗，宽敞不拥挤）
+        if self.group_edit.is_some() {
+            canvas.draw_line(c4.left + 12.0, row_y, c4.right - 12.0, row_y, theme.divider, 1.0);
+            let input_rect = DipRect::from_xywh(c4.left + 12.0, row_y + 5.0, (w - 88.0).max(120.0), 28.0);
+            draw_inline_text_input(
+                canvas,
+                theme,
+                input_rect,
+                &self.group_input,
+                loc.get(TextKey::GroupNamePlaceholder),
+                true,
+            );
+            self.hits
+                .push(HitRegion::new(ControlId::GroupInlineInput, input_rect));
+
+            let ok_btn = DipRect::from_xywh(c4.right - 68.0, row_y + 5.0, 26.0, 28.0);
+            draw_micro_icon_button(
+                canvas,
+                theme,
+                ok_btn,
+                MicroIcon::Check,
+                self.hovered == Some(ControlId::GroupInlineConfirm),
+                false,
+                MicroIconTone::Primary,
+            );
+            self.hits
+                .push(HitRegion::new(ControlId::GroupInlineConfirm, ok_btn));
+
+            let cancel_btn = DipRect::from_xywh(c4.right - 38.0, row_y + 5.0, 26.0, 28.0);
+            draw_micro_icon_button(
+                canvas,
+                theme,
+                cancel_btn,
+                MicroIcon::Cancel,
+                self.hovered == Some(ControlId::GroupInlineCancel),
+                false,
+                MicroIconTone::Neutral,
+            );
+            self.hits
+                .push(HitRegion::new(ControlId::GroupInlineCancel, cancel_btn));
+            row_y += edit_row_h;
+        }
+
+        // 各分组单行排布：所有文本区域均为精确子矩形 + DirectWrite 省略号硬裁剪，绝不溢出组件宽度
+        for (idx, g) in summaries.iter().enumerate() {
+            canvas.draw_line(c4.left + 12.0, row_y, c4.right - 12.0, row_y, theme.divider, 1.0);
+
+            let row_rect = DipRect::from_xywh(c4.left, row_y, w, row_h_grp);
+            let sel_id = ControlId::GroupSelect(idx);
+            let row_hovered = self.hovered == Some(sel_id);
+            if g.is_active {
+                canvas.fill_rounded_rect(row_rect.inset(4.0, 3.0), 6.0, theme.nav_selected_bg);
+            } else if row_hovered {
+                canvas.fill_rounded_rect(row_rect.inset(4.0, 3.0), 6.0, theme.nav_hover_bg);
+            }
+
+            draw_radio_dot(canvas, theme, c4.left + 20.0, row_y + row_h_grp * 0.5, g.is_active);
+
+            if g.is_default {
+                let badge_rect = DipRect::from_xywh(c4.right - 70.0, row_y + 9.0, 58.0, 20.0);
+                let name_rect =
+                    DipRect::new(c4.left + 34.0, row_y, badge_rect.left - 8.0, row_y + row_h_grp);
+                canvas.draw_text(
+                    &g.name,
+                    name_rect,
+                    TextStyle {
+                        size_dip: 13.0,
+                        weight: if g.is_active {
+                            FontWeight::SemiBold
+                        } else {
+                            FontWeight::Regular
+                        },
+                        align: TextAlign::Leading,
+                        vcenter: true,
+                        wrap: false,
+                        color: theme.text_primary,
+                    },
+                );
+                draw_badge(canvas, theme, badge_rect, loc.get(TextKey::GroupNotSaved), false);
+                self.hits.push(HitRegion::new(sel_id, row_rect));
+            } else {
+                // 4 枚 22×22 矢量微图标紧靠右缘（总宽 100 DIP + 右边距 10 DIP），中间 36 DIP 数量胶囊，左侧 154+ DIP 组名
+                let btn_y = row_y + 8.0;
+                let dir_rect = DipRect::from_xywh(c4.right - 108.0, btn_y, 22.0, 22.0);
+                let ren_rect = DipRect::from_xywh(c4.right - 82.0, btn_y, 22.0, 22.0);
+                let clr_rect = DipRect::from_xywh(c4.right - 56.0, btn_y, 22.0, 22.0);
+                let del_rect = DipRect::from_xywh(c4.right - 30.0, btn_y, 22.0, 22.0);
+                let count_rect = DipRect::from_xywh(c4.right - 150.0, row_y + 9.0, 36.0, 20.0);
+                let name_rect =
+                    DipRect::new(c4.left + 34.0, row_y, count_rect.left - 8.0, row_y + row_h_grp);
+
+                canvas.draw_text(
+                    &g.name,
+                    name_rect,
+                    TextStyle {
+                        size_dip: 13.0,
+                        weight: if g.is_active {
+                            FontWeight::SemiBold
+                        } else {
+                            FontWeight::Regular
+                        },
+                        align: TextAlign::Leading,
+                        vcenter: true,
+                        wrap: false,
+                        color: theme.text_primary,
+                    },
+                );
+
+                let count_text = if g.item_count > 999 {
+                    String::from("999+")
+                } else {
+                    g.item_count.to_string()
+                };
+                draw_badge(canvas, theme, count_rect, &count_text, g.item_count > 0);
+
+                let select_hit = DipRect::new(c4.left, row_y, dir_rect.left - 2.0, row_y + row_h_grp);
+                self.hits.push(HitRegion::new(sel_id, select_hit));
+
+                draw_micro_icon_button(
+                    canvas,
+                    theme,
+                    dir_rect,
+                    MicroIcon::Folder,
+                    self.hovered == Some(ControlId::GroupOpenDir(idx)),
+                    false,
+                    MicroIconTone::Neutral,
+                );
+                self.hits
+                    .push(HitRegion::new(ControlId::GroupOpenDir(idx), dir_rect));
+
+                draw_micro_icon_button(
+                    canvas,
+                    theme,
+                    ren_rect,
+                    MicroIcon::Rename,
+                    self.hovered == Some(ControlId::GroupRenameStart(idx)),
+                    false,
+                    MicroIconTone::Neutral,
+                );
+                self.hits
+                    .push(HitRegion::new(ControlId::GroupRenameStart(idx), ren_rect));
+
+                let clear_disabled = g.item_count == 0;
+                draw_micro_icon_button(
+                    canvas,
+                    theme,
+                    clr_rect,
+                    MicroIcon::Clear,
+                    !clear_disabled && self.hovered == Some(ControlId::GroupClear(idx)),
+                    clear_disabled,
+                    MicroIconTone::Destructive,
+                );
+                if !clear_disabled {
+                    self.hits
+                        .push(HitRegion::new(ControlId::GroupClear(idx), clr_rect));
+                }
+
+                draw_micro_icon_button(
+                    canvas,
+                    theme,
+                    del_rect,
+                    MicroIcon::Delete,
+                    self.hovered == Some(ControlId::GroupDelete(idx)),
+                    false,
+                    MicroIconTone::Destructive,
+                );
+                self.hits
+                    .push(HitRegion::new(ControlId::GroupDelete(idx), del_rect));
+            }
+
+            row_y += row_h_grp;
+        }
+
+        cy += grp_card_h + 10.0;
+
         drop(loc);
         self.paint_status_banner(canvas, theme, x, cy, w);
     }
@@ -1323,7 +1801,13 @@ impl SettingsWindowView {
         y: f32,
         w: f32,
     ) {
-        if let Some(banner) = self.status_banner.as_deref() {
+        let hover_hint = if self.active_tab == SettingsTab::Screenshot {
+            self.hover_hint_for_banner()
+        } else {
+            None
+        };
+        let text = hover_hint.as_deref().or(self.status_banner.as_deref());
+        if let Some(banner) = text {
             let banner_rect = DipRect::from_xywh(x, y, w, 28.0);
             canvas.fill_rounded_rect(banner_rect, 6.0, theme.badge_bg);
             canvas.draw_text(
@@ -1467,6 +1951,7 @@ impl FluentWindowDelegate for SettingsWindowView {
         }
         match self.hovered {
             Some(ControlId::DisabledTab(_)) => WindowCursor::Forbidden,
+            Some(ControlId::GroupInlineInput) => WindowCursor::IBeam,
             Some(ControlId::DropdownMenuSurface) | None => WindowCursor::Arrow,
             Some(_) => WindowCursor::Hand,
         }
@@ -1558,7 +2043,7 @@ impl FluentWindowDelegate for SettingsWindowView {
             self.status_banner = Some(loc.get(TextKey::HotkeyCancelled).to_string());
             return true;
         }
-        false
+        self.cancel_group_edit()
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) -> bool {
@@ -1582,6 +2067,23 @@ impl FluentWindowDelegate for SettingsWindowView {
     fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> bool {
         if vk == 0x1B && self.open_dropdown.take().is_some() {
             return true;
+        }
+        if self.group_edit.is_some() {
+            match vk {
+                0x1B => {
+                    self.cancel_group_edit();
+                    return true;
+                }
+                0x0D => {
+                    self.commit_group_edit();
+                    return true;
+                }
+                0x08 => {
+                    self.group_input.pop();
+                    return true;
+                }
+                _ => return false,
+            }
         }
         let Some(slot) = self.recording_hotkey else {
             return false;
@@ -1607,6 +2109,17 @@ impl FluentWindowDelegate for SettingsWindowView {
             }
         }
         true
+    }
+
+    fn on_char(&mut self, ch: char) -> bool {
+        if self.group_edit.is_none() || ch.is_control() {
+            return false;
+        }
+        if self.group_input.chars().count() < MAX_GROUP_NAME_CHARS {
+            self.group_input.push(ch);
+            return true;
+        }
+        false
     }
 
     fn on_focus_lost(&mut self) -> bool {
@@ -1680,7 +2193,18 @@ pub fn build_shared_state(
     locale: Rc<RefCell<LocaleCatalog>>,
 ) -> Rc<RefCell<AppSharedState>> {
     let os_info = query_windows_version();
-    let pin_mgr = PinWindowManager::new(logger.clone(), Rc::clone(&locale));
+    let group_store = {
+        let loc = locale.borrow();
+        let default_name = loc.get(TextKey::GroupDefaultName).to_string();
+        let store = PinGroupStore::load_or_init(
+            paths.pins_data_dir.clone(),
+            &default_name,
+            |i| loc.fmt1(TextKey::GroupPresetName, &i.to_string()),
+            logger.clone(),
+        );
+        Rc::new(RefCell::new(store))
+    };
+    let pin_mgr = PinWindowManager::new(logger.clone(), Rc::clone(&locale), Rc::clone(&group_store));
     let screenshot = Rc::new(ScreenshotCoordinator::new(pin_mgr, logger.clone()));
     Rc::new(RefCell::new(AppSharedState {
         app_version: app_version.to_string(),
@@ -1693,6 +2217,7 @@ pub fn build_shared_state(
         locale,
         hook_histogram: LatencyHistogram::new(),
         leak_detector: HandleLeakDetector::new(),
+        group_store,
         screenshot,
         host_control: None,
         open_window: None,

@@ -272,6 +272,37 @@ define_text_keys! {
         "Double-click to copy · {0} to pin · Right-click to reselect"
     ),
     OverlayCopiedHex => ("overlay.copied_hex", "Copied {0}"),
+
+    // 分组持久化与 Plan B 画册窗文案
+    GroupDefaultName => ("group.default_name", "Default"),
+    GroupPresetName => ("group.preset_name", "Group {0}"),
+    GroupNotSaved => ("group.not_saved", "Memory"),
+    GroupSectionTitle => ("group.section_title", "Pin Groups"),
+    GroupAddButton => ("group.add_button", "+ New"),
+    GroupNamePlaceholder => ("group.name_placeholder", "Group name..."),
+    GroupActionOpenDir => ("group.action_open_dir", "Open group folder"),
+    GroupActionRename => ("group.action_rename", "Rename group"),
+    GroupActionClear => ("group.action_clear", "Clear images"),
+    GroupActionDelete => ("group.action_delete", "Delete group"),
+    GroupSwitched => ("group.switched", "Active group: {0}"),
+    GroupCreated => ("group.created", "Added group: {0}"),
+    GroupRenamed => ("group.renamed", "Renamed: {0}"),
+    GroupCleared => ("group.cleared", "Cleared {0} ({1})"),
+    GroupDeleted => ("group.deleted", "Deleted group: {0}"),
+    GroupErrLimit => ("group.err_limit", "Up to {0} groups allowed"),
+    GroupErrEmptyName => ("group.err_empty_name", "Group name cannot be empty"),
+    TrayGroupMenu => ("tray.group_menu", "Group: {0}"),
+    TrayGroupDefaultItem => ("tray.group_default_item", "{0} (No Save)"),
+    TrayGroupOpenDir => ("tray.group_open_dir", "Open Group Folder"),
+    TrayGroupClear => ("tray.group_clear", "Clear Group ({0})"),
+    TrayPinGallery => ("tray.pin_gallery", "Pin / Next ({0})"),
+    PinGalleryPrev => ("pin.gallery_prev", "Previous (PageUp)"),
+    PinGalleryNext => ("pin.gallery_next", "Next (PageDown)"),
+    PinGalleryDetach => ("pin.gallery_detach", "Pin Copy"),
+    PinMoveToGroup => ("pin.move_to_group", "Group: {0}"),
+    PinDeleteFromGroup => ("pin.delete_from_group", "Delete from Group"),
+    PinInfoDiskBacking => ("pin.info_disk_backing", "Storage: Disk PNG (0 MB RAM)"),
+    OverlayGroupSaving => ("overlay.group_saving", "Save: {0} ({1}) · Tab"),
 }
 
 /// 单语言紧凑平铺内存池（整份语言包仅占 1 次连续堆分配，零 HashMap 开销）

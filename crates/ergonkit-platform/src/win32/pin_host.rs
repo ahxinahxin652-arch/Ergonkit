@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget,
     ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_PROPERTIES, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionEffectGroup, IDCompositionTarget, IDCompositionVisual,
@@ -49,8 +50,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_LEFT, VK_RIGHT,
-    VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_LEFT, VK_MENU,
+    VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DeferWindowPos,
@@ -105,6 +106,12 @@ const CMD_PIN_OPACITY_RESET: usize = 3133;
 // 区域 3：关闭 / 销毁
 const CMD_PIN_CLOSE: usize = 3140;
 const CMD_PIN_DESTROY: usize = 3141;
+// Plan B 画册与跨组迁移命令段
+const CMD_PIN_GALLERY_PREV: usize = 3150;
+const CMD_PIN_GALLERY_NEXT: usize = 3151;
+const CMD_PIN_GALLERY_DETACH: usize = 3152;
+const CMD_PIN_MOVE_GROUP_BASE: usize = 3200;
+const CMD_PIN_MOVE_GROUP_MAX: usize = 3231;
 
 /// 贴图窗口消息处理响应
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +124,7 @@ pub enum PinResponse {
     CloseWindow,
 }
 
-/// 贴图四分区右键菜单命令（纯 Safe 映射，已彻底移除鼠标穿透）
+/// 贴图四分区右键菜单命令（纯 Safe 映射，支持 Plan B 画册翻页/独立钉出与跨组迁移）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinMenuCommand {
     CopyImage,
@@ -128,12 +135,16 @@ pub enum PinMenuCommand {
     ResetScale,
     SetOpacityPercent(u8),
     ResetOpacity,
+    GalleryPrev,
+    GalleryNext,
+    GalleryDetach,
+    MoveToGroup(usize),
     ClosePin,
     DestroyPin,
 }
 
 /// 贴图四分区右键菜单展示态与图片基本信息快照
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinMenuState {
     pub toolbar_visible: bool,
     pub show_border: bool,
@@ -146,6 +157,11 @@ pub struct PinMenuState {
     pub origin: PhysicalPoint,
     pub annotation_count: usize,
     pub base_memory_bytes: usize,
+    pub is_disk_backed: bool,
+    pub group_name: String,
+    pub is_default_group: bool,
+    pub gallery_position: Option<(usize, usize)>,
+    pub available_groups: Vec<(String, bool)>,
 }
 
 /// 贴图窗口 DirectComposition 渲染上下文（全程 LINEAR 平滑采样 + 零内边框纯外围柔和阴影 + 左上角纯百分比 HUD）
@@ -166,7 +182,7 @@ pub struct PinRenderContext<'a> {
 }
 
 impl PinRenderContext<'_> {
-    /// 绘制视口裁剪后的纯外围柔和阴影轮廓（零内边框、零毛玻璃）、1:1 平滑采样底图、无损矢量标注及可视区左上角缩放 HUD
+    /// 绘制视口裁剪后的纯外围柔和阴影轮廓（零内边框、零毛玻璃）、1:1 平滑采样底图、无损矢量标注及可视区左上角自适应防溢出 HUD
     #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(
         &mut self,
@@ -174,7 +190,7 @@ impl PinRenderContext<'_> {
         viewport_rect: PhysicalRect,
         show_border: bool,
         _toolbar_visible: bool,
-        zoom_hud: Option<(u32, f32)>,
+        hud_pill: Option<(&str, f32)>,
         mosaic_override: Option<(u64, &BgraImage)>,
         items: &[AnnotationItem],
         draft: Option<&AnnotationItem>,
@@ -320,18 +336,31 @@ impl PinRenderContext<'_> {
                 self.rt.PopAxisAlignedClip();
             }
 
-            // 5. 图片可视区左上角缩放比例纯百分比 HUD（放大超屏时亦始终清晰可见，不写入复制/保存导出图）
-            if let Some((pct, alpha)) = zoom_hud {
-                if alpha > 0.01 && self.viewport_w >= 36.0 && self.viewport_h >= 22.0 {
-                    let compact = self.viewport_w < 78.0 || self.viewport_h < 40.0;
+            // 5. 图片可视区左上角轻量 HUD（缩放百分比或 Plan B 画册进度；宽度严格钳位在视口内 + 硬件省略号裁剪，绝不溢出窗宽）
+            if let Some((label, alpha)) = hud_pill {
+                if !label.is_empty()
+                    && alpha > 0.01
+                    && self.viewport_w >= 40.0
+                    && self.viewport_h >= 22.0
+                {
+                    let compact = self.viewport_w < 84.0 || self.viewport_h < 40.0;
                     let margin = if compact { 4.0 } else { 8.0 };
-                    let pill_w = if compact {
-                        (self.viewport_w - margin * 2.0).clamp(32.0, 48.0)
-                    } else if pct >= 100 {
-                        54.0
-                    } else {
-                        48.0
-                    };
+                    let avail_w = (self.viewport_w - margin * 2.0).max(24.0);
+                    let font_dip = if compact { 10.0 } else { 11.5 };
+                    let est_text_w: f32 = label
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii() {
+                                font_dip * 0.62
+                            } else {
+                                font_dip * 1.05
+                            }
+                        })
+                        .sum();
+                    let pad_x = if compact { 6.0 } else { 10.0 };
+                    let min_w: f32 = if compact { 32.0 } else { 46.0 };
+                    let max_w = avail_w.min(220.0);
+                    let pill_w = (est_text_w + pad_x * 2.0).clamp(min_w.min(max_w), max_w);
                     let pill_h = if compact {
                         (self.viewport_h - margin * 2.0).clamp(16.0, 20.0)
                     } else {
@@ -366,9 +395,15 @@ impl PinRenderContext<'_> {
                     });
                     self.rt.DrawRoundedRectangle(&rr, self.brush, 1.0, None);
 
-                    let label = format!("{pct}%");
+                    let text_inset = if compact { 3.0 } else { 6.0 };
+                    let text_rect = D2D_RECT_F {
+                        left: (pill_rect.left + text_inset).min(pill_rect.right),
+                        top: pill_rect.top,
+                        right: (pill_rect.right - text_inset).max(pill_rect.left),
+                        bottom: pill_rect.bottom,
+                    };
                     let style = TextStyle {
-                        size_dip: if compact { 10.0 } else { 12.0 },
+                        size_dip: font_dip,
                         weight: FontWeight::SemiBold,
                         align: TextAlign::Center,
                         vcenter: true,
@@ -377,13 +412,13 @@ impl PinRenderContext<'_> {
                     };
                     if let Some(fmt) = self.text_formats.get_or_create(self.dwrite, style) {
                         self.brush.SetColor(&style.color.to_d2d());
-                        let utf16 = self.text_formats.encode_utf16(&label);
+                        let utf16 = self.text_formats.encode_utf16(label);
                         self.rt.DrawText(
                             utf16,
                             &fmt,
-                            &pill_rect,
+                            &text_rect,
                             self.brush,
-                            Default::default(),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             Default::default(),
                         );
                     }
@@ -783,7 +818,7 @@ pub trait PinWindowDelegate {
     /// 返回 `(响应, 是否弹出四分区原生右键菜单及菜单快照)`
     fn on_right_up(&mut self) -> (PinResponse, Option<PinMenuState>);
     fn on_menu_command(&mut self, cmd: PinMenuCommand) -> PinResponse;
-    fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool) -> PinResponse;
+    fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool, alt_down: bool) -> PinResponse;
     fn on_key_down(&mut self, vk: u32, mods: KeyModifiers, is_repeat: bool) -> PinResponse;
     fn on_key_up(&mut self, _vk: u32, _mods: KeyModifiers) -> PinResponse {
         PinResponse::None
@@ -806,6 +841,93 @@ impl PinWindowHandle {
     /// 获取原始窗口句柄（供独立浮动工具栏绑定 Owner Z-order）
     pub fn raw_hwnd(self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// Plan B 单窗画册核心：原地复用当前 HWND、GPU 设备、阴影纹理与 DComp 视觉树，
+    /// 仅替换底图 `ID2D1Bitmap` 并按需调整 SwapChain 尺寸，旧纹理立刻丢弃冲洗，实现严格 O(1) 内存秒切画册图
+    pub fn replace_image_and_geometry_atomic(
+        self,
+        image: &BgraImage,
+        viewport: PhysicalRect,
+        shadow_insets: PinShadowInsets,
+    ) -> ErgonResult<()> {
+        let vp_w = viewport.width().max(1) as u32;
+        let vp_h = viewport.height().max(1) as u32;
+        let hwnd_rect = shadow_insets.expand_rect(viewport);
+        let sw_w = hwnd_rect.width().max(1) as u32;
+        let sw_h = hwnd_rect.height().max(1) as u32;
+
+        // SAFETY: 主 UI 线程持有唯一 PinWindowInner 借用；先释放旧底图与马赛克纹理再上传新纹理，避免双份大纹理重叠峰值
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const PinWindowInner;
+            if ptr.is_null() {
+                return Err(ErgonError::Graphics(String::from("贴图窗口已销毁")));
+            }
+            let inner = &*ptr;
+            let show_border = {
+                let mut r = inner.render.borrow_mut();
+                r.mosaic_bitmap = None;
+                r.base_bitmap = None;
+                // 先冲洗释放旧底图显存再分配新纹理，避免画册切图瞬间新旧大纹理显存叠加
+                if let Some(lease) = r.dcomp_lease.as_ref() {
+                    lease.flush_after_surface_release();
+                }
+
+                let ctx = r
+                    .d2d_ctx
+                    .as_ref()
+                    .ok_or_else(|| ErgonError::Graphics(String::from("贴图 D2D 上下文缺失")))?;
+                let bmp_props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let rt_ref: &ID2D1RenderTarget = ctx;
+                let next_bmp = rt_ref
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: image.width,
+                            height: image.height,
+                        },
+                        Some(image.pixels.as_ptr().cast::<c_void>()),
+                        image.stride(),
+                        &bmp_props,
+                    )
+                    .map_err(|e| ErgonError::Graphics(format!("画册原地替换底图失败: {e}")))?;
+
+                r.base_bitmap = Some(next_bmp);
+                r.base_size = (image.width, image.height);
+                r.viewport_size = (vp_w, vp_h);
+                r.shadow_insets = shadow_insets;
+                r.last_hwnd_pos = Some((hwnd_rect.left, hwnd_rect.top));
+                r.pending_drag_move = None;
+                if r.swap_size != (sw_w, sw_h) {
+                    let _ = r.resize_swap_chain(sw_w, sw_h);
+                }
+                r.needs_present = true;
+                r.show_border
+            };
+
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                hwnd_rect.left,
+                hwnd_rect.top,
+                sw_w as i32,
+                sw_h as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            );
+            if !show_border {
+                apply_border_window_rgn(self.hwnd, false, shadow_insets, (vp_w, vp_h));
+            }
+            if inner.delegate.try_borrow_mut().is_ok() {
+                render_and_present(self.hwnd, inner);
+            }
+        }
+        Ok(())
     }
 
     /// 同步更新图片视口几何与外围阴影扩展边距（调整 SwapChain + SetWindowPos 并安排同消息回合零延迟 GPU 提交）
@@ -1784,9 +1906,13 @@ unsafe extern "system" fn pin_wnd_proc(
             } else {
                 steps
             };
-            // SAFETY: 检测 Ctrl 状态（Ctrl+滚轮调透明度，普通滚轮左上角锚点丝滑缩放）
+            // SAFETY: 检测 Ctrl / Alt 状态（Ctrl+滚轮调透明度，Alt+滚轮画册翻页，普通滚轮左上角锚点丝滑缩放）
             let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
-            let resp = inner.delegate.borrow_mut().on_mouse_wheel(step_val, ctrl_down);
+            let alt_down = unsafe { (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
+            let resp = inner
+                .delegate
+                .borrow_mut()
+                .on_mouse_wheel(step_val, ctrl_down, alt_down);
             apply_pin_response(hwnd, inner, resp);
             LRESULT(0)
         }
@@ -1908,6 +2034,12 @@ fn decode_pin_menu_command(raw: usize) -> Option<PinMenuCommand> {
         CMD_PIN_OPACITY_66 => Some(PinMenuCommand::SetOpacityPercent(66)),
         CMD_PIN_OPACITY_100 => Some(PinMenuCommand::SetOpacityPercent(100)),
         CMD_PIN_OPACITY_RESET => Some(PinMenuCommand::ResetOpacity),
+        CMD_PIN_GALLERY_PREV => Some(PinMenuCommand::GalleryPrev),
+        CMD_PIN_GALLERY_NEXT => Some(PinMenuCommand::GalleryNext),
+        CMD_PIN_GALLERY_DETACH => Some(PinMenuCommand::GalleryDetach),
+        CMD_PIN_MOVE_GROUP_BASE..=CMD_PIN_MOVE_GROUP_MAX => {
+            Some(PinMenuCommand::MoveToGroup(raw - CMD_PIN_MOVE_GROUP_BASE))
+        }
         CMD_PIN_CLOSE => Some(PinMenuCommand::ClosePin),
         CMD_PIN_DESTROY => Some(PinMenuCommand::DestroyPin),
         _ => None,
@@ -2022,14 +2154,59 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState, loc: &LocaleCatalog) {
 
     append_sep(&menu);
 
-    // === 区域 3：关闭 / 销毁 ===
+    // === Plan B 画册与分组子区 ===
+    if let Some((cur, total)) = state.gallery_position {
+        let nav_flag = if total > 1 {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        append_item(
+            &menu,
+            nav_flag,
+            CMD_PIN_GALLERY_PREV,
+            loc.get(TextKey::PinGalleryPrev),
+        );
+        append_item(
+            &menu,
+            nav_flag,
+            CMD_PIN_GALLERY_NEXT,
+            loc.get(TextKey::PinGalleryNext),
+        );
+        append_item(
+            &menu,
+            MF_STRING,
+            CMD_PIN_GALLERY_DETACH,
+            &format!("{} ({cur}/{total})", loc.get(TextKey::PinGalleryDetach)),
+        );
+    }
+
+    if !state.available_groups.is_empty() {
+        if let Some(group_sub) = create_popup_owned() {
+            for (idx, (gname, is_current)) in state.available_groups.iter().take(32).enumerate() {
+                let flag = MF_STRING
+                    | if *is_current {
+                        MF_CHECKED | MF_GRAYED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                append_item(&group_sub, flag, CMD_PIN_MOVE_GROUP_BASE + idx, gname);
+            }
+            let group_title = loc.fmt1(TextKey::PinMoveToGroup, &state.group_name);
+            append_submenu(&menu, group_sub, &group_title);
+        }
+    }
+
+    append_sep(&menu);
+
+    // === 区域 3：关闭 / 销毁（或从分组删除） ===
     append_item(&menu, MF_STRING, CMD_PIN_CLOSE, loc.get(TextKey::PinClose));
-    append_item(
-        &menu,
-        MF_STRING,
-        CMD_PIN_DESTROY,
-        loc.get(TextKey::PinDestroy),
-    );
+    let destroy_label = if state.is_default_group {
+        loc.get(TextKey::PinDestroy)
+    } else {
+        loc.get(TextKey::PinDeleteFromGroup)
+    };
+    append_item(&menu, MF_STRING, CMD_PIN_DESTROY, destroy_label);
 
     append_sep(&menu);
 
@@ -2100,12 +2277,12 @@ fn show_pin_context_menu(hwnd: HWND, state: PinMenuState, loc: &LocaleCatalog) {
             0,
             loc.get(TextKey::PinInfoFormat),
         );
-        append_item(
-            &info_sub,
-            MF_STRING | MF_GRAYED,
-            0,
-            &loc.fmt1(TextKey::PinInfoMem, &mem_mb),
-        );
+        let mem_line = if state.is_disk_backed {
+            loc.get(TextKey::PinInfoDiskBacking).to_string()
+        } else {
+            loc.fmt1(TextKey::PinInfoMem, &mem_mb)
+        };
+        append_item(&info_sub, MF_STRING | MF_GRAYED, 0, &mem_line);
         append_submenu(&menu, info_sub, &pixel_title);
     }
 

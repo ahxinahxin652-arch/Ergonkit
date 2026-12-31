@@ -730,9 +730,9 @@ pub fn draw_badge(
     canvas.stroke_rounded_rect(rect, 6.0, theme.card_border, 1.0);
     canvas.draw_text(
         label,
-        rect,
+        rect.inset(3.0, 0.0),
         TextStyle {
-            size_dip: 12.0,
+            size_dip: 11.5,
             weight: FontWeight::SemiBold,
             align: TextAlign::Center,
             vcenter: true,
@@ -923,6 +923,192 @@ pub fn draw_compact_metric_card(
             color: theme.text_secondary,
         },
     );
+}
+
+/// 纯矢量紧凑功能微图标类型（22×22 DIP 零位图占用，任意 DPI 锐利且跨 5 语种零文字溢出）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicroIcon {
+    Folder,
+    Rename,
+    Clear,
+    Delete,
+    Check,
+    Cancel,
+}
+
+/// 微图标按钮视觉语义色调（替代多余布尔参数，调用点更直观清晰）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicroIconTone {
+    Neutral,
+    Primary,
+    Destructive,
+}
+
+/// 绘制轻量圆角矢量微图标按钮（适配 500×500 紧凑设置窗行内操作）
+pub fn draw_micro_icon_button(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    icon: MicroIcon,
+    hovered: bool,
+    disabled: bool,
+    tone: MicroIconTone,
+) {
+    if tone == MicroIconTone::Primary {
+        let bg = if disabled {
+            theme.control_bg
+        } else if hovered {
+            theme.accent_hover
+        } else {
+            theme.accent
+        };
+        canvas.fill_rounded_rect(rect, 5.0, bg);
+    } else if !disabled && hovered {
+        let bg = if tone == MicroIconTone::Destructive {
+            ColorRgba::new(theme.status_error.r, theme.status_error.g, theme.status_error.b, 0.14)
+        } else {
+            theme.control_hover
+        };
+        canvas.fill_rounded_rect(rect, 5.0, bg);
+    }
+
+    let color = if disabled {
+        theme.text_disabled
+    } else if tone == MicroIconTone::Primary {
+        theme.accent_text
+    } else if tone == MicroIconTone::Destructive && hovered {
+        theme.status_error
+    } else if hovered {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let stroke = 1.3;
+
+    match icon {
+        MicroIcon::Folder => {
+            let body = DipRect::from_xywh(cx - 5.5, cy - 3.0, 11.0, 7.5);
+            canvas.stroke_rounded_rect(body, 1.5, color, stroke);
+            canvas.draw_line(cx - 5.5, cy - 3.0, cx - 5.5, cy - 4.8, color, stroke);
+            canvas.draw_line(cx - 5.5, cy - 4.8, cx - 1.2, cy - 4.8, color, stroke);
+            canvas.draw_line(cx - 1.2, cy - 4.8, cx + 0.2, cy - 3.0, color, stroke);
+        }
+        MicroIcon::Rename => {
+            // 极简斜向铅笔 + 底部基线
+            canvas.draw_line(cx - 4.0, cy + 3.5, cx + 3.2, cy - 3.7, color, stroke);
+            canvas.draw_line(cx - 1.6, cy + 4.4, cx + 4.4, cy - 1.6, color, stroke);
+            canvas.draw_line(cx + 3.2, cy - 3.7, cx + 4.4, cy - 1.6, color, stroke);
+            canvas.draw_line(cx - 4.5, cy + 4.5, cx - 4.0, cy + 3.5, color, stroke);
+            canvas.draw_line(cx - 4.5, cy + 4.5, cx - 1.6, cy + 4.4, color, stroke);
+        }
+        MicroIcon::Clear => {
+            // 极简清空垃圾桶轮廓
+            canvas.draw_line(cx - 4.8, cy - 3.5, cx + 4.8, cy - 3.5, color, stroke);
+            canvas.draw_line(cx - 1.8, cy - 5.0, cx + 1.8, cy - 5.0, color, stroke);
+            let bin = DipRect::from_xywh(cx - 3.8, cy - 3.5, 7.6, 8.2);
+            canvas.stroke_rounded_rect(bin, 1.2, color, stroke);
+            canvas.draw_line(cx - 1.3, cy - 1.2, cx - 1.3, cy + 2.8, color, 1.1);
+            canvas.draw_line(cx + 1.3, cy - 1.2, cx + 1.3, cy + 2.8, color, 1.1);
+        }
+        MicroIcon::Delete | MicroIcon::Cancel => {
+            let r = 3.6;
+            canvas.draw_line(cx - r, cy - r, cx + r, cy + r, color, stroke);
+            canvas.draw_line(cx + r, cy - r, cx - r, cy + r, color, stroke);
+        }
+        MicroIcon::Check => {
+            canvas.draw_line(cx - 4.2, cy + 0.2, cx - 1.1, cy + 3.4, color, 1.5);
+            canvas.draw_line(cx - 1.1, cy + 3.4, cx + 4.6, cy - 3.2, color, 1.5);
+        }
+    }
+}
+
+/// 绘制 Fluent 2 单选圆点（供当前激活贴图分组行使用）
+pub fn draw_radio_dot(canvas: &mut dyn Canvas2D, theme: &FluentTheme, cx: f32, cy: f32, selected: bool) {
+    let outer = DipRect::new(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0);
+    let border = if selected {
+        theme.accent
+    } else {
+        theme.control_border
+    };
+    canvas.stroke_ellipse(outer, border, if selected { 1.5 } else { 1.2 });
+    if selected {
+        canvas.fill_circle(cx, cy, 3.2, theme.accent);
+    }
+}
+
+/// 绘制纯原生 Direct2D 内联文本输入框（零子 HWND，支持中英文 IME 输入与自动省略裁剪防溢出）
+pub fn draw_inline_text_input(
+    canvas: &mut dyn Canvas2D,
+    theme: &FluentTheme,
+    rect: DipRect,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+) {
+    let bg = if focused {
+        theme.card_bg
+    } else {
+        theme.control_bg
+    };
+    let border = if focused {
+        theme.accent
+    } else {
+        theme.control_border
+    };
+    canvas.fill_rounded_rect(rect, 6.0, bg);
+    canvas.stroke_rounded_rect(rect, 6.0, border, if focused { 1.5 } else { 1.0 });
+
+    let inner = DipRect::new(rect.left + 8.0, rect.top, rect.right - 8.0, rect.bottom);
+    if value.is_empty() {
+        canvas.draw_text(
+            placeholder,
+            inner,
+            TextStyle {
+                size_dip: 12.0,
+                weight: FontWeight::Regular,
+                align: TextAlign::Leading,
+                vcenter: true,
+                wrap: false,
+                color: theme.text_secondary,
+            },
+        );
+    } else {
+        // 输入超宽时自动滚动显示末尾内容与光标，既保证实时可见刚键入字符又严格不溢出输入框
+        let avail_w = inner.width().max(24.0);
+        let max_est = (avail_w - 8.0).max(16.0);
+        let mut tail_chars: Vec<char> = Vec::new();
+        let mut acc_w = 0.0f32;
+        for ch in value.chars().rev() {
+            let cw = if ch.is_ascii() { 7.4 } else { 12.8 };
+            if acc_w + cw > max_est && !tail_chars.is_empty() {
+                break;
+            }
+            acc_w += cw;
+            tail_chars.push(ch);
+        }
+        tail_chars.reverse();
+        let visible: String = tail_chars.into_iter().collect();
+        let display = if focused {
+            format!("{visible}|")
+        } else {
+            visible
+        };
+        canvas.draw_text(
+            &display,
+            inner,
+            TextStyle {
+                size_dip: 12.5,
+                weight: FontWeight::Regular,
+                align: TextAlign::Leading,
+                vcenter: true,
+                wrap: false,
+                color: theme.text_primary,
+            },
+        );
+    }
 }
 
 #[cfg(test)]

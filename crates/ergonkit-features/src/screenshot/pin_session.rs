@@ -6,19 +6,21 @@
 //! @date 2026-12-29
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use ergonkit_core::common::{
-    Clock, DipPoint, ErgonResult, LocaleCatalog, LogDomain, LogLevel, MonitorInfo, PhysicalPoint,
-    PhysicalRect, PhysicalSize,
+    Clock, DipPoint, ErgonError, ErgonResult, LocaleCatalog, LogDomain, LogLevel, MonitorInfo,
+    PhysicalPoint, PhysicalRect, PhysicalSize, TextKey,
 };
 use ergonkit_core::screenshot::{
-    clamp_pin_move_to_monitors, compute_pin_canvas_insets, compute_pin_viewport, AnnotationEditor,
-    AnnotationTool, BgraImage, CompactBgraImage, PinShadowInsets, PinTransformState,
-    PinZoomOutcome, ToolbarAction, ToolbarLayout, ToolbarMode, ZoomHudState,
+    clamp_pin_move_to_monitors, compute_pin_canvas_insets, compute_pin_viewport,
+    format_gallery_hud_label, AnnotationEditor, AnnotationTool, BgraImage, CompactBgraImage,
+    PinGroupItem, PinShadowInsets, PinTransformState, PinZoomOutcome, ToolbarAction, ToolbarLayout,
+    ToolbarMode, ZoomHudState, DEFAULT_GROUP_ID,
 };
 use ergonkit_platform::diagnostics::AsyncLogger;
-use ergonkit_platform::graphics::{compose_annotated_image, Canvas2D};
+use ergonkit_platform::graphics::{compose_annotated_image, read_png_file, Canvas2D};
 use ergonkit_platform::win32::{
     create_floating_toolbar_window, create_pin_window, enumerate_monitors, FloatingToolbarDelegate,
     FloatingToolbarHandle, KeyModifiers, OverlayCursor, PinMenuCommand, PinMenuState,
@@ -33,19 +35,298 @@ use super::{vk_to_move_direction, KeyMoveDriver, VK_LEFT, VK_RIGHT};
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_PRIOR: u32 = 0x21; // PageUp
+const VK_NEXT: u32 = 0x22; // PageDown
 const VK_C: u32 = 0x43;
 const VK_S: u32 = 0x53;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
+const VK_OEM_4: u32 = 0xDB; // '['
+const VK_OEM_6: u32 = 0xDD; // ']'
+
+/// 贴图底图存储后端：默认组走内存 QOI，持久化分组走零常驻内存的磁盘 PNG
+pub(crate) enum PinImageBacking {
+    /// 默认分组纯内存无损压缩态（关闭可暂存恢复，退出清空）
+    MemoryQoi(CompactBgraImage),
+    /// 持久化分组磁盘 PNG 态（上传 GPU 后 CPU 像素 0 B 常驻，导出/打码/重建按需读盘）
+    DiskPng {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        file_bytes: u64,
+    },
+}
+
+impl PinImageBacking {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::MemoryQoi(c) => (c.width, c.height),
+            Self::DiskPng { width, height, .. } => (*width, *height),
+        }
+    }
+
+    fn is_disk_backed(&self) -> bool {
+        matches!(self, Self::DiskPng { .. })
+    }
+
+    fn cpu_memory_bytes(&self) -> usize {
+        match self {
+            Self::MemoryQoi(c) => c.compressed_bytes(),
+            Self::DiskPng { .. } => 0,
+        }
+    }
+
+    fn decode(&self, mgr: &Weak<RefCell<PinWindowManager>>) -> ErgonResult<BgraImage> {
+        match self {
+            Self::MemoryQoi(c) => c.decode(),
+            Self::DiskPng { path, .. } => {
+                if let Some(m) = mgr.upgrade() {
+                    let store = m.borrow().group_store();
+                    let mut st = store.borrow_mut();
+                    st.read_disk_image(path)
+                } else {
+                    read_png_file(path)
+                }
+            }
+        }
+    }
+}
+
+/// 贴图与持久化分组的绑定元信息（Plan B 画册单窗或独立钉出副本）
+#[derive(Debug, Clone)]
+pub(crate) struct PinGroupBinding {
+    pub group_id: String,
+    pub item_id: u64,
+    pub is_gallery: bool,
+    pub index: usize,
+    pub total: usize,
+}
+
+/// 暴露给 `PinWindowManager` 的弱引用控制柄，用于 Plan B 单窗画册 O(1) 原地换图与跨组迁移
+#[derive(Clone)]
+pub(crate) struct PinGalleryHandle {
+    state: Weak<RefCell<PinSessionState>>,
+}
+
+impl PinGalleryHandle {
+    /// Plan B 核心：原地复用现有 HWND 与 GPU 后端替换底图，零新建窗、严格 O(1) 内存
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_image_in_place(
+        &self,
+        group_id: &str,
+        group_name: &str,
+        item: &PinGroupItem,
+        path: PathBuf,
+        mut image: BgraImage,
+        index: usize,
+        total: usize,
+        prefer_origin: Option<PhysicalPoint>,
+    ) -> ErgonResult<()> {
+        let rc = self
+            .state
+            .upgrade()
+            .ok_or_else(|| ErgonError::Graphics(String::from("画册窗口已关闭")))?;
+
+        image.origin = PhysicalPoint::new(0, 0);
+        let monitors = enumerate_monitors();
+
+        let (pin_h, old_tb, new_vp, new_insets, hold_ms) = {
+            let mut s = rc.borrow_mut();
+            let Some(h) = s.pin_handle else {
+                return Err(ErgonError::Graphics(String::from("画册窗口句柄尚未就绪")));
+            };
+            let old_tb = s.toolbar_handle.take();
+            s.toolbar_layout = None;
+            s.editor = AnnotationEditor::new();
+            s.cached_mosaic = None;
+            s.release_unpacked_raw();
+            s.key_move.reset();
+            s.dragging_window = None;
+
+            let keep_border = s.transform.show_border;
+            let keep_opacity = s.transform.opacity_percent;
+            let target_origin = prefer_origin.unwrap_or_else(|| {
+                clamp_origin_into_monitors(
+                    s.transform.origin,
+                    PhysicalSize::new(image.width, image.height),
+                    &monitors,
+                )
+            });
+
+            let mut next_tf =
+                PinTransformState::new(target_origin, PhysicalSize::new(image.width, image.height));
+            next_tf.show_border = keep_border;
+            next_tf.opacity_percent = keep_opacity;
+
+            let new_vp = next_tf.viewport_bounds(&monitors);
+            let new_insets = compute_pin_canvas_insets(next_tf.bounds(), new_vp);
+
+            s.base_width = image.width;
+            s.base_height = image.height;
+            s.backing = PinImageBacking::DiskPng {
+                path,
+                width: image.width,
+                height: image.height,
+                file_bytes: item.file_bytes,
+            };
+            s.group_binding = Some(PinGroupBinding {
+                group_id: group_id.to_string(),
+                item_id: item.id,
+                is_gallery: true,
+                index,
+                total,
+            });
+            s.transform = next_tf;
+            s.monitors = monitors;
+            s.viewport = new_vp;
+            s.shadow_insets = new_insets;
+            s.hud_override = format_gallery_hud_label(group_name, index, total, new_vp.width() as f32);
+            let now = s.now_ms();
+            let hold_ms = s.zoom_hud.trigger(now);
+            (h, old_tb, new_vp, new_insets, hold_ms)
+        };
+
+        if let Some(tb) = old_tb {
+            tb.close();
+        }
+        pin_h.set_key_move_timer(None);
+        pin_h.replace_image_and_geometry_atomic(&image, new_vp, new_insets)?;
+        pin_h.set_hud_timer(Some(hold_ms));
+        pin_h.focus();
+        // image 在此离开作用域立即 Drop，CPU 像素内存回落 0 B
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_for_detach(&self) -> Option<(PathBuf, u32, u32, u64, PhysicalPoint, String, u64)> {
+        let rc = self.state.upgrade()?;
+        let s = rc.borrow();
+        let binding = s.group_binding.as_ref()?;
+        match &s.backing {
+            PinImageBacking::DiskPng {
+                path,
+                width,
+                height,
+                file_bytes,
+            } => Some((
+                path.clone(),
+                *width,
+                *height,
+                *file_bytes,
+                PhysicalPoint::new(s.transform.origin.x + 28, s.transform.origin.y + 28),
+                binding.group_id.clone(),
+                binding.item_id,
+            )),
+            PinImageBacking::MemoryQoi(_) => None,
+        }
+    }
+
+    pub(crate) fn binding(&self) -> Option<PinGroupBinding> {
+        let rc = self.state.upgrade()?;
+        let binding = rc.borrow().group_binding.clone();
+        binding
+    }
+
+    pub(crate) fn export_compact_and_origin(&self) -> Option<(CompactBgraImage, PhysicalPoint)> {
+        let rc = self.state.upgrade()?;
+        let s = rc.borrow();
+        let origin = s.transform.origin;
+        match &s.backing {
+            PinImageBacking::MemoryQoi(c) if !c.is_empty() => Some((c.clone(), origin)),
+            PinImageBacking::DiskPng { .. } => {
+                let raw = s.backing.decode(&s.mgr).ok()?;
+                Some((CompactBgraImage::encode(&raw), origin))
+            }
+            _ => None,
+        }
+    }
+
+    /// 将当前贴图切换为磁盘持久化后端（例如默认组贴图“转正”入组后立即释放内存 QOI）
+    pub(crate) fn bind_to_disk_group(
+        &self,
+        binding: PinGroupBinding,
+        group_name: &str,
+        path: PathBuf,
+        file_bytes: u64,
+    ) {
+        let Some(rc) = self.state.upgrade() else {
+            return;
+        };
+        let (pin_h, hold_ms) = {
+            let mut s = rc.borrow_mut();
+            let (w, h) = (s.base_width, s.base_height);
+            s.backing = PinImageBacking::DiskPng {
+                path,
+                width: w,
+                height: h,
+                file_bytes,
+            };
+            s.hud_override = format_gallery_hud_label(
+                group_name,
+                binding.index,
+                binding.total,
+                s.viewport.width() as f32,
+            );
+            s.group_binding = Some(binding);
+            let now = s.now_ms();
+            let hold = s.zoom_hud.trigger(now);
+            (s.pin_handle, hold)
+        };
+        if let Some(h) = pin_h {
+            h.set_hud_timer(Some(hold_ms));
+            h.repaint();
+        }
+    }
+
+    /// 将持久化贴图移回默认组（转为纯内存 QOI，释放磁盘绑定）
+    pub(crate) fn bind_to_default_memory(&self, compact: CompactBgraImage) {
+        let Some(rc) = self.state.upgrade() else {
+            return;
+        };
+        let pin_h = {
+            let mut s = rc.borrow_mut();
+            s.backing = PinImageBacking::MemoryQoi(compact);
+            s.group_binding = None;
+            s.hud_override = None;
+            s.pin_handle
+        };
+        if let Some(h) = pin_h {
+            h.repaint();
+        }
+    }
+}
+
+/// 将画册切换后的新图锚点安全钳位进当前所在显示器工作区，防止从小图切大图时窗口偏出屏幕
+fn clamp_origin_into_monitors(
+    origin: PhysicalPoint,
+    size: PhysicalSize,
+    monitors: &[MonitorInfo],
+) -> PhysicalPoint {
+    let mon = monitors
+        .iter()
+        .find(|m| m.bounds.contains(origin))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first());
+    let Some(m) = mon else {
+        return origin;
+    };
+    let wa = m.work_area;
+    let max_x = (wa.right - (size.width as i32).min(wa.width())).max(wa.left);
+    let max_y = (wa.bottom - (size.height as i32).min(wa.height())).max(wa.top);
+    PhysicalPoint::new(origin.x.clamp(wa.left, max_x), origin.y.clamp(wa.top, max_y))
+}
 
 struct PinSessionState {
     pin_id: u64,
     base_width: u32,
     base_height: u32,
-    /// QOI 无损紧凑压缩底图（活跃浏览态仅保留 ~0.4-1.2 MB 压缩流，不常驻 8-15 MB 原始像素）
-    compact_image: CompactBgraImage,
+    /// 底图存储后端（默认组保留 QOI 压缩流；持久化分组保留 DiskPng 路径，CPU 像素 0 B 常驻）
+    backing: PinImageBacking,
     /// 仅在首次 GPU 上传前及工具栏马赛克编辑期间按需驻留的原始像素缓存，用毕立即释放
     unpacked_raw: Option<BgraImage>,
+    /// 所属分组与 Plan B 画册位置信息（None 表示内置默认分组）
+    group_binding: Option<PinGroupBinding>,
+    /// 左上角 HUD 临时文本覆盖（None 表示显示缩放百分比 `{pct}%`，Some 表示画册进度角标）
+    hud_override: Option<String>,
     transform: PinTransformState,
     /// 最近一次采样的在线显示器拓扑（拖拽起手与缩放时刷新，避免每帧 WM_MOUSEMOVE 系统调用）
     monitors: Vec<MonitorInfo>,
@@ -83,8 +364,10 @@ impl PinSessionState {
         let compact_image = CompactBgraImage::encode(&image);
         Self::from_parts(
             pin_id,
-            compact_image,
+            PinImageBacking::MemoryQoi(compact_image),
             Some(image),
+            None,
+            None,
             transform,
             editor,
             mgr,
@@ -96,33 +379,39 @@ impl PinSessionState {
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
         pin_id: u64,
-        mut compact_image: CompactBgraImage,
+        backing: PinImageBacking,
         unpacked_raw: Option<BgraImage>,
+        group_binding: Option<PinGroupBinding>,
+        initial_hud: Option<String>,
         transform: PinTransformState,
         editor: AnnotationEditor,
         mgr: Weak<RefCell<PinWindowManager>>,
         logger: AsyncLogger,
         locale: Rc<RefCell<LocaleCatalog>>,
     ) -> Self {
-        compact_image.origin = PhysicalPoint::new(0, 0);
-        let base_width = compact_image.width;
-        let base_height = compact_image.height;
+        let (base_width, base_height) = backing.size();
         let monitors = enumerate_monitors();
         let viewport = transform.viewport_bounds(&monitors);
         let shadow_insets = compute_pin_canvas_insets(transform.bounds(), viewport);
         let clock = SystemClock::new();
         let boot_qpc = clock.qpc_now();
+        let mut zoom_hud = ZoomHudState::new();
+        if initial_hud.is_some() {
+            let _ = zoom_hud.trigger(0);
+        }
         Self {
             pin_id,
             base_width,
             base_height,
-            compact_image,
+            backing,
             unpacked_raw,
+            group_binding,
+            hud_override: initial_hud,
             transform,
             monitors,
             viewport,
             shadow_insets,
-            zoom_hud: ZoomHudState::new(),
+            zoom_hud,
             key_move: KeyMoveDriver::new(),
             clock,
             boot_qpc,
@@ -220,7 +509,7 @@ impl PinSessionState {
         // 工具栏编辑马赛克期间按需解码并短暂缓存原始像素，退出编辑工具栏时立刻释放
         if self.toolbar_handle.is_some() {
             if self.unpacked_raw.is_none() {
-                self.unpacked_raw = self.compact_image.decode().ok();
+                self.unpacked_raw = self.backing.decode(&self.mgr).ok();
             }
             if let Some(raw) = self.unpacked_raw.as_ref() {
                 self.cached_mosaic = self
@@ -228,7 +517,7 @@ impl PinSessionState {
                     .build_mosaic_image(raw, raw.bounds(), 1.0)
                     .map(|img| (rev, img));
             }
-        } else if let Ok(raw) = self.compact_image.decode() {
+        } else if let Ok(raw) = self.backing.decode(&self.mgr) {
             self.cached_mosaic = self
                 .editor
                 .build_mosaic_image(&raw, raw.bounds(), 1.0)
@@ -241,7 +530,7 @@ impl PinSessionState {
         if let Some(raw) = self.unpacked_raw.as_ref() {
             compose_annotated_image(raw, self.editor.items())
         } else {
-            let raw = self.compact_image.decode()?;
+            let raw = self.backing.decode(&self.mgr)?;
             compose_annotated_image(&raw, self.editor.items())
         }
     }
@@ -260,6 +549,39 @@ impl PinSessionState {
 
     fn build_menu_state(&self) -> PinMenuState {
         let cur_sz = self.transform.current_size();
+        let current_group_id = self
+            .group_binding
+            .as_ref()
+            .map_or(DEFAULT_GROUP_ID, |b| b.group_id.as_str());
+
+        let (group_name, available_groups) = if let Some(mgr) = self.mgr.upgrade() {
+            let store = mgr.borrow().group_store();
+            let st = store.borrow();
+            let gname = st
+                .registry()
+                .group_by_id(current_group_id)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| self.locale.borrow().get(TextKey::GroupDefaultName).to_string());
+            let list: Vec<(String, bool)> = st
+                .registry()
+                .groups()
+                .iter()
+                .map(|g| (g.name.clone(), g.id == current_group_id))
+                .collect();
+            (gname, list)
+        } else {
+            (
+                self.locale.borrow().get(TextKey::GroupDefaultName).to_string(),
+                Vec::new(),
+            )
+        };
+
+        let gallery_position = self
+            .group_binding
+            .as_ref()
+            .filter(|b| b.is_gallery && b.total > 0)
+            .map(|b| (b.index + 1, b.total));
+
         PinMenuState {
             toolbar_visible: self.toolbar_handle.is_some(),
             show_border: self.transform.show_border,
@@ -271,20 +593,25 @@ impl PinSessionState {
             current_height: cur_sz.height,
             origin: self.transform.origin,
             annotation_count: self.editor.items().len(),
-            base_memory_bytes: self.compact_image.compressed_bytes(),
+            base_memory_bytes: self.backing.cpu_memory_bytes(),
+            is_disk_backed: self.backing.is_disk_backed(),
+            group_name,
+            is_default_group: current_group_id == DEFAULT_GROUP_ID,
+            gallery_position,
+            available_groups,
         }
     }
 }
 
-/// 创建一张全新贴图窗口会话（上传 GPU 后自动转为 QOI 紧凑压缩态并释放原始大内存）
-pub fn spawn_pin_session_window(
+/// 创建一张全新贴图窗口会话（默认分组：上传 GPU 后转为 QOI 紧凑压缩态并释放原始大内存）
+pub(crate) fn spawn_pin_session_window(
     pin_id: u64,
     image: BgraImage,
     origin: PhysicalPoint,
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
     locale: Rc<RefCell<LocaleCatalog>>,
-) -> ErgonResult<PinWindowHandle> {
+) -> ErgonResult<(PinWindowHandle, PinGalleryHandle)> {
     let transform = PinTransformState::new(origin, PhysicalSize::new(image.width, image.height));
     let state = Rc::new(RefCell::new(PinSessionState::from_raw_image(
         pin_id,
@@ -295,12 +622,67 @@ pub fn spawn_pin_session_window(
         logger,
         Rc::clone(&locale),
     )));
+    let gallery_handle = PinGalleryHandle {
+        state: Rc::downgrade(&state),
+    };
     let controller = Box::new(PinWindowController { state });
-    create_pin_window(pin_id, locale, controller)
+    let handle = create_pin_window(pin_id, locale, controller)?;
+    Ok((handle, gallery_handle))
+}
+
+/// 创建磁盘持久化贴图会话（Plan B 单窗画册或独立钉出副本：跳过 QOI 编码，上传 GPU 后 CPU 像素 0 B 常驻）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_disk_pin_session_window(
+    pin_id: u64,
+    mut image: BgraImage,
+    origin: PhysicalPoint,
+    path: PathBuf,
+    file_bytes: u64,
+    binding: PinGroupBinding,
+    group_name: &str,
+    mgr: Weak<RefCell<PinWindowManager>>,
+    logger: AsyncLogger,
+    locale: Rc<RefCell<LocaleCatalog>>,
+) -> ErgonResult<(PinWindowHandle, PinGalleryHandle)> {
+    image.origin = PhysicalPoint::new(0, 0);
+    let w = image.width;
+    let h = image.height;
+    let transform = PinTransformState::new(origin, PhysicalSize::new(w, h));
+    let monitors = enumerate_monitors();
+    let vp = transform.viewport_bounds(&monitors);
+    let initial_hud = if binding.is_gallery {
+        format_gallery_hud_label(group_name, binding.index, binding.total, vp.width() as f32)
+    } else {
+        None
+    };
+    let backing = PinImageBacking::DiskPng {
+        path,
+        width: w,
+        height: h,
+        file_bytes,
+    };
+    let state = Rc::new(RefCell::new(PinSessionState::from_parts(
+        pin_id,
+        backing,
+        Some(image),
+        Some(binding),
+        initial_hud,
+        transform,
+        AnnotationEditor::new(),
+        mgr,
+        logger,
+        Rc::clone(&locale),
+    )));
+    let gallery_handle = PinGalleryHandle {
+        state: Rc::downgrade(&state),
+    };
+    let controller = Box::new(PinWindowController { state });
+    let handle = create_pin_window(pin_id, locale, controller)?;
+    Ok((handle, gallery_handle))
 }
 
 /// 从已关闭暂存快照恢复贴图窗口会话（直接复用 QOI 压缩流零重复编码，完整还原位置、倍率、透明度、轮廓与历史标注）
-pub fn spawn_pin_session_window_with_state(
+pub(crate) fn spawn_pin_session_window_with_state(
     pin_id: u64,
     compact_image: CompactBgraImage,
     transform: PinTransformState,
@@ -308,10 +690,12 @@ pub fn spawn_pin_session_window_with_state(
     mgr: Weak<RefCell<PinWindowManager>>,
     logger: AsyncLogger,
     locale: Rc<RefCell<LocaleCatalog>>,
-) -> ErgonResult<PinWindowHandle> {
+) -> ErgonResult<(PinWindowHandle, PinGalleryHandle)> {
     let state = Rc::new(RefCell::new(PinSessionState::from_parts(
         pin_id,
-        compact_image,
+        PinImageBacking::MemoryQoi(compact_image),
+        None,
+        None,
         None,
         transform,
         editor,
@@ -319,8 +703,12 @@ pub fn spawn_pin_session_window_with_state(
         logger,
         Rc::clone(&locale),
     )));
+    let gallery_handle = PinGalleryHandle {
+        state: Rc::downgrade(&state),
+    };
     let controller = Box::new(PinWindowController { state });
-    create_pin_window(pin_id, locale, controller)
+    let handle = create_pin_window(pin_id, locale, controller)?;
+    Ok((handle, gallery_handle))
 }
 
 struct PinWindowController {
@@ -343,6 +731,7 @@ impl PinWindowController {
             let new_insets = compute_pin_canvas_insets(s.transform.bounds(), new_vp);
             s.viewport = new_vp;
             s.shadow_insets = new_insets;
+            s.hud_override = None;
             let now = s.now_ms();
             let hold_ms = s.zoom_hud.trigger(now);
             (s.pin_handle, old_vp, old_insets, new_vp, new_insets, hold_ms)
@@ -772,7 +1161,7 @@ impl PinWindowDelegate for PinWindowController {
         let s = self.state.borrow();
         if let Some(raw) = s.unpacked_raw.as_ref() {
             f(raw);
-        } else if let Ok(decoded) = s.compact_image.decode() {
+        } else if let Ok(decoded) = s.backing.decode(&s.mgr) {
             f(&decoded);
         }
     }
@@ -788,10 +1177,21 @@ impl PinWindowDelegate for PinWindowController {
     }
 
     fn on_attached(&mut self, handle: PinWindowHandle) {
-        let mut s = self.state.borrow_mut();
-        s.pin_handle = Some(handle);
-        // GPU 位图已上传完毕，立即释放 8-15 MB 原始 CPU 像素缓冲，仅保留 ~0.4-1.2 MB QOI 压缩流
-        s.release_unpacked_raw();
+        let start_hud_ms = {
+            let mut s = self.state.borrow_mut();
+            s.pin_handle = Some(handle);
+            // GPU 位图已上传完毕，立即释放 8-15 MB 原始 CPU 像素缓冲（DiskPng 态归回 0 B 像素常驻）
+            s.release_unpacked_raw();
+            if s.hud_override.is_some() {
+                let now = s.now_ms();
+                Some(s.zoom_hud.trigger(now))
+            } else {
+                None
+            }
+        };
+        if let Some(hold_ms) = start_hud_ms {
+            handle.set_hud_timer(Some(hold_ms));
+        }
     }
 
     fn on_paint(&mut self, ctx: &mut PinRenderContext<'_>) {
@@ -803,8 +1203,14 @@ impl PinWindowDelegate for PinWindowController {
         let show_border = s.transform.show_border;
         let toolbar_visible = s.toolbar_handle.is_some();
         let hud_alpha = s.zoom_hud.alpha();
-        let zoom_hud = if hud_alpha > 0.01 {
-            Some((s.transform.scale_percent(), hud_alpha))
+        let pct_label;
+        let hud_pill = if hud_alpha > 0.01 {
+            if let Some(custom) = s.hud_override.as_deref() {
+                Some((custom, hud_alpha))
+            } else {
+                pct_label = format!("{}%", s.transform.scale_percent());
+                Some((pct_label.as_str(), hud_alpha))
+            }
         } else {
             None
         };
@@ -814,7 +1220,7 @@ impl PinWindowDelegate for PinWindowController {
             viewport_rect,
             show_border,
             toolbar_visible,
-            zoom_hud,
+            hud_pill,
             mosaic_opt,
             s.editor.items(),
             draft.as_ref(),
@@ -1176,12 +1582,76 @@ impl PinWindowDelegate for PinWindowController {
                 }
                 PinResponse::None
             }
+            PinMenuCommand::GalleryPrev => {
+                let mgr_opt = self.state.borrow().mgr.upgrade();
+                if let Some(mgr) = mgr_opt {
+                    let _ = PinWindowManager::step_gallery(&mgr, -1);
+                }
+                PinResponse::None
+            }
+            PinMenuCommand::GalleryNext => {
+                let mgr_opt = self.state.borrow().mgr.upgrade();
+                if let Some(mgr) = mgr_opt {
+                    let _ = PinWindowManager::step_gallery(&mgr, 1);
+                }
+                PinResponse::None
+            }
+            PinMenuCommand::GalleryDetach => {
+                let (pid, mgr_opt) = {
+                    let s = self.state.borrow();
+                    (s.pin_id, s.mgr.upgrade())
+                };
+                if let Some(mgr) = mgr_opt {
+                    let _ = PinWindowManager::detach_gallery_copy(&mgr, pid);
+                }
+                PinResponse::None
+            }
+            PinMenuCommand::MoveToGroup(idx) => {
+                let (pid, mgr_opt) = {
+                    let s = self.state.borrow();
+                    (s.pin_id, s.mgr.upgrade())
+                };
+                if let Some(mgr) = mgr_opt {
+                    let _ = PinWindowManager::move_pin_to_group_index(&mgr, pid, idx);
+                }
+                PinResponse::None
+            }
             PinMenuCommand::ClosePin => self.close_to_stash(),
-            PinMenuCommand::DestroyPin => self.destroy_permanently(),
+            PinMenuCommand::DestroyPin => {
+                let (pid, is_persisted, mgr_opt) = {
+                    let s = self.state.borrow();
+                    (s.pin_id, s.group_binding.is_some(), s.mgr.upgrade())
+                };
+                if is_persisted {
+                    if let Some(mgr) = mgr_opt {
+                        // 从持久化分组磁盘删除当前图：若画册还有下一张图则原地切换，否则关闭窗口
+                        if PinWindowManager::delete_persisted_pin_item(&mgr, pid) {
+                            return PinResponse::None;
+                        }
+                    }
+                }
+                self.destroy_permanently()
+            }
         }
     }
 
-    fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool) -> PinResponse {
+    fn on_mouse_wheel(&mut self, steps: i32, ctrl_down: bool, alt_down: bool) -> PinResponse {
+        if alt_down && !ctrl_down {
+            let (is_gallery, mgr_opt) = {
+                let s = self.state.borrow();
+                (
+                    s.group_binding.as_ref().is_some_and(|b| b.is_gallery),
+                    s.mgr.upgrade(),
+                )
+            };
+            if is_gallery {
+                if let Some(mgr) = mgr_opt {
+                    let delta = if steps > 0 { -1 } else { 1 };
+                    let _ = PinWindowManager::step_gallery(&mgr, delta);
+                }
+                return PinResponse::None;
+            }
+        }
         if ctrl_down {
             let upd = {
                 let mut s = self.state.borrow_mut();
@@ -1342,6 +1812,36 @@ impl PinWindowDelegate for PinWindowController {
                 self.perform_save_png();
                 PinResponse::None
             }
+            VK_PRIOR | VK_OEM_4 if !mods.ctrl && !mods.alt && !mods.win => {
+                let (is_gallery, mgr_opt) = {
+                    let s = self.state.borrow();
+                    (
+                        s.group_binding.as_ref().is_some_and(|b| b.is_gallery),
+                        s.mgr.upgrade(),
+                    )
+                };
+                if is_gallery {
+                    if let Some(mgr) = mgr_opt {
+                        let _ = PinWindowManager::step_gallery(&mgr, -1);
+                    }
+                }
+                PinResponse::None
+            }
+            VK_NEXT | VK_OEM_6 if !mods.ctrl && !mods.alt && !mods.win => {
+                let (is_gallery, mgr_opt) = {
+                    let s = self.state.borrow();
+                    (
+                        s.group_binding.as_ref().is_some_and(|b| b.is_gallery),
+                        s.mgr.upgrade(),
+                    )
+                };
+                if is_gallery {
+                    if let Some(mgr) = mgr_opt {
+                        let _ = PinWindowManager::step_gallery(&mgr, 1);
+                    }
+                }
+                PinResponse::None
+            }
             _ => PinResponse::None,
         }
     }
@@ -1382,16 +1882,27 @@ impl PinWindowDelegate for PinWindowController {
             s.cached_mosaic = None;
             s.release_unpacked_raw();
 
-            let snapshot = if s.stash_on_destroy && !s.compact_image.is_empty() {
-                let img = std::mem::replace(&mut s.compact_image, CompactBgraImage::empty());
-                let editor = std::mem::take(&mut s.editor);
-                Some(ClosedPinSnapshot {
-                    image: img,
-                    transform: s.transform,
-                    editor,
-                })
+            // 仅内置默认分组的内存 QOI 贴图走「关闭暂存」；持久化分组已安全落盘无需重复进内存暂存队列
+            let snapshot = if s.stash_on_destroy && s.group_binding.is_none() {
+                if let PinImageBacking::MemoryQoi(ref mut c) = s.backing {
+                    if !c.is_empty() {
+                        let img = std::mem::replace(c, CompactBgraImage::empty());
+                        let editor = std::mem::take(&mut s.editor);
+                        Some(ClosedPinSnapshot {
+                            image: img,
+                            transform: s.transform,
+                            editor,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                s.compact_image.clear_and_shrink();
+                if let PinImageBacking::MemoryQoi(ref mut c) = s.backing {
+                    c.clear_and_shrink();
+                }
                 None
             };
             (s.pin_id, tb, snapshot, s.mgr.upgrade())

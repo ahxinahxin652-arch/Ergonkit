@@ -11,6 +11,7 @@ pub mod locale;
 pub mod overlay_host;
 pub mod paths;
 pub mod pin_host;
+pub mod pin_store;
 pub mod raii;
 pub mod single_instance;
 pub mod system_events;
@@ -29,19 +30,21 @@ pub use overlay_host::{
     WM_OVERLAY_UIA_UPDATED,
 };
 pub use paths::{
-    atomic_write_utf8, load_or_init_config, open_in_explorer, open_url, save_config, AppPaths,
+    atomic_write_bytes, atomic_write_utf8, load_or_init_config, open_in_explorer, open_url,
+    save_config, AppPaths,
 };
 pub use pin_host::{
     create_pin_window, PinMenuCommand, PinMenuState, PinRenderContext, PinResponse,
     PinWindowDelegate, PinWindowHandle,
 };
+pub use pin_store::PinGroupStore;
 pub use raii::{ComGuard, OwnedHandle, OwnedHook, OwnedIcon, OwnedMenu};
 pub use single_instance::{activate_window_message_id, SingleInstanceGuard};
 pub use system_events::{enumerate_monitors, is_system_dark_mode};
 pub use toolbar_host::{
     create_floating_toolbar_window, FloatingToolbarDelegate, FloatingToolbarHandle, ToolbarResponse,
 };
-pub use tray::{TrayHost, TrayMenuCommand};
+pub use tray::{TrayGroupEntry, TrayHost, TrayMenuCommand};
 pub use uipi::{is_current_process_elevated, query_windows_version, WindowsVersionInfo};
 pub use window_host::{
     create_fluent_window, run_tray_host_loop, FluentWindowDelegate, FluentWindowHandle,

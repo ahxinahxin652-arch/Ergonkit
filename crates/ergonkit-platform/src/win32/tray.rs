@@ -6,7 +6,7 @@
 //! @date 2026-12-29
 
 use std::cell::RefCell;
-use std::mem::size_of;
+use std::mem::{forget, size_of};
 use std::rc::Rc;
 
 use ergonkit_core::common::{ErgonError, ErgonResult, LocaleCatalog, TextKey};
@@ -20,8 +20,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, GetCursorPos, LoadIconW, LoadImageW, PostMessageW,
     SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    LR_SHARED, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 use super::raii::{as_pcwstr, to_wide_null, OwnedMenu};
@@ -32,33 +32,68 @@ pub const WM_TRAY_CALLBACK: u32 = WM_APP + 10;
 /// 托盘图标固定标识
 const TRAY_ICON_UID: u32 = 1;
 
+/// 托盘二级菜单分组项轻量快照
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayGroupEntry {
+    pub name: String,
+    pub is_default: bool,
+    pub item_count: usize,
+    pub is_active: bool,
+}
+
+const CMD_TRAY_SELECT_GROUP_BASE: usize = 2100;
+const CMD_TRAY_SELECT_GROUP_MAX: usize = 2131;
+
 /// 托盘菜单命令枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
 pub enum TrayMenuCommand {
     /// 顶层一键「全局暂停（挂起全局热键、截图贴图及全部效率功能）」
-    ToggleGlobalPause = 2001,
+    ToggleGlobalPause,
     /// 打开原生设置窗口
-    OpenSettings = 2002,
+    OpenSettings,
     /// 一键导出三维度诊断快照
-    ExportDiagnostics = 2003,
+    ExportDiagnostics,
     /// 打开日志目录
-    OpenLogsFolder = 2004,
+    OpenLogsFolder,
     /// 安全退出 Ergonkit
-    ExitApp = 2005,
+    ExitApp,
     /// 立即发起普通截图
-    StartScreenshot = 2010,
-    /// 从系统剪贴板直接生成桌面贴图
-    PinFromClipboard = 2011,
+    StartScreenshot,
+    /// 从剪贴板或当前分组画册贴图/翻页
+    PinFromClipboard,
     /// 恢复全部已关闭（隐藏暂存）的桌面贴图
-    RestoreClosedPins = 2012,
+    RestoreClosedPins,
     /// 一键销毁全部桌面贴图（含已关闭暂存）
-    DestroyAllPins = 2013,
+    DestroyAllPins,
     /// 立即发起快速截图（选区松手即复制）
-    StartQuickScreenshot = 2014,
+    StartQuickScreenshot,
+    /// 打开当前非默认分组持久化目录
+    OpenActiveGroupFolder,
+    /// 清空当前非默认分组全部持久化图片
+    ClearActiveGroup,
+    /// 切换激活贴图分组（按托盘菜单分组列表下标索引）
+    SelectGroup(usize),
 }
 
 impl TrayMenuCommand {
+    pub const fn to_raw(self) -> usize {
+        match self {
+            Self::ToggleGlobalPause => 2001,
+            Self::OpenSettings => 2002,
+            Self::ExportDiagnostics => 2003,
+            Self::OpenLogsFolder => 2004,
+            Self::ExitApp => 2005,
+            Self::StartScreenshot => 2010,
+            Self::PinFromClipboard => 2011,
+            Self::RestoreClosedPins => 2012,
+            Self::DestroyAllPins => 2013,
+            Self::StartQuickScreenshot => 2014,
+            Self::OpenActiveGroupFolder => 2015,
+            Self::ClearActiveGroup => 2016,
+            Self::SelectGroup(idx) => CMD_TRAY_SELECT_GROUP_BASE + idx,
+        }
+    }
+
     pub const fn from_raw(id: usize) -> Option<Self> {
         match id {
             2001 => Some(Self::ToggleGlobalPause),
@@ -71,6 +106,11 @@ impl TrayMenuCommand {
             2012 => Some(Self::RestoreClosedPins),
             2013 => Some(Self::DestroyAllPins),
             2014 => Some(Self::StartQuickScreenshot),
+            2015 => Some(Self::OpenActiveGroupFolder),
+            2016 => Some(Self::ClearActiveGroup),
+            CMD_TRAY_SELECT_GROUP_BASE..=CMD_TRAY_SELECT_GROUP_MAX => {
+                Some(Self::SelectGroup(id - CMD_TRAY_SELECT_GROUP_BASE))
+            }
             _ => None,
         }
     }
@@ -78,7 +118,7 @@ impl TrayMenuCommand {
 
 /// 系统托盘宿主（Drop 时自动执行 NIM_DELETE 清理残影图标）
 ///
-/// @description 共享应用唯一的按需单语言 LocaleCatalog，实时同步全局暂停状态与多语言托盘提示
+/// @description 共享应用唯一的按需单语言 LocaleCatalog，实时同步全局暂停状态、活跃分组与多语言托盘提示
 /// @author Ahxin
 /// @date 2026-12-29
 pub struct TrayHost {
@@ -91,6 +131,7 @@ pub struct TrayHost {
     capture_hotkey_label: String,
     quick_capture_hotkey_label: String,
     pin_hotkey_label: String,
+    groups: Vec<TrayGroupEntry>,
     locale: Rc<RefCell<LocaleCatalog>>,
 }
 
@@ -112,6 +153,7 @@ impl TrayHost {
             capture_hotkey_label: String::from("F1"),
             quick_capture_hotkey_label: String::from("Shift+F1"),
             pin_hotkey_label: String::from("F3"),
+            groups: Vec::new(),
             locale,
         };
         host.add_to_tray()?;
@@ -122,6 +164,14 @@ impl TrayHost {
     pub fn set_pin_counts(&mut self, active_pins: usize, closed_pins: usize) {
         self.active_pins = active_pins;
         self.closed_pins = closed_pins;
+    }
+
+    /// 同步托盘分组列表并即时刷新悬停提示中的当前分组与图片计数
+    pub fn set_groups(&mut self, groups: Vec<TrayGroupEntry>) {
+        if self.groups != groups {
+            self.groups = groups;
+            self.refresh_tooltip();
+        }
     }
 
     /// 同步截图相关全局热键显示文案，确保托盘右键菜单实时反映用户最新快捷键设置
@@ -208,12 +258,69 @@ impl TrayHost {
                 &self.quick_capture_hotkey_label,
             ),
         );
+        let active_group = self.groups.iter().find(|g| g.is_active);
+        let pin_label_key = if active_group.is_some_and(|g| !g.is_default) {
+            TextKey::TrayPinGallery
+        } else {
+            TextKey::TrayPinClipboard
+        };
         append_menu_item(
             &menu,
             action_flags,
             TrayMenuCommand::PinFromClipboard,
-            &loc.fmt1(TextKey::TrayPinClipboard, &self.pin_hotkey_label),
+            &loc.fmt1(pin_label_key, &self.pin_hotkey_label),
         );
+
+        // 分组二级子菜单：一眼查看全部组及图片数量、快捷切换/打开目录/清空
+        if !self.groups.is_empty() {
+            if let Ok(raw_sub) = unsafe { CreatePopupMenu() } {
+                if let Some(sub) = OwnedMenu::new(raw_sub) {
+                    let mut inserted_sep = false;
+                    for (idx, g) in self.groups.iter().take(32).enumerate() {
+                        if !g.is_default && !inserted_sep && idx > 0 {
+                            append_separator(&sub);
+                            inserted_sep = true;
+                        }
+                        let flag = MF_STRING | if g.is_active { MF_CHECKED } else { MF_UNCHECKED };
+                        let label = if g.is_default {
+                            loc.fmt1(TextKey::TrayGroupDefaultItem, &g.name)
+                        } else {
+                            format!("{} ({})", g.name, g.item_count)
+                        };
+                        append_menu_item(&sub, flag, TrayMenuCommand::SelectGroup(idx), &label);
+                    }
+                    if let Some(cur) = active_group.filter(|g| !g.is_default) {
+                        append_separator(&sub);
+                        append_menu_item(
+                            &sub,
+                            MF_STRING,
+                            TrayMenuCommand::OpenActiveGroupFolder,
+                            loc.get(TextKey::TrayGroupOpenDir),
+                        );
+                        let clear_flag = if cur.item_count > 0 {
+                            MF_STRING
+                        } else {
+                            MF_STRING | MF_GRAYED
+                        };
+                        append_menu_item(
+                            &sub,
+                            clear_flag,
+                            TrayMenuCommand::ClearActiveGroup,
+                            &loc.fmt1(TextKey::TrayGroupClear, &cur.item_count.to_string()),
+                        );
+                    }
+                    let summary = match active_group {
+                        Some(cur) if !cur.is_default => {
+                            format!("{} ({})", cur.name, cur.item_count)
+                        }
+                        Some(cur) => cur.name.clone(),
+                        None => loc.get(TextKey::GroupDefaultName).to_string(),
+                    };
+                    let title = loc.fmt1(TextKey::TrayGroupMenu, &summary);
+                    append_submenu_item(&menu, sub, &title);
+                }
+            }
+        }
         if self.closed_pins > 0 {
             append_menu_item(
                 &menu,
@@ -291,9 +398,11 @@ impl TrayHost {
 
         let loc = self.locale.borrow();
         let tip = if self.paused {
-            loc.get(TextKey::TrayTipPaused)
+            loc.get(TextKey::TrayTipPaused).to_string()
+        } else if let Some(cur) = self.groups.iter().find(|g| g.is_active && !g.is_default) {
+            format!("Ergonkit · {} ({})", cur.name, cur.item_count)
         } else {
-            loc.get(TextKey::TrayTipRunning)
+            loc.get(TextKey::TrayTipRunning).to_string()
         };
         let encoded: Vec<u16> = tip.encode_utf16().collect();
         let max_len = data.szTip.len().saturating_sub(1);
@@ -355,7 +464,25 @@ fn append_menu_item(
     let wlabel = to_wide_null(label);
     // SAFETY: menu.raw() 为有效弹出菜单句柄，wlabel 为 NUL 结尾宽字符串
     unsafe {
-        let _ = AppendMenuW(menu.raw(), flags, cmd as usize, as_pcwstr(&wlabel));
+        let _ = AppendMenuW(menu.raw(), flags, cmd.to_raw(), as_pcwstr(&wlabel));
+    }
+}
+
+fn append_submenu_item(parent: &OwnedMenu, child: OwnedMenu, label: &str) {
+    let wlabel = to_wide_null(label);
+    let child_raw = child.raw();
+    // SAFETY: AppendMenuW(MF_POPUP) 成功时子菜单所有权移交给父菜单，需 forget(child) 避免双重 DestroyMenu
+    let ok = unsafe {
+        AppendMenuW(
+            parent.raw(),
+            MF_POPUP | MF_STRING,
+            child_raw.0 as usize,
+            as_pcwstr(&wlabel),
+        )
+        .is_ok()
+    };
+    if ok {
+        forget(child);
     }
 }
 

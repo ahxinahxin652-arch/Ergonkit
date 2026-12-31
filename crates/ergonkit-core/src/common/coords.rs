@@ -4,6 +4,8 @@
 //! @author Ahxin
 //! @date 2026-12-28
 
+use serde::{Deserialize, Serialize};
+
 /// Windows 标准 100% 缩放基准 DPI
 pub const STANDARD_DPI: u32 = 96;
 
@@ -12,7 +14,7 @@ pub const STANDARD_DPI: u32 = 96;
 /// @description 以主显示器左上角为 (0, 0)，左侧或上方副屏坐标可为负值
 /// @author Ahxin
 /// @date 2026-12-28
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PhysicalPoint {
     pub x: i32,
     pub y: i32,

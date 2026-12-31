@@ -116,6 +116,7 @@ fn main() {
             // 注入主线程同步控制句柄，供设置页即时验证/重绑全局热键与刷新托盘菜单文案
             shared_for_ready.borrow_mut().host_control = Some(ctx.control_handle());
             bind_configured_hotkeys(ctx, &shared_for_ready);
+            shared_for_ready.borrow().sync_tray_groups();
             // 启动与托盘/热键注册完毕后，在无活跃可见窗时修剪初始化冷页，确保静默托盘态 Working Set 远低于 10 MB
             let _ = trim_working_set_if_idle();
         },
@@ -166,6 +167,7 @@ impl HostEventHandler for ErgonkitHostHandler {
                 };
                 ctx.set_tray_pin_counts(active_pins, closed_pins);
                 ctx.set_tray_hotkey_labels(cap_lbl, quick_lbl, pin_lbl);
+                self.shared.borrow().sync_tray_groups();
             }
             HostEvent::TrayDoubleClick | HostEvent::ActivateExistingInstance => {
                 open_or_activate_settings_window(&self.shared);
@@ -223,6 +225,55 @@ impl HostEventHandler for ErgonkitHostHandler {
                 TrayMenuCommand::DestroyAllPins => {
                     let pm = Rc::clone(self.shared.borrow().screenshot.pin_manager());
                     pm.borrow_mut().destroy_all();
+                }
+                TrayMenuCommand::SelectGroup(idx) => {
+                    let target_id = self
+                        .shared
+                        .borrow()
+                        .group_store
+                        .borrow()
+                        .registry()
+                        .groups()
+                        .get(idx)
+                        .map(|g| g.id.clone());
+                    if let Some(gid) = target_id {
+                        let _ = self.shared.borrow().switch_active_group(&gid);
+                    }
+                }
+                TrayMenuCommand::OpenActiveGroupFolder => {
+                    let dir = {
+                        let st = self.shared.borrow();
+                        let gs = st.group_store.borrow();
+                        gs.group_dir(gs.active_group_id())
+                    };
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = open_in_explorer(&dir);
+                }
+                TrayMenuCommand::ClearActiveGroup => {
+                    let gid = self
+                        .shared
+                        .borrow()
+                        .group_store
+                        .borrow()
+                        .active_group_id()
+                        .to_string();
+                    let cleared = self
+                        .shared
+                        .borrow()
+                        .group_store
+                        .borrow_mut()
+                        .clear_group(&gid);
+                    if cleared > 0 {
+                        let st = self.shared.borrow();
+                        st.screenshot
+                            .pin_manager()
+                            .borrow_mut()
+                            .close_gallery_for_group(&gid);
+                        st.sync_tray_groups();
+                        if let Some(ref win) = st.open_window {
+                            win.request_repaint();
+                        }
+                    }
                 }
                 TrayMenuCommand::OpenSettings => {
                     open_or_activate_settings_window(&self.shared);
@@ -316,6 +367,7 @@ impl HostEventHandler for ErgonkitHostHandler {
         };
         ctx.set_tray_paused(current_paused);
         ctx.set_tray_pin_counts(active_pins, closed_pins);
+        self.shared.borrow().sync_tray_groups();
     }
 }
 

@@ -140,18 +140,23 @@ fn detect_dev_repo_root(exe_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 原子写入 UTF-8 文本文件（写入 .tmp → Flush → MoveFileExW 原子替换）
-pub fn atomic_write_utf8(path: &Path, content: &str) -> ErgonResult<()> {
+/// 原子写入二进制文件（写入 `<filename>.tmp` → Flush → MoveFileExW 原子替换）
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> ErgonResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| ErgonError::Io(format!("创建目标目录失败: {e}")))?;
     }
 
-    let tmp_path = path.with_extension("json.tmp");
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("file"));
+    tmp_name.push(".tmp");
+    let tmp_path = path.with_file_name(tmp_name);
     {
         let mut file = File::create(&tmp_path)
             .map_err(|e| ErgonError::Io(format!("创建临时文件失败: {e}")))?;
-        file.write_all(content.as_bytes())
+        file.write_all(bytes)
             .map_err(|e| ErgonError::Io(format!("写入临时文件失败: {e}")))?;
         file.sync_all()
             .map_err(|e| ErgonError::Io(format!("刷盘临时文件失败: {e}")))?;
@@ -176,6 +181,11 @@ pub fn atomic_write_utf8(path: &Path, content: &str) -> ErgonResult<()> {
         ));
     }
     Ok(())
+}
+
+/// 原子写入 UTF-8 文本文件（写入 .tmp → Flush → MoveFileExW 原子替换）
+pub fn atomic_write_utf8(path: &Path, content: &str) -> ErgonResult<()> {
+    atomic_write_bytes(path, content.as_bytes())
 }
 
 /// 加载、迁移并在损坏时自动备份自愈配置文件

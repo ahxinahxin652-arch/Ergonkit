@@ -4,6 +4,27 @@
 
 ---
 
+## v1.3.0（2026-12-31）· 中迭代（贴图分组持久化、Plan B 单窗 O(1) 画册轮播与全界面零溢出防裁剪排版升级）
+### 新增（Added）
+- **贴图分组磁盘持久化引擎与零重复编码异步落盘管线（`ergonkit-core::screenshot::pin_group` / `ergonkit-platform::win32::pin_store` / `graphics::clipboard_io` / `ergonkit-features::screenshot::session`）**：
+  - 新增纯安全逻辑注册表 `PinGroupRegistry`：内置「默认分组」（永不落盘、纯内存 QOI 暂存）、首次初始化预设「分组 1–5」及支持用户自定义增删改名（上限 20 个），配套持久化结构 `data/pins/groups.json` 与 `<group_id>/index.json` + 标准 `.png`（资源管理器可直接预览分享）；
+  - 复用剪贴板导出阶段已算好的 PNG 字节流（`write_region_to_clipboard_returning_png` / `write_image_to_clipboard_returning_png`）零拷贝移交按需懒启动的低优先级后台写盘线程（`ergonkit-pin-io`，静默不启线程、空闲 0% CPU、退出优雅排空），普通截图复制/贴图与快速截图在非默认分组自动持久化且 **0 ms 额外编码、0 ms 阻塞 UI**；
+  - 截图遮罩顶部新增极轻防呆分组胶囊（非默认分组提示目标组与数量，按 `Tab` 可临场切组或切回默认组不保存）。
+- **Plan B 单窗 $O(1)$ 画册轮播、磁盘零常驻像素后端与跨组流转（`ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::{pin_manager,pin_session}`）**：
+  - 持久化贴图引入 `PinImageBacking::DiskPng`：上传 GPU 后立即释放原始位图且跳过 QOI 编码，CPU 像素常驻内存降至 **0 B**，仅导出/马赛克/设备重建时按需毫秒级读盘；
+  - 非默认分组贴图采用 Plan B 单窗画册模型：刚截图按 `F3` 原位直显新图，切组未截图按 `F3` 唤出上次停留/最新图，继续按 `F3` / `PageUp` / `PageDown` / `[` `]` / `Alt+滚轮` 或右键菜单通过 `replace_image_and_geometry_atomic` 原地复用唯一 `HWND` 与 GPU 后端（先释旧纹理并 `Flush` 再传新底图，严格 $O(1)$ 显存封顶、翻页零磁盘写入）；
+  - 贴图右键菜单新增画册翻页、「独立钉出此图」（共享磁盘路径零副本并排对比）、「分组 ▶」跨组迁移（支持默认组临时贴图转正持久化并释放内存 QOI）及「从分组删除」磁盘同步清理；切换激活分组自动关闭旧组画册并触发 `trim_after_heavy_session` 瞬时回收显存。
+- **极简原生设置窗「贴图分组」管理卡片与托盘二级分组菜单（`ergonkit-ui::widgets` / `ergonkit-platform::win32::{tray,window_host}` / `ergonkit-features::settings::window` / `assets/locales/*.lang`）**：
+  - 托盘右键菜单新增「分组 ▶」二级子菜单与悬停提示同步，一眼查看全部组及图片数量、快捷切换/打开目录/清空；
+  - 设置窗「截图与贴图」页新增紧凑原生「贴图分组」卡片，采用单选圆点 + 省略号裁剪组名 + 数量胶囊 + 4 枚 `22×22 DIP` 纯矢量微图标（`MicroIcon`）及零子 `HWND` 纯 Direct2D 内联输入框（支持 `WM_CHAR` 中英文 IME 与超宽尾部跟随滚动），同步补齐 5 语种全部本地化文案与单测校验。
+
+### 优化（Changed）
+- **全局 DirectWrite 单行文本字符级省略号与硬件裁剪防溢出（`ergonkit-platform::graphics::d2d` / `win32::pin_host` / `ergonkit-core::screenshot::pin_group`）**：
+  - 在 `TextFormatCache` 对所有不换行单行文本统一启用 `DWRITE_TRIMMING_GRANULARITY_CHARACTER` + 省略号标记，并在 `DrawText` 启用 `D2D1_DRAW_TEXT_OPTIONS_CLIP`，彻底根除设置窗超长组名/路径与画册窗窄图 HUD 超出组件宽度溢出的问题；
+  - 画册左上角 HUD 复用既有 700 ms 自动淡出定时机制并按贴图视口宽度自适应收敛（宽图 `分组名 · 3/12` → 窄图 `3/12` → 极窄隐藏），零常驻视觉干扰与 0% 空载 CPU。
+
+---
+
 ## v1.2.9（2026-12-31）· 小迭代（截屏与贴图方向键精细手感调优与公共驱动器去重、极简无数字滑块、马赛克 5–50 范围与统一白色确认图标）
 ### 优化（Changed）
 - **调优截屏与贴图共享的方向键精细移动曲线并抽离统一驱动器（`ergonkit-core::screenshot::pin_state` / `ergonkit-features::screenshot::{mod,session,pin_session}`）**：

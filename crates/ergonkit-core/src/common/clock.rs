@@ -43,6 +43,17 @@ impl DateTimeParts {
             self.year, self.month, self.day, self.hour, self.minute, self.second
         )
     }
+
+    /// 转换为单调可排序的十进制紧凑时间戳（`YYYYMMDDHHMMSSmmm`，纯常量零分配）
+    pub const fn to_sortable_stamp(self) -> u64 {
+        (self.year as u64) * 10_000_000_000_000
+            + (self.month as u64) * 100_000_000_000
+            + (self.day as u64) * 1_000_000_000
+            + (self.hour as u64) * 10_000_000
+            + (self.minute as u64) * 100_000
+            + (self.second as u64) * 1_000
+            + (self.millisecond as u64)
+    }
 }
 
 /// 统一时钟接口（核心纯逻辑禁止直接调用系统时钟）

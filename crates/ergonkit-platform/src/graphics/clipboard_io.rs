@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 
@@ -203,7 +203,15 @@ fn find_png_iend_end(buf: &[u8]) -> Option<usize> {
 
 /// 将完整图像以 `CF_DIBV5` + `"PNG"` 双格式写入 Windows 剪贴板（零中间 DIB `Vec` 拷贝）
 pub fn write_image_to_clipboard(owner: Option<HWND>, image: &BgraImage) -> ErgonResult<()> {
-    write_region_to_clipboard(owner, image, image.bounds())
+    write_region_to_clipboard_returning_png(owner, image, image.bounds()).map(|_| ())
+}
+
+/// 将完整图像写入剪贴板并返回本次已编码好的 PNG 字节流（供分组持久化零重复编码直接复用）
+pub fn write_image_to_clipboard_returning_png(
+    owner: Option<HWND>,
+    image: &BgraImage,
+) -> ErgonResult<Vec<u8>> {
+    write_region_to_clipboard_returning_png(owner, image, image.bounds())
 }
 
 /// 零整图裁剪、零中间 DIB `Vec` 直写剪贴板（将 `image` 内指定选区以 `CF_DIBV5` + `"PNG"` 双格式直发，削峰 ~16 MB）
@@ -212,6 +220,15 @@ pub fn write_region_to_clipboard(
     image: &BgraImage,
     selection: PhysicalRect,
 ) -> ErgonResult<()> {
+    write_region_to_clipboard_returning_png(owner, image, selection).map(|_| ())
+}
+
+/// 零整图裁剪直写剪贴板并零拷贝返还已编码的 PNG 字节流（避免分组持久化二次 WIC 编码，省 35–70 ms CPU）
+pub fn write_region_to_clipboard_returning_png(
+    owner: Option<HWND>,
+    image: &BgraImage,
+    selection: PhysicalRect,
+) -> ErgonResult<Vec<u8>> {
     let png_bytes = encode_region_png_bytes(image, selection)?;
     let dib_hglobal = alloc_bottom_up_dibv5_hglobal(image, selection)?;
 
@@ -250,7 +267,7 @@ pub fn write_region_to_clipboard(
     if png_fmt != 0 {
         let _ = set_clipboard_bytes(png_fmt, &png_bytes);
     }
-    Ok(())
+    Ok(png_bytes)
 }
 
 /// 将纯文本（如放大镜拾取的 `#RRGGBB` 色值）写入系统剪贴板
@@ -477,7 +494,15 @@ unsafe fn copy_hglobal_bytes(hglobal: HGLOBAL) -> Option<Vec<u8>> {
     }
 }
 
-fn decode_png_bytes(bytes: &[u8]) -> ErgonResult<BgraImage> {
+/// 从本地 PNG 文件按需解码为 32-bit BGRA 位图（供持久化分组画册毫秒级按需加载）
+pub fn read_png_file(path: &Path) -> ErgonResult<BgraImage> {
+    let bytes = fs::read(path)
+        .map_err(|e| ErgonError::Io(format!("读取分组图片失败 {}: {e}", path.display())))?;
+    decode_png_bytes(&bytes)
+}
+
+/// 将内存 PNG 字节流通过系统 WIC 解码为 32-bit BGRA 位图
+pub fn decode_png_bytes(bytes: &[u8]) -> ErgonResult<BgraImage> {
     // SAFETY: 将 PNG 字节写入内存流并由 WIC 解码且统一转换为 32bppBGRA
     unsafe {
         let factory: IWICImagingFactory =
