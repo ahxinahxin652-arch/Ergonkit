@@ -292,6 +292,7 @@ impl PinRenderContext<'_> {
                         self.dwrite,
                         self.rt,
                         self.brush,
+                        self.text_formats,
                         origin,
                         item,
                     );
@@ -302,6 +303,7 @@ impl PinRenderContext<'_> {
                         self.dwrite,
                         self.rt,
                         self.brush,
+                        self.text_formats,
                         origin,
                         d,
                     );
@@ -636,7 +638,7 @@ unsafe fn draw_nine_slice_outer_shadow(
 }
 
 /// 查询当前主显示器的实时垂直刷新率（Hz），用于计算拖拽位移节拍上限（半个 VSync 周期）
-fn query_current_display_refresh_hz() -> u32 {
+pub(crate) fn query_current_display_refresh_hz() -> u32 {
     let mut dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
@@ -659,7 +661,7 @@ fn drag_min_interval_us_for_hz(hz: u32) -> u64 {
 
 /// 根据当前显示器刷新率返回建议的高刷按键移动帧间隔（毫秒：≥120Hz 用 8ms，其余用 16ms）
 #[inline]
-fn key_move_frame_ms_for_hz(hz: u32) -> u32 {
+pub(crate) fn key_move_frame_ms_for_hz(hz: u32) -> u32 {
     if hz >= 120 {
         8
     } else {
@@ -668,7 +670,7 @@ fn key_move_frame_ms_for_hz(hz: u32) -> u32 {
 }
 
 /// 同步读取四个方向键的实时物理按下掩码（用于定时器回调自愈防卡键）
-fn read_live_arrow_key_mask() -> u8 {
+pub(crate) fn read_live_arrow_key_mask() -> u8 {
     // SAFETY: GetKeyState 为当前线程消息队列只读按键状态查询，无副作用
     unsafe {
         let down = |vk: u16| -> bool { (GetKeyState(i32::from(vk)) as u16 & 0x8000) != 0 };

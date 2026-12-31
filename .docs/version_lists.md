@@ -4,6 +4,23 @@
 
 ---
 
+## v1.2.8（2026-12-31）· 小迭代（工具栏连续大小滑块与左右键微调、标注文字切换纯净微软雅黑缓存绘制、截屏全阶段方向键微调与 1:1 正方形像素放大镜）
+### 新增（Added）
+- **工具栏 3 档离散粗细重构为 20 档连续大小滑块，支持拖拽与左右方向键微调（`ergonkit-core::screenshot::{annotation,editor,toolbar_model}` / `ergonkit-ui::widgets::toolbar` / `ergonkit-features::screenshot::{toolbar,session,pin_session}`）**：
+  - 将 `StrokeThickness` 重构为 `1..=20` 连续整数挡位（线条 `1–20 px` 步长 1px、文字 `14–52 px` 步长 2px、马赛克半径 `10–48 px` 步长 2px、序号半径 `10–29 px` 步长 1px，默认档位 `4`）；
+  - 在截图与贴图共享子栏新增 `ToolbarSizeSliderSpec` 滑块组件（含实时配色比例预览点、天蓝进度轨、圆形滑柄与工具感知数值读数），支持鼠标点选/连续拖拽（含文字输入期间实时调节字号）以及标注工具激活态下 `← / →` 方向键逐级微调；补充连续档位与滑块归一化往返单测。
+- **普通/快速截屏全阶段支持方向键 1px 点按与长按平滑加速微调（`ergonkit-platform::win32::overlay_host` / `ergonkit-features::screenshot::session`）**：
+  - 复用 `PinKeyMoveState` 与 `clamp_pin_move_to_monitors`，在悬停取景、拖拽新建选区（普通/快速模式）、锁定后拉边缩放及锁定选区微调全阶段统一支持上下左右键点按 1px、240ms 死区后平滑加速至 1600 px/s，并同步调用 `SetCursorPos` 联动系统光标与放大镜，失焦/退场立即 `KillTimer` 归零 CPU。
+
+### 优化与修复（Changed & Fixed）
+- **标注文字切换为纯净默认「微软雅黑」并复用 `TextFormatCache` 缓存，消除立体黑影与每帧 COM/堆分配（`ergonkit-platform::graphics::{d2d,composer}` / `win32::{overlay_host,pin_host}`）**：
+  - 移除原先双次绘制产生的 `+1.2px` 纯黑硬阴影（“立体字”观感），改为单趟默认 `Microsoft YaHei` 绘制；
+  - 将 `TextFormatCache` 扩展 1 字节字体族缓存键并透传至 `draw_annotation_item_on_rt`，彻底消除标注渲染期间每帧重复调用 `CreateTextFormat` 与临时 `Vec<u16>` 分配，绘制调用与字形光栅开销直降 50%+。
+- **修复截屏像素放大镜像素呈矩形拉伸（非 1:1）及靠屏幕边缘变形问题（`ergonkit-platform::win32::overlay_host` / `ergonkit-features::screenshot::session`）**：
+  - 将放大镜采样重构为 `15×11` 奇数像素网格配合整数 `cell_px × cell_px` 严格 1:1 正方形像素映射，靠近屏幕边缘时按有效像素子区精准对应格位并填充深色越界衬底，彻底消除矩形拉伸与中心准星偏心。
+
+---
+
 ## v1.2.7（2026-12-31）· 小迭代（新增贴图方向键精准微调/长按平滑加速与多屏边缘禁移，方案 A 彻底根治轮廓切换偶发闪动）
 ### 新增（Added）
 - **贴图方向键精准移动与多显示屏边缘禁移（`ergonkit-core::screenshot::pin_state` / `ergonkit-platform::win32::pin_host` / `ergonkit-features::screenshot::pin_session`）**：

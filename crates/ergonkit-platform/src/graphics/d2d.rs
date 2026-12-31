@@ -102,9 +102,17 @@ pub struct TextStyle {
     pub color: ColorRgba,
 }
 
-/// 文本排版格式缓存键（按字号 0.1 DIP 量化 + 字重/对齐/换行组合去重）
+/// DirectWrite 字体族选择（1 字节枚举键，零堆分配）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TextFontFamily {
+    SystemUi,
+    MicrosoftYaHei,
+}
+
+/// 文本排版格式缓存键（按字号 0.1 DIP 量化 + 字体族/字重/对齐/换行组合去重）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TextFormatKey {
+    family: TextFontFamily,
     size_tenths: u16,
     weight: FontWeight,
     align: TextAlign,
@@ -113,8 +121,9 @@ struct TextFormatKey {
 }
 
 impl TextFormatKey {
-    fn from_style(style: TextStyle) -> Self {
+    fn from_style(style: TextStyle, family: TextFontFamily) -> Self {
         Self {
+            family,
             size_tenths: (style.size_dip * 10.0).round().clamp(10.0, 2000.0) as u16,
             weight: style.weight,
             align: style.align,
@@ -165,12 +174,24 @@ impl TextFormatCache {
         dwrite: &IDWriteFactory,
         style: TextStyle,
     ) -> Option<IDWriteTextFormat> {
-        let key = TextFormatKey::from_style(style);
+        self.get_or_create_with_family(dwrite, style, TextFontFamily::SystemUi)
+    }
+
+    pub(crate) fn get_or_create_with_family(
+        &mut self,
+        dwrite: &IDWriteFactory,
+        style: TextStyle,
+        font_family: TextFontFamily,
+    ) -> Option<IDWriteTextFormat> {
+        let key = TextFormatKey::from_style(style, font_family);
         if let Some(cached) = self.entries.get(&key) {
             return Some(cached.clone());
         }
 
-        let family = to_wide_null("Segoe UI Variable Text");
+        let family = match font_family {
+            TextFontFamily::SystemUi => to_wide_null("Segoe UI Variable Text"),
+            TextFontFamily::MicrosoftYaHei => to_wide_null("Microsoft YaHei"),
+        };
         let weight = match style.weight {
             FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
             FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,

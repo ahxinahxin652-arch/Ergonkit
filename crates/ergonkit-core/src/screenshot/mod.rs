@@ -54,5 +54,5 @@ pub use selection::{
 };
 pub use toolbar_model::{
     ToolbarAction, ToolbarButtonSpec, ToolbarColorSpec, ToolbarLayout, ToolbarMode,
-    ToolbarSeparator, ToolbarThicknessSpec,
+    ToolbarSeparator, ToolbarSizeSliderSpec,
 };

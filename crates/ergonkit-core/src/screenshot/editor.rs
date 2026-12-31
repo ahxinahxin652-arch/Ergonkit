@@ -61,7 +61,7 @@ impl AnnotationEditor {
             annotations: UndoRedoStack::new(),
             active_tool: None,
             color_index: 0,
-            thickness: StrokeThickness::Medium,
+            thickness: StrokeThickness::DEFAULT,
             draft: None,
             mosaic_revision: 0,
         }
@@ -121,6 +121,17 @@ impl AnnotationEditor {
 
     pub fn set_thickness(&mut self, thickness: StrokeThickness) {
         self.thickness = thickness;
+    }
+
+    /// 按相对步进微调画笔/字号大小（如左右方向键 `-1` / `+1`），返回是否发生变化
+    pub fn adjust_thickness(&mut self, delta: i8) -> bool {
+        let next = self.thickness.step(delta);
+        if next != self.thickness {
+            self.thickness = next;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_text_editing(&self) -> bool {
@@ -224,7 +235,7 @@ impl AnnotationEditor {
                     center: pt,
                     number,
                     color: self.current_color(),
-                    radius_px: 13.0 * s,
+                    radius_px: self.thickness.step_badge_radius_px() * s,
                 });
             }
             AnnotationTool::Text => {

@@ -77,29 +77,81 @@ pub fn paint_annotation_toolbar(
         );
     }
 
-    // 5. 3 档粗细选择圆点
-    for dot in &layout.thickness_dots {
-        let act = ToolbarAction::SelectThickness(dot.thickness);
-        let is_hovered = hovered == Some(act);
-        if dot.selected {
+    // 5. 连续大小选择滑块（比例预览点 + 进度轨 + 圆形滑柄 + 数值读数，支持拖拽与左右键微调）
+    if let Some(slider) = layout.size_slider.as_ref() {
+        let is_active = matches!(hovered, Some(ToolbarAction::SelectThickness(_)));
+
+        // 实时比例预览圆点（同步显示当前所选颜色与相对粗细）
+        canvas.fill_circle(
+            slider.preview_dot_center.x,
+            slider.preview_dot_center.y,
+            slider.preview_dot_radius + 0.8 * s,
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.25),
+        );
+        canvas.fill_circle(
+            slider.preview_dot_center.x,
+            slider.preview_dot_center.y,
+            slider.preview_dot_radius,
+            pixel_to_rgba(slider.preview_color, 1.0),
+        );
+
+        // 滑块轨道底槽与左侧高亮进度条
+        let track_r = (slider.track_rect.height() * 0.5).max(1.0);
+        canvas.fill_rounded_rect(
+            slider.track_rect,
+            track_r,
+            ColorRgba::from_rgb_u8(255, 255, 255, 0.18),
+        );
+        let filled = DipRect::new(
+            slider.track_rect.left,
+            slider.track_rect.top,
+            slider.thumb_center.x.max(slider.track_rect.left),
+            slider.track_rect.bottom,
+        );
+        if filled.width() > 0.5 {
             canvas.fill_rounded_rect(
-                dot.hit_rect,
-                5.0 * s,
-                ColorRgba::from_rgb_u8(76, 194, 255, 0.24),
-            );
-        } else if is_hovered {
-            canvas.fill_rounded_rect(
-                dot.hit_rect,
-                5.0 * s,
-                ColorRgba::from_rgb_u8(255, 255, 255, 0.10),
+                filled,
+                track_r,
+                ColorRgba::from_rgb_u8(76, 194, 255, 0.96),
             );
         }
-        let col = if dot.selected {
-            ColorRgba::from_rgb_u8(76, 194, 255, 1.0)
-        } else {
-            ColorRgba::from_rgb_u8(190, 195, 206, 0.92)
-        };
-        canvas.fill_circle(dot.center.x, dot.center.y, dot.dot_radius, col);
+
+        // 圆形滑柄（悬停/拖拽时外圈柔和光晕反馈）
+        if is_active {
+            canvas.fill_circle(
+                slider.thumb_center.x,
+                slider.thumb_center.y,
+                slider.thumb_radius + 2.8 * s,
+                ColorRgba::from_rgb_u8(76, 194, 255, 0.28),
+            );
+        }
+        canvas.fill_circle(
+            slider.thumb_center.x,
+            slider.thumb_center.y,
+            slider.thumb_radius + 0.8 * s,
+            ColorRgba::from_rgb_u8(76, 194, 255, 0.95),
+        );
+        canvas.fill_circle(
+            slider.thumb_center.x,
+            slider.thumb_center.y,
+            slider.thumb_radius - 0.6 * s,
+            ColorRgba::from_rgb_u8(248, 250, 254, 1.0),
+        );
+
+        // 紧凑实时数值读数（文字显示字号、马赛克显示半径、画笔/形状显示线宽）
+        let val_label = slider.display_value.to_string();
+        canvas.draw_text(
+            &val_label,
+            slider.value_rect,
+            TextStyle {
+                size_dip: 10.6 * s,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Center,
+                vcenter: true,
+                wrap: false,
+                color: ColorRgba::from_rgb_u8(216, 224, 236, 0.96),
+            },
+        );
     }
 
     // 6. 6 色圆点调色板

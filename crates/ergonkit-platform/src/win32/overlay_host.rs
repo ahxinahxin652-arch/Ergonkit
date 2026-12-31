@@ -46,16 +46,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS,
-    GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::Vector2;
 
+use super::pin_host::{
+    key_move_frame_ms_for_hz, query_current_display_refresh_hz, read_live_arrow_key_mask,
+};
 use super::raii::{as_pcwstr, to_wide_null};
 use crate::diagnostics::{trim_after_heavy_session, VisibleWindowLease};
 use crate::graphics::d2d::{D2dRtCanvas, TextFormatCache};
@@ -67,6 +71,7 @@ use crate::win32::AsyncUiaProber;
 
 /// 异步 UIA 探测完成通知消息 ID
 pub const WM_OVERLAY_UIA_UPDATED: u32 = WM_APP + 61;
+const OVERLAY_KEY_MOVE_TIMER_ID: usize = 9201;
 
 /// 遮罩与贴图共享鼠标指针形态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -268,27 +273,51 @@ impl OverlayCanvas<'_> {
         self.draw_cached_bgra_patch(u64::MAX, image, dest_virtual);
     }
 
-    /// 绘制最近邻像素级放大镜采样块（`half_span = 5` 即 `11x11` 像素网格）
+    /// 绘制严格 1:1 等比正方形像素级放大镜采样块（`half_span_x` / `half_span_y` + 整数 `cell_px`），
+    /// 靠近屏幕边缘时仅将有效像素映射到对应格位并保留深色越界衬底，彻底消除矩形拉伸变形与中心准星偏移
     pub fn draw_magnifier_sample(
         &mut self,
         cursor_virtual: PhysicalPoint,
         dest_virtual: PhysicalRect,
-        half_span: i32,
+        half_span_x: i32,
+        half_span_y: i32,
+        cell_px: i32,
     ) {
-        let lx = (cursor_virtual.x - self.origin.x) as f32;
-        let ly = (cursor_virtual.y - self.origin.y) as f32;
-        let span = half_span as f32;
-        let max_w = self.desktop_size.0 as f32;
-        let max_h = self.desktop_size.1 as f32;
+        let cell = cell_px.max(1);
+        let lx = cursor_virtual.x - self.origin.x;
+        let ly = cursor_virtual.y - self.origin.y;
+        let max_w = self.desktop_size.0 as i32;
+        let max_h = self.desktop_size.1 as i32;
+
+        self.fill_rect(dest_virtual, ColorRgba::from_rgb_u8(12, 14, 18, 1.0));
+
+        let want_l = lx - half_span_x;
+        let want_t = ly - half_span_y;
+        let want_r = lx + half_span_x + 1;
+        let want_b = ly + half_span_y + 1;
+
+        let src_l = want_l.clamp(0, max_w);
+        let src_t = want_t.clamp(0, max_h);
+        let src_r = want_r.clamp(0, max_w);
+        let src_b = want_b.clamp(0, max_h);
+        if src_r <= src_l || src_b <= src_t {
+            return;
+        }
 
         let src = D2D_RECT_F {
-            left: (lx - span).clamp(0.0, (max_w - 1.0).max(0.0)),
-            top: (ly - span).clamp(0.0, (max_h - 1.0).max(0.0)),
-            right: (lx + span + 1.0).clamp(1.0, max_w),
-            bottom: (ly + span + 1.0).clamp(1.0, max_h),
+            left: src_l as f32,
+            top: src_t as f32,
+            right: src_r as f32,
+            bottom: src_b as f32,
         };
-        let dst = self.to_local_rect(dest_virtual);
-        // SAFETY: 采用 NEAREST_NEIGHBOR 插值呈现锐利像素颗粒
+        let dst_v = PhysicalRect::new(
+            dest_virtual.left + (src_l - want_l) * cell,
+            dest_virtual.top + (src_t - want_t) * cell,
+            dest_virtual.left + (src_r - want_l) * cell,
+            dest_virtual.top + (src_b - want_t) * cell,
+        );
+        let dst = self.to_local_rect(dst_v);
+        // SAFETY: 采用 NEAREST_NEIGHBOR 与整数 cell×cell 严格 1:1 映射呈现锐利正方形像素
         unsafe {
             self.rt.DrawBitmap(
                 self.desktop_bmp,
@@ -319,6 +348,7 @@ impl OverlayCanvas<'_> {
                 self.dwrite,
                 self.rt,
                 self.brush,
+                self.text_formats,
                 self.origin,
                 item,
             );
@@ -329,6 +359,7 @@ impl OverlayCanvas<'_> {
                 self.dwrite,
                 self.rt,
                 self.brush,
+                self.text_formats,
                 self.origin,
                 d,
             );
@@ -503,8 +534,14 @@ pub trait OverlayWindowDelegate {
     fn on_left_up(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse;
     fn on_left_double_click(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse;
     fn on_right_up(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse;
-    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> OverlayResponse;
+    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers, is_repeat: bool) -> OverlayResponse;
     fn on_key_up(&mut self, _vk: u32, _mods: KeyModifiers) -> OverlayResponse {
+        OverlayResponse::None
+    }
+    fn on_key_move_timer(&mut self, _live_arrow_mask: u8) -> OverlayResponse {
+        OverlayResponse::None
+    }
+    fn on_focus_lost(&mut self) -> OverlayResponse {
         OverlayResponse::None
     }
     fn on_char(&mut self, ch: char) -> OverlayResponse;
@@ -521,6 +558,34 @@ pub struct OverlayWindowHandle {
 impl OverlayWindowHandle {
     pub fn raw_hwnd(self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// 按需启停方向键长按加速定时器（死区仅单次唤醒，松键/失焦立即 KillTimer 归零 CPU）
+    pub fn set_key_move_timer(self, interval_ms: Option<u32>) {
+        // SAFETY: 定时器绑定至当前存活遮罩窗口，WM_DESTROY 自动清理
+        unsafe {
+            match interval_ms {
+                Some(ms) => {
+                    let _ = SetTimer(Some(self.hwnd), OVERLAY_KEY_MOVE_TIMER_ID, ms.max(4), None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), OVERLAY_KEY_MOVE_TIMER_ID);
+                }
+            }
+        }
+    }
+
+    /// 读取当前显示器刷新率对应的建议高刷步进帧间隔（60Hz → 16ms，≥120Hz → 8ms）
+    pub fn recommended_key_move_frame_ms(self) -> u32 {
+        key_move_frame_ms_for_hz(query_current_display_refresh_hz())
+    }
+
+    /// 将系统鼠标光标同步移动至指定虚拟桌面物理像素坐标（供方向键微调截屏点时与真实光标精准同步）
+    pub fn sync_cursor_pos(self, pt: PhysicalPoint) {
+        // SAFETY: SetCursorPos 更新系统物理光标坐标，支持负坐标多屏
+        unsafe {
+            let _ = SetCursorPos(pt.x, pt.y);
+        }
     }
 
     pub fn close(self) {
@@ -1025,9 +1090,10 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 
     if msg == WM_DESTROY {
-        // SAFETY: 先解绑指针、彻底冲洗并释放全屏 GPU/D2D 渲染后端，再回调 delegate.on_closed() 执行错峰导出并释放 frozen/UIA；
+        // SAFETY: 先停止定时器、解绑指针、彻底冲洗并释放全屏 GPU/D2D 渲染后端，再回调 delegate.on_closed() 执行错峰导出并释放 frozen/UIA；
         // 最后归还窗口租约并在共享 GPU 归零时触发进程堆压缩 + 冷页精准回收（活跃设置窗即时温和保活 ~10 MB 热页）
         unsafe {
+            let _ = KillTimer(Some(hwnd), OVERLAY_KEY_MOVE_TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let mut boxed = Box::from_raw(ptr);
             boxed.backend = None;
@@ -1102,8 +1168,9 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
+            let is_repeat = ((lparam.0 as usize) & (1usize << 30)) != 0;
             let mods = read_current_key_modifiers();
-            let resp = state.delegate.on_key_down(vk, mods);
+            let resp = state.delegate.on_key_down(vk, mods, is_repeat);
             apply_overlay_response(hwnd, resp);
             LRESULT(0)
         }
@@ -1111,6 +1178,17 @@ unsafe extern "system" fn overlay_wnd_proc(
             let vk = (wparam.0 & 0xFFFF) as u32;
             let mods = read_current_key_modifiers();
             let resp = state.delegate.on_key_up(vk, mods);
+            apply_overlay_response(hwnd, resp);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == OVERLAY_KEY_MOVE_TIMER_ID => {
+            let live_mask = read_live_arrow_key_mask();
+            let resp = state.delegate.on_key_move_timer(live_mask);
+            apply_overlay_response(hwnd, resp);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            let resp = state.delegate.on_focus_lost();
             apply_overlay_response(hwnd, resp);
             LRESULT(0)
         }

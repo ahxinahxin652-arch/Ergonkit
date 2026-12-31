@@ -21,10 +21,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -33,16 +30,18 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows_numerics::Vector2;
 
-use crate::win32::raii::{as_pcwstr, to_wide_null};
+use super::d2d::{ColorRgba, FontWeight, TextAlign, TextFontFamily, TextFormatCache, TextStyle};
 
 /// 在任意 Direct2D `ID2D1RenderTarget`（96 DPI 1:1 物理像素空间）上绘制单条非马赛克标注图元
 ///
-/// `origin` 为目标画布左上角对应的虚拟桌面物理坐标（全屏遮罩为虚拟桌面左上角，导出裁切图为选区左上角）
-pub fn draw_annotation_item_on_rt(
+/// `origin` 为目标画布左上角对应的虚拟桌面物理坐标（全屏遮罩为虚拟桌面左上角，导出裁切图为选区左上角）；
+/// 复用调用方 `TextFormatCache` 避免每帧重复创建 `IDWriteTextFormat` 与 UTF-16 堆分配。
+pub(crate) fn draw_annotation_item_on_rt(
     factory: &ID2D1Factory,
     dwrite: &IDWriteFactory,
     rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
+    text_formats: &mut TextFormatCache,
     origin: PhysicalPoint,
     item: &AnnotationItem,
 ) {
@@ -185,6 +184,7 @@ pub fn draw_annotation_item_on_rt(
                     dwrite,
                     rt,
                     brush,
+                    text_formats,
                     &number.to_string(),
                     D2D_RECT_F {
                         left: cx - *radius_px,
@@ -210,34 +210,18 @@ pub fn draw_annotation_item_on_rt(
             }
             let x = anchor.x as f32 - ox;
             let y = anchor.y as f32 - oy;
-            let shadow_rect = D2D_RECT_F {
-                left: x + 1.2,
-                top: y + 1.2,
-                right: x + 2401.2,
-                bottom: y + 401.2,
-            };
             let main_rect = D2D_RECT_F {
                 left: x,
                 top: y,
                 right: x + 2400.0,
                 bottom: y + 400.0,
             };
-            // 先绘柔和暗投影保证浅色底图上白色/亮色文字依然锐利可读
+            // 单趟纯净微软雅黑绘制（去除双次绘制硬黑立体阴影，减半 DirectWrite 绘制与字形光栅开销）
             draw_simple_text(
                 dwrite,
                 rt,
                 brush,
-                text,
-                shadow_rect,
-                *font_size_px,
-                false,
-                false,
-                PixelRgb::new(0, 0, 0),
-            );
-            draw_simple_text(
-                dwrite,
-                rt,
-                brush,
+                text_formats,
                 text,
                 main_rect,
                 *font_size_px,
@@ -350,10 +334,19 @@ fn compose_annotated_in_place(
             .CreateSolidColorBrush(&zero_col, None)
             .map_err(|e| ErgonError::Graphics(format!("CreateSolidColorBrush 失败: {e}")))?;
 
+        let mut text_formats = TextFormatCache::new();
         rt.BeginDraw();
         let origin = cropped.origin;
         for item in items {
-            draw_annotation_item_on_rt(&d2d_factory, &dwrite, &rt, &brush, origin, item);
+            draw_annotation_item_on_rt(
+                &d2d_factory,
+                &dwrite,
+                &rt,
+                &brush,
+                &mut text_formats,
+                origin,
+                item,
+            );
         }
         rt.EndDraw(None, None)
             .map_err(|e| ErgonError::Graphics(format!("离屏合成 EndDraw 失败: {e}")))?;
@@ -392,6 +385,7 @@ fn draw_simple_text(
     dwrite: &IDWriteFactory,
     rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
+    text_formats: &mut TextFormatCache,
     text: &str,
     rect: D2D_RECT_F,
     size_px: f32,
@@ -399,40 +393,33 @@ fn draw_simple_text(
     bold: bool,
     color: PixelRgb,
 ) {
-    let family = to_wide_null("Segoe UI Variable Text");
-    let locale = to_wide_null("zh-CN");
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: 使用 DirectWrite 渲染清晰抗锯齿标注文字
+    let style = TextStyle {
+        size_dip: size_px,
+        weight: if bold {
+            FontWeight::Bold
+        } else {
+            FontWeight::Regular
+        },
+        align: if center {
+            TextAlign::Center
+        } else {
+            TextAlign::Leading
+        },
+        vcenter: center,
+        wrap: false,
+        color: ColorRgba::from_rgb_u8(color.r, color.g, color.b, 1.0),
+    };
+    let Some(fmt) =
+        text_formats.get_or_create_with_family(dwrite, style, TextFontFamily::MicrosoftYaHei)
+    else {
+        return;
+    };
+    let utf16 = text_formats.encode_utf16(text);
+    // SAFETY: 复用缓存的微软雅黑 IDWriteTextFormat 与 UTF-16 暂存切片，单趟抗锯齿绘制无每帧堆/COM 分配
     unsafe {
-        let Ok(fmt) = dwrite.CreateTextFormat(
-            as_pcwstr(&family),
-            None,
-            if bold {
-                DWRITE_FONT_WEIGHT_BOLD
-            } else {
-                DWRITE_FONT_WEIGHT_SEMI_BOLD
-            },
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size_px,
-            as_pcwstr(&locale),
-        ) else {
-            return;
-        };
-        let _ = fmt.SetTextAlignment(if center {
-            DWRITE_TEXT_ALIGNMENT_CENTER
-        } else {
-            DWRITE_TEXT_ALIGNMENT_LEADING
-        });
-        let _ = fmt.SetParagraphAlignment(if center {
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        } else {
-            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-        });
-        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         set_brush(brush, color, 1.0);
         rt.DrawText(
-            &utf16,
+            utf16,
             &fmt,
             &rect,
             brush,

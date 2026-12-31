@@ -54,39 +54,95 @@ pub const ANNOTATION_PALETTE: [PixelRgb; 6] = [
     PixelRgb::new(255, 255, 255), // 纯净白
 ];
 
-/// 3 档画笔/线条粗细（物理像素基准）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StrokeThickness {
-    Thin,
-    #[default]
-    Medium,
-    Thick,
+/// 连续可调画笔/线条/字号大小挡位（1..=20，物理像素基准）
+///
+/// @description 取代原 3 档离散粗细，支持工具栏滑块连续拖拽与左右方向键逐级微调：
+///              线条 `1..=20 px`（步长 1px）、文字 `14..=52 px`（步长 2px）、马赛克半径 `10..=48 px`（步长 2px）、
+///              序号气泡半径 `10..=29 px`（步长 1px），默认档位 `4`
+/// @author Ahxin
+/// @date 2026-12-31
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StrokeThickness(u8);
+
+impl Default for StrokeThickness {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 impl StrokeThickness {
-    pub const ALL: [Self; 3] = [Self::Thin, Self::Medium, Self::Thick];
+    pub const MIN_LEVEL: u8 = 1;
+    pub const MAX_LEVEL: u8 = 20;
+    pub const DEFAULT: Self = Self(4);
 
+    /// 构造并钳位至 `[MIN_LEVEL, MAX_LEVEL]`
+    pub const fn new(level: u8) -> Self {
+        if level < Self::MIN_LEVEL {
+            Self(Self::MIN_LEVEL)
+        } else if level > Self::MAX_LEVEL {
+            Self(Self::MAX_LEVEL)
+        } else {
+            Self(level)
+        }
+    }
+
+    /// 获取当前整数挡位（`1..=20`）
+    pub const fn level(self) -> u8 {
+        self.0
+    }
+
+    /// 按相对步进微调（如左右键 `-1` / `+1`），自动钳位边界
+    pub const fn step(self, delta: i8) -> Self {
+        let next = (self.0 as i16) + (delta as i16);
+        if next < Self::MIN_LEVEL as i16 {
+            Self(Self::MIN_LEVEL)
+        } else if next > Self::MAX_LEVEL as i16 {
+            Self(Self::MAX_LEVEL)
+        } else {
+            Self(next as u8)
+        }
+    }
+
+    /// 归一化进度 `0.0..=1.0`（供滑块轨道与预览点尺寸映射）
+    pub fn normalized(self) -> f32 {
+        f32::from(self.0 - Self::MIN_LEVEL) / f32::from(Self::MAX_LEVEL - Self::MIN_LEVEL)
+    }
+
+    /// 由 `0.0..=1.0` 归一化滑块位置反算最近整数挡位
+    pub fn from_normalized(t: f32) -> Self {
+        let clamped = t.clamp(0.0, 1.0);
+        let span = f32::from(Self::MAX_LEVEL - Self::MIN_LEVEL);
+        let lvl = Self::MIN_LEVEL + (clamped * span).round() as u8;
+        Self::new(lvl)
+    }
+
+    /// 矩形/椭圆/箭头/自由画笔线条物理宽度（`1.0..=20.0 px`）
     pub const fn stroke_px(self) -> f32 {
-        match self {
-            Self::Thin => 2.0,
-            Self::Medium => 4.0,
-            Self::Thick => 6.5,
-        }
+        self.0 as f32
     }
 
+    /// 马赛克笔刷半径（`10..=48 px`）
     pub const fn mosaic_radius_px(self) -> i32 {
-        match self {
-            Self::Thin => 10,
-            Self::Medium => 18,
-            Self::Thick => 28,
-        }
+        8 + (self.0 as i32) * 2
     }
 
+    /// 文字标注字号（`14.0..=52.0 px`，步长 2px，默认 20px）
     pub const fn font_size_px(self) -> f32 {
-        match self {
-            Self::Thin => 16.0,
-            Self::Medium => 22.0,
-            Self::Thick => 30.0,
+        12.0 + (self.0 as f32) * 2.0
+    }
+
+    /// 序号气泡半径（`10.0..=29.0 px`，默认 13px）
+    pub const fn step_badge_radius_px(self) -> f32 {
+        9.0 + (self.0 as f32)
+    }
+
+    /// 按当前激活工具返回滑块右侧紧凑数值读数（文字显示字号、马赛克显示半径、其余显示像素宽度）
+    pub const fn display_value(self, tool: AnnotationTool) -> u16 {
+        match tool {
+            AnnotationTool::Text => 12 + (self.0 as u16) * 2,
+            AnnotationTool::Mosaic => 8 + (self.0 as u16) * 2,
+            AnnotationTool::StepBadge => 9 + (self.0 as u16),
+            _ => self.0 as u16,
         }
     }
 }
@@ -307,5 +363,27 @@ mod tests {
         assert!((geo.wing_left.0 - geo.wing_right.0).abs() < 0.01);
         assert!((geo.wing_left.1 + geo.wing_right.1).abs() < 0.01);
         assert!(geo.shaft_end.0 < 100.0);
+    }
+
+    #[test]
+    fn continuous_stroke_thickness_steps_clamps_and_roundtrips_slider_progress() {
+        assert_eq!(StrokeThickness::DEFAULT.level(), 4);
+        assert_eq!(StrokeThickness::new(0).level(), StrokeThickness::MIN_LEVEL);
+        assert_eq!(StrokeThickness::new(99).level(), StrokeThickness::MAX_LEVEL);
+        assert_eq!(StrokeThickness::new(1).step(-1).level(), 1);
+        assert_eq!(StrokeThickness::new(20).step(1).level(), 20);
+        assert_eq!(StrokeThickness::DEFAULT.step(2).level(), 6);
+
+        for lvl in StrokeThickness::MIN_LEVEL..=StrokeThickness::MAX_LEVEL {
+            let th = StrokeThickness::new(lvl);
+            assert_eq!(StrokeThickness::from_normalized(th.normalized()), th);
+            if lvl > StrokeThickness::MIN_LEVEL {
+                let prev = StrokeThickness::new(lvl - 1);
+                assert!(th.stroke_px() > prev.stroke_px());
+                assert!(th.font_size_px() > prev.font_size_px());
+                assert!(th.mosaic_radius_px() > prev.mosaic_radius_px());
+                assert!(th.step_badge_radius_px() > prev.step_badge_radius_px());
+            }
+        }
     }
 }

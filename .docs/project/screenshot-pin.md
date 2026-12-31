@@ -13,12 +13,12 @@
   - `annotation.rs`：`AnnotationTool`、`AnnotationItem`（`Rect` / `Ellipse` / `Arrow` / `Freehand` / `Mosaic` / `StepBadge` / `Text`）与 `UndoRedoStack`
   - `compact_image.rs`：`CompactBgraImage`（纯 Rust 零依赖 QOI 无损极速编解码，活跃贴图上传 GPU 后立即释放 8–15 MB 原始 CPU 像素仅保留 ~0.4–1.2 MB 压缩流，暂存队列零重编码复用并实施 12 条 / 16 MB 有界 FIFO 淘汰）
   - `editor.rs`：`AnnotationEditor`（截图遮罩与桌面贴图共享的标注状态机、文字输入与单调递增 `mosaic_revision` 缓存版本号）
-  - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction`（含 5 语种悬浮提示 `tooltip_key`）与 `ToolbarLayout`（Snipaste 风格紧凑 `30×28 DIP` 图标分组排布、防出屏翻转、零裁切透明悬浮提示带 `tooltip_band_local` 与悬停/点击分离命中测试）
+  - `toolbar_model.rs`：`ToolbarMode`（`Screenshot` / `PinEdit`）、`ToolbarAction`（含 5 语种悬浮提示 `tooltip_key`）、`ToolbarSizeSliderSpec`（连续 20 档大小滑块，支持拖拽滑动、实时比例配色预览点、工具感知数值读数及左右方向键逐级微调）与 `ToolbarLayout`（Snipaste 风格紧凑 `30×28 DIP` 图标分组排布、防出屏翻转、零裁切透明悬浮提示带 `tooltip_band_local` 与悬停/点击分离命中测试）
   - `pin_state.rs`：`PinTransformState`（固定 ±10% 步长、10%–500% 范围、左上角绝对锚点即时缩放、多屏含负坐标与异形空洞防出屏自动归位至当前屏工作区左上角、`show_border` 外围阴影轮廓开关、透明度 `20%–100%`）、`compute_pin_viewport`（常规与单屏 100% 全屏贴图直通恒定尺寸零拖动重绘，仅当逻辑尺寸超越最大单屏时与在线多屏求交集封顶显存）、`compute_pin_canvas_insets` / `compute_pin_shadow_insets`（方案 A：固定外围 `14/12/14/16px` 透明画布留白与轮廓开关解耦，切换轮廓零 `SetWindowPos`/零 `ResizeBuffers` 彻底消灭单帧位移闪动）、`PinKeyMoveState` & `clamp_pin_move_to_monitors`（方向键点按 `1px` / `Shift` `10px`、240ms 防误触死区 + 700ms 二次曲线平滑加速至 `1600 px/s` 临界极速巡航、亚像素累加器、8 方向归一化与基于多屏并集面积的 0px 严丝合缝贴边/异形空洞拦截/贴墙滑行）与 `ZoomHudState`（700 ms 单次停留唤醒 + 90 ms 淡出后立即 `KillTimer` 归零 CPU）
 - **平台图形与窗口层（`crates/ergonkit-platform/src/graphics/` & `win32/`）**：
   - `capture_dxgi.rs` / `capture_gdi.rs`：`capture_virtual_desktop`（HDR/scRGB 屏优先通过 `IDXGIOutput5::DuplicateOutput1` 声明 `R16G16B16A16_FLOAT` 浮点捕获，结合 `QueryDisplayConfig` / `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` 按每块显示器真实白电平执行 32 KB `ScRgbF16ToSrgbLut` 极速无过曝 sRGB 还原并容忍静止帧短暂超时；常规 SDR 走 `capture_monitors_gdi` 按在线显示器复用地块 `CreateDIBSection` + 单屏原子 `BitBlt` + 单趟融合 Alpha 写入，大幅削峰并跳过异形多屏死区）
   - `window_probe.rs`：`snapshot_visible_window_hierarchy`（沿 `EnumWindows` 严格从前到后 Z-Order 采集顶层窗口、`DWMWA_EXTENDED_FRAME_BOUNDS` + Win11 `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS` 1px 轮廓剥离、最大化窗口工作区裁剪、`GetWindowRgnBox`、过滤幽灵/阴影辅助窗及 `EnumChildWindows` 子控件树）+ `AsyncUiaProber`（基于 `ElementFromHandle(target_hwnd)` + `ControlViewWalker` 逆序前景绘制序有界 DFS、过滤离屏元素与空透明浮层，输出由深到浅候选链交由冻结底图视觉边界校验）
-  - `composer.rs`：`draw_annotation_item_on_rt`、`compose_annotated_image` 与 `compose_selection_image`（WIC + 软件 Direct2D 离屏 1:1 像素合成）
+  - `composer.rs`：`draw_annotation_item_on_rt`（复用 `TextFormatCache` 零每帧 COM/堆分配，文字标注采用纯净单趟默认「微软雅黑」绘制去除双次硬黑立体阴影）、`compose_annotated_image` 与 `compose_selection_image`（WIC + 软件 Direct2D 离屏 1:1 像素合成）
   - `clipboard_io.rs`：`write_region_to_clipboard` / `write_image_to_clipboard`（零 `crop_virtual` + 零中间 DIB `Vec` 直接在单一 `HGLOBAL` 构建 `CF_DIBV5`，并按选区行切片流式喂给 WIC 编码 `PNG`）、`read_image_from_clipboard`、`clipboard_sequence_number` 与 `prompt_and_save_region_png` / `prompt_and_save_png`
   - `dcomp_shared.rs`：`SharedDCompLease`（基于 `Rc<SharedDCompBackend>` 的 UI 线程懒加载共享 D3D11 / Direct2D 1.1 / DirectComposition GPU 后端，硬件优先自动降级 WARP；释放表面与归零设备时严格执行「解绑视觉树 → `dcomp.Commit()` → 释放子 COM → `d3d_ctx.ClearState()+Flush()` → `IDXGIDevice3::Trim()`」逆序冲洗，彻底消灭 3–5 秒驱动延迟内存滞留）
   - `overlay_host.rs`：`OverlayWindow`（优先使用共享 DirectComposition + `WS_EX_NOREDIRECTIONBITMAP` 硬件管线消除软件 D2D 三份全屏 CPU 冗余拷贝，超最大纹理尺寸自动降级软件 D2D；内置按 `mosaic_revision` 复用的马赛克 GPU 位图缓存、会话期缓存虚线 `ID2D1StrokeStyle`、`WM_KEYUP` 转发与 `Canvas2D` 偏移适配）
@@ -33,7 +33,7 @@
 ## 核心状态流转与跨组件链路
 
 1. **普通截图 / 快速截图与原位快速贴图链路**：
-   - 普通截图（默认 `F1`）：采用 Fluent 取景器美学（50% 聚焦暗罩、未锁定时 18% 全屏弱十字参考线、锁定后 L 型精密取景器角标 + 四边短胶囊与整边拖拽缩放、拖柄联动 11×11 十字轴线放大镜、`Shift` 切换 `HEX/RGB`、`Space` 框选平移、自适应尺寸胶囊与初态底缘轻提示条），支持 7 类标注、复制、保存与自定义贴图热键原位贴图；
+   - 普通截图（默认 `F1`）：采用 Fluent 取景器美学（50% 聚焦暗罩、未锁定时 18% 全屏弱十字参考线、锁定后 L 型精密取景器角标 + 四边短胶囊与整边拖拽缩放、拖柄联动 `15×11` 严格 1:1 等比正方形像素放大镜且边缘零拉伸、全阶段支持方向键点按 1px / 长按平滑加速微调截屏点或选区、`Shift` 切换 `HEX/RGB`、`Space` 框选平移、自适应尺寸胶囊与初态底缘轻提示条），支持 7 类标注（含连续 20 档大小滑块与左右键微调）、复制、保存与自定义贴图热键原位贴图；
    - 快速截图（默认 `Shift+F1`）：统一普通截屏天蓝色系、去除闪电图标，通过「暗底衬 + 天蓝虚线剪影轮廓与虚线尺寸胶囊」清晰区分；选定区域松手或单击吸附窗口瞬间直接写入剪贴板（`CF_DIBV5` + `PNG`）并释放全屏内存，同时登记剪贴板序列号与原选区坐标供紧随其后的贴图热键原位贴图。
 2. **视口裁剪 O(Screen) 恒定内存缩放与零离屏加载拖拽链路**：
    - 将「逻辑贴图范围（`logical_rect`，最高可达 500% 如 `9600×5400`）」与「实际 Win32 `HWND` / Direct2D 渲染视口（`viewport_rect = ⋃(logical_rect ∩ monitor.bounds)`）」彻底解耦：无论贴图放大至 500% 多大，实际渲染表面始终严格封顶在屏幕可见面积（如单屏 1080p ≤ `1920×1080` ≈ `8.3 MB`），彻底消除全屏 500% 缩放时 `ID2D1HwndRenderTarget::Resize(9600, 5400)` 产生的 `207 MB × 3~4 = 620~800 MB` WDDM/DWM 巨型后备缓冲与驱动池滞留；

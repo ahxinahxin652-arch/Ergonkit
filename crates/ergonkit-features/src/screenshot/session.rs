@@ -14,9 +14,9 @@ use ergonkit_core::common::{
     PhysicalSize, TextKey, STANDARD_DPI,
 };
 use ergonkit_core::screenshot::{
-    compute_magnifier_rect, refine_window_frame_bounds, AnnotationEditor, AnnotationTool,
-    BgraImage, CaptureMode, ResizeHandle, SelectionHit, SelectionModel, SelectionPhase,
-    ToolbarAction, WindowSnapNode,
+    clamp_pin_move_to_monitors, compute_magnifier_rect, refine_window_frame_bounds,
+    AnnotationEditor, AnnotationTool, BgraImage, CaptureMode, PinKeyMoveState, PinMoveDirection,
+    ResizeHandle, SelectionHit, SelectionModel, SelectionPhase, ToolbarAction, WindowSnapNode,
 };
 use ergonkit_platform::diagnostics::{sample_resource_health, AsyncLogger};
 use ergonkit_platform::graphics::{
@@ -48,6 +48,16 @@ const VK_C: u32 = 0x43;
 const VK_S: u32 = 0x53;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
+
+fn vk_to_move_direction(vk: u32) -> Option<PinMoveDirection> {
+    match vk {
+        VK_LEFT => Some(PinMoveDirection::Left),
+        VK_RIGHT => Some(PinMoveDirection::Right),
+        VK_UP => Some(PinMoveDirection::Up),
+        VK_DOWN => Some(PinMoveDirection::Down),
+        _ => None,
+    }
+}
 
 /// 极速截图会话总协调器（单例防重入）
 ///
@@ -212,6 +222,11 @@ struct ScreenshotOverlayView {
     shift_held: bool,
     color_format_rgb: bool,
     show_locked_hint: bool,
+    clock: SystemClock,
+    boot_qpc: i64,
+    key_move: PinKeyMoveState,
+    key_move_frame_ms: u32,
+    key_move_shift_resize: bool,
     cached_mosaic_preview: Option<(PhysicalRect, u64, BgraImage)>,
     pending_export: Option<PendingOverlayExport>,
     cursor_virtual: PhysicalPoint,
@@ -243,6 +258,8 @@ impl ScreenshotOverlayView {
         let init_pt = current_cursor_position()
             .filter(|pt| vbounds.contains(*pt))
             .unwrap_or(fallback_pt);
+        let clock = SystemClock::new();
+        let boot_qpc = clock.qpc_now();
         let mut view = Self {
             mode,
             pin_hotkey,
@@ -260,6 +277,11 @@ impl ScreenshotOverlayView {
             shift_held: false,
             color_format_rgb: false,
             show_locked_hint: true,
+            clock,
+            boot_qpc,
+            key_move: PinKeyMoveState::new(),
+            key_move_frame_ms: 16,
+            key_move_shift_resize: false,
             cached_mosaic_preview: None,
             pending_export: None,
             cursor_virtual: init_pt,
@@ -288,6 +310,96 @@ impl ScreenshotOverlayView {
 
     fn handle_radius_at(&self, pt: PhysicalPoint) -> i32 {
         (6.0 * self.scale_at(pt)).round() as i32
+    }
+
+    fn now_us(&self) -> u64 {
+        self.clock.elapsed_us(self.boot_qpc, self.clock.qpc_now())
+    }
+
+    fn overlay_handle(&self) -> Option<OverlayWindowHandle> {
+        *self.active_slot.borrow()
+    }
+
+    fn stop_key_move(&mut self) {
+        if self.key_move.is_active() {
+            self.key_move.reset();
+        }
+        self.key_move_shift_resize = false;
+        if let Some(h) = self.overlay_handle() {
+            h.set_key_move_timer(None);
+        }
+    }
+
+    /// 方向键微调/长按加速推进：
+    /// - 悬停态 / 拖拽新选区态 / 拖柄缩放态：精准移动截屏坐标点（多屏 1×1 钳位 + 同步系统光标 + 实时更新放大镜与选区）；
+    /// - 锁定选区态（未选标注工具）：整体平移选区（多屏并集面积 0px 贴边钳位）或 `Shift+方向键` 平滑调节宽高
+    fn apply_overlay_key_delta(&mut self, dx: i32, dy: i32) -> (bool, bool, bool) {
+        if dx == 0 && dy == 0 {
+            return (false, false, false);
+        }
+
+        let adjust_cursor_point = self.selection.phase() != SelectionPhase::Locked
+            || self.selection.is_resizing();
+
+        if adjust_cursor_point {
+            let prev = self.cursor_virtual;
+            let cursor_rect = PhysicalRect::new(prev.x, prev.y, prev.x + 1, prev.y + 1);
+            let (ax, ay) = clamp_pin_move_to_monitors(cursor_rect, dx, dy, &self.monitors);
+            let blocked_x = dx != 0 && ax != dx;
+            let blocked_y = dy != 0 && ay != dy;
+            if ax == 0 && ay == 0 {
+                return (false, blocked_x, blocked_y);
+            }
+
+            let next_pt = PhysicalPoint::new(prev.x.saturating_add(ax), prev.y.saturating_add(ay));
+            self.cursor_virtual = next_pt;
+            self.copied_hex_toast = None;
+
+            if let Some(h) = self.overlay_handle() {
+                h.sync_cursor_pos(next_pt);
+            }
+
+            if self.space_panning
+                && matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. })
+            {
+                let _ = self.selection.pan_dragging_new(ax, ay, prev);
+            } else if self.adjusting_selection
+                || matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. })
+            {
+                if self.selection.update_pointer_drag(next_pt) {
+                    self.cached_mosaic_preview = None;
+                }
+            } else if self.selection.phase() == SelectionPhase::HoveringCandidate {
+                self.refresh_hover_candidates();
+                if let (Some(prober), Some(target_hwnd)) =
+                    (self.uia_prober.as_ref(), self.last_frontmost_hwnd)
+                {
+                    prober.request_probe(target_hwnd, next_pt);
+                }
+            }
+            return (true, blocked_x, blocked_y);
+        }
+
+        // 锁定选区微调态（未激活标注工具）
+        if self.key_move_shift_resize {
+            let changed = self.selection.nudge_size(dx, dy);
+            if changed {
+                self.cached_mosaic_preview = None;
+            }
+            return (changed, dx != 0 && !changed, dy != 0 && !changed);
+        }
+
+        let Some(sel) = self.selection.locked_selection() else {
+            return (false, false, false);
+        };
+        let (ax, ay) = clamp_pin_move_to_monitors(sel, dx, dy, &self.monitors);
+        let blocked_x = dx != 0 && ax != dx;
+        let blocked_y = dy != 0 && ay != dy;
+        let changed = (ax != 0 || ay != 0) && self.selection.nudge_position(ax, ay);
+        if changed {
+            self.cached_mosaic_preview = None;
+        }
+        (changed, blocked_x, blocked_y)
     }
 
     fn refresh_hover_candidates(&mut self) {
@@ -564,11 +676,20 @@ impl ScreenshotOverlayView {
     }
 
     fn paint_magnifier(&self, canvas: &mut OverlayCanvas<'_>) {
+        // 严格 1:1 等比正方形像素网格：15×11 奇数采样阵 + 整数 cell_px，彻底消除 2:1 矩形像素拉伸与靠边畸变
+        const MAG_HALF_X: i32 = 7;
+        const MAG_HALF_Y: i32 = 5;
+
         let pt = self.cursor_virtual;
         let s = self.scale_at(pt);
         let mon_bounds = self.monitor_at(pt).map_or(self.frozen.bounds(), |m| m.bounds);
-        let box_w = (168.0 * s).round() as u32;
-        let box_h = (184.0 * s).round() as u32;
+        let pad = (6.0 * s).round() as i32;
+        let cell_px = (11.0 * s).round().max(8.0) as i32;
+        let zoom_w = (MAG_HALF_X * 2 + 1) * cell_px;
+        let zoom_h = (MAG_HALF_Y * 2 + 1) * cell_px;
+        let info_area_h = (66.0 * s).round() as i32;
+        let box_w = (zoom_w + pad * 2) as u32;
+        let box_h = (zoom_h + pad + info_area_h) as u32;
         let rect = compute_magnifier_rect(
             pt,
             mon_bounds,
@@ -598,28 +719,24 @@ impl ScreenshotOverlayView {
             1.0 * s,
         );
 
-        let pad = (6.0 * s).round() as i32;
-        let zoom_h = (106.0 * s).round() as i32;
         let zoom_rect = PhysicalRect::new(
             rect.left + pad,
             rect.top + pad,
-            rect.right - pad,
+            rect.left + pad + zoom_w,
             rect.top + pad + zoom_h,
         );
-        canvas.draw_magnifier_sample(pt, zoom_rect, 5);
+        canvas.draw_magnifier_sample(pt, zoom_rect, MAG_HALF_X, MAG_HALF_Y, cell_px);
         canvas.stroke_rect(
             zoom_rect,
             ColorRgba::from_rgb_u8(255, 255, 255, 0.24),
             1.0 * s,
         );
 
-        // 11x11 采样区叠加中心十字轴线与双层对比中心像素方框（1px 边界精准对齐）
-        let cell_w = zoom_rect.width() as f32 / 11.0;
-        let cell_h = zoom_rect.height() as f32 / 11.0;
-        let cx0 = (zoom_rect.left as f32 + cell_w * 5.0).round() as i32;
-        let cy0 = (zoom_rect.top as f32 + cell_h * 5.0).round() as i32;
-        let cx1 = (cx0 as f32 + cell_w).round() as i32;
-        let cy1 = (cy0 as f32 + cell_h).round() as i32;
+        // 15×11 等比像素区叠加中心十字轴线与严格像素对齐的双层中心正方形框（零亚像素漂移）
+        let cx0 = zoom_rect.left + MAG_HALF_X * cell_px;
+        let cy0 = zoom_rect.top + MAG_HALF_Y * cell_px;
+        let cx1 = cx0 + cell_px;
+        let cy1 = cy0 + cell_px;
         let mid_x = (cx0 + cx1) / 2;
         let mid_y = (cy0 + cy1) / 2;
         let axis_col = ColorRgba::from_rgb_u8(76, 194, 255, 0.46);
@@ -1076,6 +1193,22 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     }
 
     fn on_mouse_move(&mut self, virtual_pt: PhysicalPoint) -> (OverlayResponse, OverlayCursor) {
+        if self.toolbar.is_dragging_slider() {
+            self.cursor_virtual = virtual_pt;
+            if let Some(th) = self.toolbar.update_slider_drag(virtual_pt) {
+                if self.editor.thickness() != th {
+                    self.editor.set_thickness(th);
+                    return (OverlayResponse::Repaint, OverlayCursor::Hand);
+                }
+            }
+            return (OverlayResponse::None, OverlayCursor::Hand);
+        }
+
+        // 忽略方向键 sync_cursor_pos 触发的同坐标合成 WM_MOUSEMOVE，避免无效重绘与清空取色 Toast
+        if virtual_pt == self.cursor_virtual {
+            return (OverlayResponse::None, self.resolve_cursor(virtual_pt));
+        }
+
         let prev_pt = self.cursor_virtual;
         self.cursor_virtual = virtual_pt;
         self.copied_hex_toast = None;
@@ -1151,6 +1284,12 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     fn on_left_down(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse {
         self.cursor_virtual = virtual_pt;
 
+        if let Some(th) = self.toolbar.begin_slider_drag(virtual_pt) {
+            self.show_locked_hint = false;
+            self.editor.set_thickness(th);
+            return OverlayResponse::Repaint;
+        }
+
         if self.toolbar.contains_point(virtual_pt) {
             return OverlayResponse::None;
         }
@@ -1189,6 +1328,10 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     fn on_left_up(&mut self, virtual_pt: PhysicalPoint) -> OverlayResponse {
         self.cursor_virtual = virtual_pt;
         self.space_panning = false;
+
+        if self.toolbar.end_slider_drag() {
+            return OverlayResponse::Repaint;
+        }
 
         if self.toolbar.contains_point(virtual_pt) {
             if let Some(act) = self.toolbar.hit_test(virtual_pt) {
@@ -1245,6 +1388,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     }
 
     fn on_right_up(&mut self, _virtual_pt: PhysicalPoint) -> OverlayResponse {
+        self.stop_key_move();
         let scale = self.scale_at(self.cursor_virtual);
         if self.editor.is_text_editing() {
             self.editor.commit_text_draft(scale);
@@ -1266,7 +1410,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
         OverlayResponse::CloseSession
     }
 
-    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers) -> OverlayResponse {
+    fn on_key_down(&mut self, vk: u32, mods: KeyModifiers, is_repeat: bool) -> OverlayResponse {
         let scale = self.scale_at(self.cursor_virtual);
         if self.editor.is_text_editing() {
             return match vk {
@@ -1288,12 +1432,69 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
 
         // 普通截图选区锁定时，按用户配置的自定义贴图热键直接原位贴图
         if self.selection.phase() == SelectionPhase::Locked && self.matches_pin_hotkey(vk, mods) {
+            self.stop_key_move();
             return self.finish_and_pin_selection();
         }
 
+        // 标注工具激活（大小滑块可见）且非文字输入态时，左右方向键逐级微调滑块大小
+        if self.selection.phase() == SelectionPhase::Locked
+            && !self.selection.is_resizing()
+            && self.editor.active_tool().is_some()
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.win
+            && (vk == VK_LEFT || vk == VK_RIGHT)
+        {
+            self.show_locked_hint = false;
+            let delta = if vk == VK_LEFT { -1 } else { 1 };
+            return if self.editor.adjust_thickness(delta) {
+                OverlayResponse::Repaint
+            } else {
+                OverlayResponse::None
+            };
+        }
+
+        // 悬停/拖拽新选区/拖柄缩放/锁定选区（未选工具）：上下左右键点按 1px、长按平滑加速微调截屏坐标或选区
+        if !mods.ctrl && !mods.alt && !mods.win {
+            if let Some(dir) = vk_to_move_direction(vk) {
+                let locked_idle = self.selection.phase() == SelectionPhase::Locked
+                    && !self.selection.is_resizing();
+                if locked_idle {
+                    self.show_locked_hint = false;
+                }
+                if !self.key_move.is_active() {
+                    if let Some(h) = self.overlay_handle() {
+                        self.key_move_frame_ms = h.recommended_key_move_frame_ms();
+                    }
+                }
+                self.key_move_shift_resize = locked_idle && mods.shift;
+                let now_us = self.now_us();
+                let (dx, dy) = self.key_move.on_key_down(dir, is_repeat, false, now_us);
+                let (changed, bx, by) = self.apply_overlay_key_delta(dx, dy);
+                if bx || by {
+                    self.key_move.clear_blocked_axis(bx, by);
+                }
+                let next_timer = self
+                    .key_move
+                    .suggested_timer_ms(now_us, self.key_move_frame_ms);
+                if let Some(h) = self.overlay_handle() {
+                    h.set_key_move_timer(next_timer);
+                }
+                return if changed {
+                    OverlayResponse::Repaint
+                } else {
+                    OverlayResponse::None
+                };
+            }
+        }
+
         match vk {
-            VK_ESCAPE => OverlayResponse::CloseSession,
+            VK_ESCAPE => {
+                self.stop_key_move();
+                OverlayResponse::CloseSession
+            }
             VK_RETURN if self.selection.phase() == SelectionPhase::Locked => {
+                self.stop_key_move();
                 self.finish_and_copy_clipboard()
             }
             VK_Z if mods.ctrl => {
@@ -1309,6 +1510,7 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 OverlayResponse::Repaint
             }
             VK_S if mods.ctrl && self.selection.phase() == SelectionPhase::Locked => {
+                self.stop_key_move();
                 self.finish_and_save_png()
             }
             VK_SPACE if matches!(self.selection.phase(), SelectionPhase::DraggingNew { .. }) => {
@@ -1348,28 +1550,6 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
                 }
                 OverlayResponse::Repaint
             }
-            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN
-                if self.selection.phase() == SelectionPhase::Locked =>
-            {
-                self.show_locked_hint = false;
-                let (dx, dy) = match vk {
-                    VK_LEFT => (-1, 0),
-                    VK_RIGHT => (1, 0),
-                    VK_UP => (0, -1),
-                    _ => (0, 1),
-                };
-                let changed = if mods.shift {
-                    self.selection.nudge_size(dx, dy)
-                } else {
-                    self.selection.nudge_position(dx, dy)
-                };
-                if changed {
-                    self.cached_mosaic_preview = None;
-                    OverlayResponse::Repaint
-                } else {
-                    OverlayResponse::None
-                }
-            }
             _ => OverlayResponse::None,
         }
     }
@@ -1377,11 +1557,52 @@ impl OverlayWindowDelegate for ScreenshotOverlayView {
     fn on_key_up(&mut self, vk: u32, _mods: KeyModifiers) -> OverlayResponse {
         if vk == VK_SHIFT {
             self.shift_held = false;
+            self.key_move_shift_resize = false;
         }
         if vk == VK_SPACE && self.space_panning {
             self.space_panning = false;
             return OverlayResponse::Repaint;
         }
+        if let Some(dir) = vk_to_move_direction(vk) {
+            let now_us = self.now_us();
+            self.key_move.on_key_up(dir, now_us);
+            let next_timer = self
+                .key_move
+                .suggested_timer_ms(now_us, self.key_move_frame_ms);
+            if let Some(h) = self.overlay_handle() {
+                h.set_key_move_timer(next_timer);
+            }
+        }
+        OverlayResponse::None
+    }
+
+    fn on_key_move_timer(&mut self, live_arrow_mask: u8) -> OverlayResponse {
+        if self.editor.is_text_editing() {
+            self.stop_key_move();
+            return OverlayResponse::None;
+        }
+        let now_us = self.now_us();
+        self.key_move.sync_held_mask(live_arrow_mask, now_us);
+        let (dx, dy) = self.key_move.tick(now_us);
+        let (changed, bx, by) = self.apply_overlay_key_delta(dx, dy);
+        if bx || by {
+            self.key_move.clear_blocked_axis(bx, by);
+        }
+        let next_timer = self
+            .key_move
+            .suggested_timer_ms(now_us, self.key_move_frame_ms);
+        if let Some(h) = self.overlay_handle() {
+            h.set_key_move_timer(next_timer);
+        }
+        if changed {
+            OverlayResponse::Repaint
+        } else {
+            OverlayResponse::None
+        }
+    }
+
+    fn on_focus_lost(&mut self) -> OverlayResponse {
+        self.stop_key_move();
         OverlayResponse::None
     }
 

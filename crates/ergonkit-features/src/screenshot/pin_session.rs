@@ -447,6 +447,7 @@ impl PinWindowController {
         let tb_delegate = Box::new(PinToolbarController {
             state: Rc::downgrade(&self.state),
             hovered: None,
+            dragging_slider: false,
         });
         match create_floating_toolbar_window(Some(pin_h.raw_hwnd()), bounds, tb_delegate) {
             Ok(tb_handle) => {
@@ -1253,6 +1254,27 @@ impl PinWindowDelegate for PinWindowController {
             return resp;
         }
 
+        // 贴图工具栏打开且激活标注工具（大小滑块可见）时，左右方向键逐级微调滑块大小
+        if !mods.ctrl && !mods.alt && !mods.win && (vk == VK_LEFT || vk == VK_RIGHT) {
+            let slider_adjusted = {
+                let mut s = self.state.borrow_mut();
+                if s.toolbar_handle.is_some() && s.editor.active_tool().is_some() {
+                    let delta = if vk == VK_LEFT { -1 } else { 1 };
+                    Some(s.editor.adjust_thickness(delta))
+                } else {
+                    None
+                }
+            };
+            if let Some(changed) = slider_adjusted {
+                self.stop_key_move();
+                if changed {
+                    self.sync_toolbar_after_editor_change();
+                    return PinResponse::Repaint;
+                }
+                return PinResponse::None;
+            }
+        }
+
         // 上下左右方向键：点按即时 1px（Shift 10px），长按经 240ms 死区后平滑加速至临界极速，多屏边缘严禁越界
         if !mods.ctrl && !mods.alt && !mods.win {
             if let Some(dir) = vk_to_move_direction(vk) {
@@ -1411,6 +1433,7 @@ impl PinWindowDelegate for PinWindowController {
 struct PinToolbarController {
     state: Weak<RefCell<PinSessionState>>,
     hovered: Option<ToolbarAction>,
+    dragging_slider: bool,
 }
 
 impl FloatingToolbarDelegate for PinToolbarController {
@@ -1433,6 +1456,34 @@ impl FloatingToolbarDelegate for PinToolbarController {
         let Some(rc) = self.state.upgrade() else {
             return (false, false);
         };
+        if self.dragging_slider {
+            let (changed, pin_h, next_th) = {
+                let mut s = rc.borrow_mut();
+                let next_th = s
+                    .toolbar_layout
+                    .as_ref()
+                    .and_then(|l| l.size_slider_drag_local_x(local_pt.x));
+                if let Some(th) = next_th {
+                    if s.editor.thickness() != th {
+                        s.editor.set_thickness(th);
+                        let _ = s.recompute_toolbar_layout();
+                        (true, s.pin_handle, Some(th))
+                    } else {
+                        (false, None, Some(th))
+                    }
+                } else {
+                    (false, None, None)
+                }
+            };
+            if let Some(th) = next_th {
+                self.hovered = Some(ToolbarAction::SelectThickness(th));
+            }
+            if let Some(h) = pin_h {
+                h.repaint();
+            }
+            return (changed, true);
+        }
+
         let hit = rc
             .borrow()
             .toolbar_layout
@@ -1449,10 +1500,35 @@ impl FloatingToolbarDelegate for PinToolbarController {
     }
 
     fn on_mouse_leave(&mut self) -> bool {
+        if self.dragging_slider {
+            return false;
+        }
         self.hovered.take().is_some()
     }
 
-    fn on_left_down(&mut self, _local_pt: DipPoint) -> bool {
+    fn on_left_down(&mut self, local_pt: DipPoint) -> bool {
+        let Some(rc) = self.state.upgrade() else {
+            return false;
+        };
+        let hit_th = rc
+            .borrow()
+            .toolbar_layout
+            .as_ref()
+            .and_then(|l| l.size_slider_hit_local(local_pt));
+        if let Some(th) = hit_th {
+            self.dragging_slider = true;
+            self.hovered = Some(ToolbarAction::SelectThickness(th));
+            let pin_h = {
+                let mut s = rc.borrow_mut();
+                s.editor.set_thickness(th);
+                let _ = s.recompute_toolbar_layout();
+                s.pin_handle
+            };
+            if let Some(h) = pin_h {
+                h.repaint();
+            }
+            return true;
+        }
         false
     }
 
@@ -1460,6 +1536,28 @@ impl FloatingToolbarDelegate for PinToolbarController {
         let Some(rc) = self.state.upgrade() else {
             return ToolbarResponse::CloseToolbar;
         };
+        if self.dragging_slider {
+            self.dragging_slider = false;
+            let pin_h = {
+                let mut s = rc.borrow_mut();
+                if let Some(th) = s
+                    .toolbar_layout
+                    .as_ref()
+                    .and_then(|l| l.size_slider_drag_local_x(local_pt.x))
+                {
+                    self.hovered = Some(ToolbarAction::SelectThickness(th));
+                    if s.editor.thickness() != th {
+                        s.editor.set_thickness(th);
+                        let _ = s.recompute_toolbar_layout();
+                    }
+                }
+                s.pin_handle
+            };
+            if let Some(h) = pin_h {
+                h.repaint();
+            }
+            return ToolbarResponse::Repaint;
+        }
         let action = rc
             .borrow()
             .toolbar_layout

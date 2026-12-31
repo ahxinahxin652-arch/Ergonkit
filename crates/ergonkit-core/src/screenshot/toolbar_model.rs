@@ -77,14 +77,32 @@ pub struct ToolbarButtonSpec {
     pub enabled: bool,
 }
 
-/// 线条/笔刷粗细圆点描述
+/// 工具栏连续大小滑块几何与状态描述（局部 96-DPI 像素空间）
+///
+/// @description 支持鼠标点击/拖拽连续滑动及左右方向键微调，并附带实时比例预览圆点与数值读数
+/// @author Ahxin
+/// @date 2026-12-31
 #[derive(Debug, Clone, Copy)]
-pub struct ToolbarThicknessSpec {
-    pub thickness: StrokeThickness,
+pub struct ToolbarSizeSliderSpec {
     pub hit_rect: DipRect,
-    pub center: DipPoint,
-    pub dot_radius: f32,
-    pub selected: bool,
+    pub track_rect: DipRect,
+    pub thumb_center: DipPoint,
+    pub thumb_radius: f32,
+    pub preview_dot_center: DipPoint,
+    pub preview_dot_radius: f32,
+    pub preview_color: PixelRgb,
+    pub value_rect: DipRect,
+    pub thickness: StrokeThickness,
+    pub display_value: u16,
+}
+
+impl ToolbarSizeSliderSpec {
+    /// 根据工具栏局部 X 坐标反算滑块对应的连续粗细/字号挡位
+    pub fn thickness_from_local_x(&self, local_x: f32) -> StrokeThickness {
+        let w = self.track_rect.width().max(1.0);
+        let t = (local_x - self.track_rect.left) / w;
+        StrokeThickness::from_normalized(t)
+    }
 }
 
 /// 调色板圆点描述
@@ -129,7 +147,7 @@ pub struct ToolbarLayout {
     pub tooltip_band_local: DipRect,
     pub buttons: Vec<ToolbarButtonSpec>,
     pub separators: Vec<ToolbarSeparator>,
-    pub thickness_dots: Vec<ToolbarThicknessSpec>,
+    pub size_slider: Option<ToolbarSizeSliderSpec>,
     pub color_swatches: Vec<ToolbarColorSpec>,
 }
 
@@ -206,7 +224,7 @@ impl ToolbarLayout {
 
         let anchor_gap = px(8.0);
         let sub_h = px(32.0);
-        let sub_w = px(252.0);
+        let sub_w = px(308.0);
         let sub_gap = px(4.0);
         let tip_h = px(24.0);
         let tip_gap = px(4.0);
@@ -338,7 +356,7 @@ impl ToolbarLayout {
         let mut buttons =
             Vec::with_capacity(AnnotationTool::ALL.len() + history_defs.len() + right_defs.len());
         let mut separators = Vec::with_capacity(3);
-        let mut thickness_dots = Vec::with_capacity(3);
+        let mut size_slider: Option<ToolbarSizeSliderSpec> = None;
         let mut color_swatches = Vec::with_capacity(ANNOTATION_PALETTE.len());
 
         let mut cur_x = main_virtual.left + pad_x;
@@ -410,34 +428,69 @@ impl ToolbarLayout {
             cur_x += btn_w;
         }
 
-        // 4. 粗细 + 6 色调色子栏
-        if let Some(sv) = sub_virtual {
+        // 4. 连续大小滑块 + 6 色调色子栏
+        if let (Some(sv), Some(tool)) = (sub_virtual, active_tool) {
             let cy = sv.top + sub_h / 2;
-            let mut sx = sv.left + px(14.0);
             let hit_r = px(11.0);
+            let local_cy = (cy - bounds_virtual.top) as f32;
 
-            for (idx, th) in StrokeThickness::ALL.iter().copied().enumerate() {
-                let hit_box = PhysicalRect::new(sx - hit_r, cy - hit_r, sx + hit_r, cy + hit_r);
-                thickness_dots.push(ToolbarThicknessSpec {
-                    thickness: th,
-                    hit_rect: to_local(hit_box),
-                    center: DipPoint::new(
-                        (sx - bounds_virtual.left) as f32,
-                        (cy - bounds_virtual.top) as f32,
-                    ),
-                    dot_radius: (2.5 + idx as f32 * 1.6) * s,
-                    selected: thickness == th,
-                });
-                sx += px(26.0);
-            }
+            // 左侧实时比例预览圆点（半径 2.2..=7.0 DIP 随滑块连续缩放，同步展示当前配色）
+            let dot_cx = sv.left + px(14.0);
+            let dot_r = (2.2 + thickness.normalized() * 4.8) * s;
+            let preview_color = ANNOTATION_PALETTE
+                .get(color_index)
+                .copied()
+                .unwrap_or(ANNOTATION_PALETTE[0]);
 
-            let sub_sep_x = sx - px(6.0);
+            // 中部连续滑块轨道（82 DIP 宽 × 4 DIP 高，热区覆盖整条子栏高度便于随手抓拖）
+            let track_left = sv.left + px(28.0);
+            let track_w = px(82.0).max(40);
+            let track_right = track_left + track_w;
+            let track_half_h = (2.0 * s).max(1.5);
+            let track_rect = DipRect::new(
+                (track_left - bounds_virtual.left) as f32,
+                local_cy - track_half_h,
+                (track_right - bounds_virtual.left) as f32,
+                local_cy + track_half_h,
+            );
+            let thumb_x = track_rect.left + thickness.normalized() * track_rect.width();
+            let slider_hit_rect = DipRect::new(
+                (track_left - px(6.0) - bounds_virtual.left) as f32,
+                (sv.top + px(2.0) - bounds_virtual.top) as f32,
+                (track_right + px(6.0) - bounds_virtual.left) as f32,
+                (sv.bottom - px(2.0) - bounds_virtual.top) as f32,
+            );
+
+            // 紧凑实时数值读数（26 DIP 宽）
+            let val_left = track_right + px(6.0);
+            let val_right = val_left + px(24.0);
+            let value_rect = DipRect::new(
+                (val_left - bounds_virtual.left) as f32,
+                (sv.top - bounds_virtual.top) as f32,
+                (val_right - bounds_virtual.left) as f32,
+                (sv.bottom - bounds_virtual.top) as f32,
+            );
+
+            size_slider = Some(ToolbarSizeSliderSpec {
+                hit_rect: slider_hit_rect,
+                track_rect,
+                thumb_center: DipPoint::new(thumb_x, local_cy),
+                thumb_radius: 5.5 * s,
+                preview_dot_center: DipPoint::new((dot_cx - bounds_virtual.left) as f32, local_cy),
+                preview_dot_radius: dot_r,
+                preview_color,
+                value_rect,
+                thickness,
+                display_value: thickness.display_value(tool),
+            });
+
+            let sub_sep_x = val_right + px(4.0);
             separators.push(ToolbarSeparator {
                 x: (sub_sep_x - bounds_virtual.left) as f32,
                 y0: (sv.top + px(7.0) - bounds_virtual.top) as f32,
                 y1: (sv.bottom - px(7.0) - bounds_virtual.top) as f32,
             });
-            sx += px(8.0);
+            let mut sx = sub_sep_x + px(14.0);
 
             for (idx, rgb) in ANNOTATION_PALETTE.iter().copied().enumerate() {
                 let hit_box = PhysicalRect::new(sx - hit_r, cy - hit_r, sx + hit_r, cy + hit_r);
@@ -467,7 +520,7 @@ impl ToolbarLayout {
             tooltip_band_local,
             buttons,
             separators,
-            thickness_dots,
+            size_slider,
             color_swatches,
         }
     }
@@ -504,9 +557,12 @@ impl ToolbarLayout {
                 return Some((btn.action, btn.enabled));
             }
         }
-        for dot in self.thickness_dots.iter().rev() {
-            if dot.hit_rect.contains(pt) {
-                return Some((ToolbarAction::SelectThickness(dot.thickness), true));
+        if let Some(slider) = self.size_slider.as_ref() {
+            if slider.hit_rect.contains(pt) {
+                return Some((
+                    ToolbarAction::SelectThickness(slider.thickness_from_local_x(pt.x)),
+                    true,
+                ));
             }
         }
         for sw in self.color_swatches.iter().rev() {
@@ -530,6 +586,37 @@ impl ToolbarLayout {
     pub fn hit_test_local(&self, pt: DipPoint) -> Option<ToolbarAction> {
         self.hover_test_local(pt)
             .and_then(|(act, enabled)| if enabled { Some(act) } else { None })
+    }
+
+    /// 局部坐标是否命中连续大小滑块，命中则返回对应档位
+    pub fn size_slider_hit_local(&self, pt: DipPoint) -> Option<StrokeThickness> {
+        let slider = self.size_slider.as_ref()?;
+        if slider.hit_rect.contains(pt) {
+            Some(slider.thickness_from_local_x(pt.x))
+        } else {
+            None
+        }
+    }
+
+    /// 拖拽滑块期间根据任意局部 X 坐标（含拖出滑块外沿）计算钳位后的挡位
+    pub fn size_slider_drag_local_x(&self, local_x: f32) -> Option<StrokeThickness> {
+        self.size_slider
+            .as_ref()
+            .map(|s| s.thickness_from_local_x(local_x))
+    }
+
+    /// 虚拟桌面坐标是否命中连续大小滑块，命中则返回对应档位
+    pub fn size_slider_hit_virtual(&self, pt: PhysicalPoint) -> Option<StrokeThickness> {
+        let local = DipPoint::new(
+            (pt.x - self.bounds_virtual.left) as f32,
+            (pt.y - self.bounds_virtual.top) as f32,
+        );
+        self.size_slider_hit_local(local)
+    }
+
+    /// 拖拽滑块期间根据任意虚拟桌面 X 坐标计算钳位后的挡位
+    pub fn size_slider_drag_virtual_x(&self, virtual_x: i32) -> Option<StrokeThickness> {
+        self.size_slider_drag_local_x((virtual_x - self.bounds_virtual.left) as f32)
     }
 
     /// 虚拟桌面坐标可点击命中测试
@@ -565,11 +652,12 @@ mod tests {
             &mon,
             Some(AnnotationTool::Arrow),
             0,
-            StrokeThickness::Medium,
+            StrokeThickness::DEFAULT,
             true,
             false,
         );
         assert!(ss.sub_bar_local.is_some());
+        assert!(ss.size_slider.is_some());
         assert_eq!(ss.separators.len(), 3); // 2 条主栏分组线 + 1 条子栏分隔线
         assert!(ss.buttons.iter().any(|b| b.action == ToolbarAction::PinSelection));
         assert!(ss.buttons.iter().any(|b| b.action == ToolbarAction::Cancel));
@@ -578,13 +666,24 @@ mod tests {
         let sub = ss.sub_bar_local.unwrap();
         assert!(ss.tooltip_band_local.bottom <= ss.main_bar_local.top || ss.tooltip_band_local.top >= sub.bottom);
 
+        // 连续滑块左端映射至最小档、右端映射至最大档
+        let slider = ss.size_slider.unwrap();
+        assert_eq!(
+            slider.thickness_from_local_x(slider.track_rect.left),
+            StrokeThickness::new(StrokeThickness::MIN_LEVEL)
+        );
+        assert_eq!(
+            slider.thickness_from_local_x(slider.track_rect.right),
+            StrokeThickness::new(StrokeThickness::MAX_LEVEL)
+        );
+
         let pin = ToolbarLayout::compute(
             ToolbarMode::PinEdit,
             anchor,
             &mon,
             Some(AnnotationTool::Rect),
             2,
-            StrokeThickness::Thick,
+            StrokeThickness::new(12),
             false,
             true,
         );
@@ -623,7 +722,7 @@ mod tests {
             &mon,
             Some(AnnotationTool::Freehand),
             0,
-            StrokeThickness::Medium,
+            StrokeThickness::DEFAULT,
             false,
             false,
         );

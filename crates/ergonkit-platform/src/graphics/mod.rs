@@ -19,7 +19,8 @@ pub use clipboard_io::{
     prompt_and_save_region_png, read_image_from_clipboard, write_image_to_clipboard,
     write_region_to_clipboard, write_text_to_clipboard,
 };
-pub use composer::{compose_annotated_image, compose_selection_image, draw_annotation_item_on_rt};
+pub use composer::{compose_annotated_image, compose_selection_image};
+pub(crate) use composer::draw_annotation_item_on_rt;
 pub use d2d::{Canvas2D, ColorRgba, D2dWindowSurface, FontWeight, TextAlign, TextStyle};
 pub use dcomp_shared::{bind_swap_chain_target, shared_dcomp_active_refs, SharedDCompLease};
 pub use window_probe::{
